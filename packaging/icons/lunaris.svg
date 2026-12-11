@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs><linearGradient id="arc" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f6dca2"/><stop offset="1" stop-color="#c08a3c"/></linearGradient><linearGradient id="moon" x1="0.15" y1="0.85" x2="0.85" y2="0.15"><stop offset="0" stop-color="#fff8ec"/><stop offset="1" stop-color="#ecd19a"/></linearGradient><linearGradient id="plate" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#141c48"/><stop offset="1" stop-color="#060818"/></linearGradient><radialGradient id="glow" cx="0.5" cy="0.42" r="0.55"><stop offset="0" stop-color="#b0adff" stop-opacity="0.16"/><stop offset="1" stop-color="#b0adff" stop-opacity="0"/></radialGradient><linearGradient id="rim" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e2b96a" stop-opacity="0.55"/><stop offset="0.5" stop-color="#e2b96a" stop-opacity="0.12"/><stop offset="1" stop-color="#b0adff" stop-opacity="0.18"/></linearGradient></defs>
+  <rect x="7.68" y="7.68" width="240.64" height="240.64" rx="56.32" fill="url(#plate)"/>
+  <rect x="7.68" y="7.68" width="240.64" height="240.64" rx="56.32" fill="url(#glow)"/>
+  <circle cx="51.2" cy="48.64" r="2.05" fill="#fff8ec" fill-opacity="0.75"/>
+  <circle cx="207.36" cy="38.4" r="1.54" fill="#fff8ec" fill-opacity="0.55"/>
+  <circle cx="220.16" cy="204.8" r="1.28" fill="#fff8ec" fill-opacity="0.45"/>
+  <circle cx="33.28" cy="158.72" r="1.15" fill="#fff8ec" fill-opacity="0.4"/>
+  <rect x="8.7" y="8.7" width="238.59" height="238.59" rx="55.3" fill="none" stroke="url(#rim)" stroke-width="2.05"/>
+  <circle cx="128" cy="128" r="78.08" fill="none" stroke="#b0adff" stroke-opacity="0.16" stroke-width="13.31"/>
+  <path d="M 72.79 183.21 A 78.08 78.08 0 1 1 183.21 183.21" fill="none" stroke="url(#arc)" stroke-width="13.31" stroke-linecap="round"/>
+  <circle cx="183.21" cy="183.21" r="17.92" fill="#b0adff" fill-opacity="0.2"/>
+  <circle cx="183.21" cy="183.21" r="10.24" fill="#b0adff"/>
+  <path d="M 167.1 148.33 A 45.57 45.57 0 1 1 121.38 85.64 A 38.91 38.91 0 0 0 167.1 148.33 Z" fill="url(#moon)"/>
+</svg>

@@ -1,0 +1,15 @@
+%NAME%
+example-plugin
+
+%VERSION%
+0.3-2
+
+%SIZE%
+400000
+
+%DEPENDS%
+example-lib>=1.0
+
+%VALIDATION%
+pgp
+

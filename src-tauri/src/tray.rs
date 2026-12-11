@@ -1,0 +1,565 @@
+//! The tray icon (a StatusNotifierItem through `ksni`), its menu of live key
+//! numbers and page shortcuts, and the start-with-the-PC switch.
+
+use crate::alerts::Level;
+use crate::hub::AlertHub;
+use crate::paths::Paths;
+use crate::sample::gpu::GpuKind;
+use crate::sample::Sample;
+use crate::sampler::Sampler;
+use ksni::blocking::{Handle, TrayMethods};
+use ksni::menu::{CheckmarkItem, MenuItem, StandardItem, SubMenu};
+use std::path::Path;
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, Manager};
+
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+fn load_line(name: &str, load: Option<f32>, temp: Option<f32>) -> Option<String> {
+    let load = load?;
+    Some(match temp {
+        Some(t) => format!("{name}  {load:.0}% · {t:.0} °C"),
+        None => format!("{name}  {load:.0}%"),
+    })
+}
+
+fn free_text(bytes: f64) -> String {
+    let gb = bytes / GIB;
+    if gb >= 1024.0 { format!("{:.1} TB", gb / 1024.0) } else { format!("{gb:.0} GB") }
+}
+
+/// The key numbers shown at the top of the tray menu and in the tooltip. A line
+/// whose data is absent is left out.
+pub fn menu_lines(s: &Sample) -> Vec<String> {
+    let mut out = Vec::new();
+    out.extend(load_line("Processor", Some(s.cpu.load_pct), s.cpu.temp_c));
+    if let Some(g) = s.gpus.iter().find(|g| g.kind == GpuKind::Discrete) {
+        out.extend(load_line("Graphics card", g.load_pct, g.temp_c));
+    }
+    if s.mem.total_kb > 0 {
+        let gb = |kb: u64| kb as f64 / (1024.0 * 1024.0);
+        out.push(format!("Memory  {:.1} of {:.1} GB", gb(s.mem.used_kb), gb(s.mem.total_kb)));
+    }
+    if let Some(d) = s.drives.iter().find(|d| d.mount == Path::new("/")) {
+        out.push(format!("Main drive  {} free", free_text(d.total_bytes.saturating_sub(d.used_bytes) as f64)));
+    }
+    out
+}
+
+// ---- start with the PC ----
+
+const AUTOSTART_TEMPLATE: &str = include_str!("../../packaging/lunaris-autostart.desktop");
+
+fn autostart_file(p: &Paths) -> std::path::PathBuf {
+    p.autostart_dir.join("lunaris.desktop")
+}
+
+pub fn autostart_enabled(p: &Paths) -> bool {
+    autostart_file(p).is_file()
+}
+
+/// The program path as a desktop-entry `Exec` word: quoted when it holds
+/// characters the format reserves.
+fn exec_word(exe: &Path) -> String {
+    let s = exe.to_string_lossy();
+    let reserved = " \t\"'\\><~|&;$*?#()`%";
+    if !s.chars().any(|c| reserved.contains(c)) {
+        return s.into_owned();
+    }
+    let mut q = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '\\' => q.push_str("\\\\\\\\"),
+            '"' | '`' | '$' => {
+                q.push_str("\\\\");
+                q.push(c);
+            }
+            '%' => q.push_str("%%"),
+            _ => q.push(c),
+        }
+    }
+    q.push('"');
+    q
+}
+
+pub fn set_autostart(p: &Paths, on: bool, exe: &Path) -> anyhow::Result<()> {
+    let file = autostart_file(p);
+    if !on {
+        return match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        };
+    }
+    if exe.to_string_lossy().chars().any(char::is_control) {
+        anyhow::bail!("the program path contains a control character");
+    }
+    std::fs::create_dir_all(&p.autostart_dir)?;
+    let exec = format!("Exec={} --hidden", exec_word(exe));
+    let body: Vec<String> = AUTOSTART_TEMPLATE.lines().map(|l| if l.starts_with("Exec=") { exec.clone() } else { l.to_string() }).collect();
+    let tmp = p.autostart_dir.join("lunaris.desktop.tmp");
+    std::fs::write(&tmp, body.join("\n") + "\n")?;
+    std::fs::rename(&tmp, file)?;
+    Ok(())
+}
+
+// ---- icons ----
+
+fn argb(png_bytes: &[u8]) -> Vec<ksni::Icon> {
+    let mut reader = match png::Decoder::new(std::io::Cursor::new(png_bytes)).read_info() {
+        Ok(r) => r,
+        Err(_) => return Vec::new(),
+    };
+    let mut buf = vec![0; reader.output_buffer_size().unwrap_or(0)];
+    let Ok(info) = reader.next_frame(&mut buf) else { return Vec::new() };
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return Vec::new();
+    }
+    // RGBA to ARGB
+    let data: Vec<u8> = buf[..info.buffer_size()].as_chunks::<4>().0.iter().flat_map(|&[r, g, b, a]| [a, r, g, b]).collect();
+    vec![ksni::Icon { width: info.width as i32, height: info.height as i32, data }]
+}
+
+const TRAY_PNG: &[u8] = include_bytes!("../../packaging/icons/tray.png");
+const TRAY_WARN_PNG: &[u8] = include_bytes!("../../packaging/icons/tray-warn.png");
+
+// ---- the tray item ----
+
+/// The pages in the order of the window's sidebar (`NAV_GROUPS` in renderer/js/lib/route.js; a test compares them).
+const PAGES: [(&str, &str); 15] = [("overview", "Overview"), ("history", "History"), ("network", "Network"), ("busy", "Busy now"), ("games", "Games"), ("changes", "What changed"), ("logs", "Logs"), ("advice", "Advice"), ("storage", "Storage"), ("drives", "Drives"), ("cleanup", "Clean up"), ("snapshots", "Snapshots"), ("apps", "Apps"), ("startup", "Startup"), ("settings", "Settings")];
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ToggleAction {
+    Show,
+    Hide,
+}
+
+/// A click on the icon hides a window that is up and shows one that is hidden or minimised.
+pub fn toggle_action(visible: bool, minimized: bool) -> ToggleAction {
+    if visible && !minimized { ToggleAction::Hide } else { ToggleAction::Show }
+}
+
+/// Show the window if it is hidden (or minimised), hide it if it is up.
+pub fn toggle_window(app: &AppHandle) {
+    let (visible, minimized) = app.get_webview_window("main").map_or((false, false), |w| (w.is_visible().unwrap_or(false), w.is_minimized().unwrap_or(false)));
+    match toggle_action(visible, minimized) {
+        ToggleAction::Hide => crate::hide_main(app),
+        ToggleAction::Show => crate::show_main(app),
+    }
+}
+
+/// What the tray shows besides its fixed items. Compared as a whole: the tray is only touched when it changes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrayState {
+    /// The live reading lines at the top of the menu and in the tooltip.
+    pub lines: Vec<String>,
+    /// An alarm is active: the warning icon.
+    pub warn: bool,
+    /// Alerts are muted until this local time of day ("14:30"), or not muted.
+    pub muted_until: Option<String>,
+    /// The mini window is open (its menu item is ticked).
+    pub mini_open: bool,
+}
+
+struct LunarisTray {
+    app: AppHandle,
+    state: TrayState,
+}
+
+/// The wording of the mute item.
+pub fn mute_label(muted_until: Option<&str>) -> String {
+    match muted_until {
+        Some(t) => format!("Alerts muted until {t} \u{2014} unmute"),
+        None => "Mute alerts for 1 hour".to_string(),
+    }
+}
+
+/// Runs `f` on a short-lived worker so the tray's own thread never waits on a lock or a file write.
+fn off_thread(f: impl FnOnce() + Send + 'static) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(f)
+}
+
+/// The local time of day of `t_s` as "HH:MM".
+pub fn clock_text(t_s: i64) -> String {
+    // SAFETY: `localtime_r` only reads the time and fills the struct we hand it.
+    unsafe {
+        let t: libc::time_t = t_s as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return "later".to_string();
+        }
+        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    }
+}
+
+/// The menu, top to bottom: the live readings (greyed), "Open Lunaris", "Open page" with every page, "Ready to play?" (opens the Overview on that dialog), "Mini mode"
+/// (ticked while it is open), the mute item, Quit. Icon names are freedesktop names; a host that has none shows text.
+fn menu_items(st: &TrayState) -> Vec<MenuItem<LunarisTray>> {
+    let mut m: Vec<MenuItem<LunarisTray>> = st.lines.iter().map(|l| StandardItem { label: l.clone(), enabled: false, ..Default::default() }.into()).collect();
+    if !m.is_empty() {
+        m.push(MenuItem::Separator);
+    }
+    m.push(StandardItem { label: "Open Lunaris".into(), icon_name: "window-new".into(), activate: Box::new(|t: &mut LunarisTray| crate::show_main(&t.app)), ..Default::default() }.into());
+    let pages: Vec<MenuItem<LunarisTray>> = PAGES.iter().map(|(id, label)| StandardItem { label: (*label).into(), activate: Box::new(move |t: &mut LunarisTray| show_page(&t.app, id)), ..Default::default() }.into()).collect();
+    m.push(SubMenu { label: "Open page".into(), icon_name: "folder-open".into(), submenu: pages, ..Default::default() }.into());
+    m.push(StandardItem { label: "Ready to play?".into(), icon_name: "applications-games".into(), activate: Box::new(|t: &mut LunarisTray| show_ready(&t.app)), ..Default::default() }.into());
+    m.push(
+        CheckmarkItem {
+            label: "Mini mode".into(),
+            icon_name: "view-restore".into(),
+            checked: st.mini_open,
+            activate: Box::new(|t: &mut LunarisTray| {
+                // Building or destroying a window belongs on the main thread, not on this menu thread.
+                t.state.mini_open = !t.state.mini_open;
+                let app = t.app.clone();
+                let _ = t.app.run_on_main_thread(move || {
+                    let _ = crate::mini::toggle(&app);
+                });
+            }),
+            ..Default::default()
+        }
+        .into(),
+    );
+    m.push(MenuItem::Separator);
+    let muted = st.muted_until.is_some();
+    m.push(
+        StandardItem {
+            label: mute_label(st.muted_until.as_deref()),
+            icon_name: if muted { "notifications" } else { "notifications-disabled" }.into(),
+            activate: Box::new(move |t: &mut LunarisTray| {
+                if let Some(h) = t.app.try_state::<Arc<AlertHub>>() {
+                    let now = crate::now_s();
+                    let hub = h.inner().clone();
+                    // The write (a lock and a small file) happens off the menu thread; the menu shows the new state at once.
+                    let minutes = if muted { 0 } else { 60 };
+                    off_thread(move || hub.mute_for(minutes, now));
+                    t.state.muted_until = if muted { None } else { Some(clock_text(now + 3600)) };
+                }
+            }),
+            ..Default::default()
+        }
+        .into(),
+    );
+    m.push(MenuItem::Separator);
+    m.push(StandardItem { label: "Quit".into(), icon_name: "application-exit".into(), activate: Box::new(|t: &mut LunarisTray| crate::request_quit(&t.app)), ..Default::default() }.into());
+    m
+}
+
+impl ksni::Tray for LunarisTray {
+    fn id(&self) -> String {
+        "lunaris".into()
+    }
+    fn title(&self) -> String {
+        "Lunaris".into()
+    }
+    fn category(&self) -> ksni::Category {
+        ksni::Category::SystemServices
+    }
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        argb(if self.state.warn { TRAY_WARN_PNG } else { TRAY_PNG })
+    }
+    fn tool_tip(&self) -> ksni::ToolTip {
+        ksni::ToolTip { title: "Lunaris".into(), description: self.state.lines.join("\n"), ..Default::default() }
+    }
+    fn activate(&mut self, _x: i32, _y: i32) {
+        toggle_window(&self.app);
+    }
+    fn menu(&self) -> Vec<MenuItem<Self>> {
+        menu_items(&self.state)
+    }
+}
+
+/// Opens the window on the Overview with the "Ready to play?" dialog up.
+fn show_ready(app: &AppHandle) {
+    crate::show_main(app);
+    let _ = app.emit("ready-to-play", ());
+}
+
+fn show_page(app: &AppHandle, id: &str) {
+    crate::show_main(app);
+    let _ = app.emit("navigate", id);
+}
+
+/// Put the icon in the tray and keep its numbers and warning state current.
+/// Without a tray host on the desktop this logs and the app runs on without it.
+pub fn start(app: &AppHandle, sampler: &Sampler, hub: Arc<AlertHub>) {
+    let tray = LunarisTray { app: app.clone(), state: TrayState::default() };
+    let handle: Handle<LunarisTray> = match tray.spawn() {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("lunaris: no tray available: {e}");
+            return;
+        }
+    };
+    // The sampling thread only computes the state; a worker does the D-Bus work.
+    // Capacity 1 and try_send: if the worker is busy the stale update is dropped
+    // and the next sample sends a fresh one.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<TrayState>(1);
+    std::thread::spawn(move || {
+        let mut last = TrayState::default();
+        while let Ok(now) = rx.recv() {
+            // Only touch the tray when the text or icon changed.
+            if last != now {
+                last = now.clone();
+                handle.update(|t| t.state = now);
+            }
+        }
+    });
+    let app = app.clone();
+    sampler.subscribe(Box::new(move |s| {
+        let warn = hub.active().iter().any(|a| a.level == Level::Alarm);
+        let now = crate::now_s();
+        let muted_until = hub.muted_until(now).map(clock_text);
+        let mini_open = app.try_state::<Arc<crate::mini::ViewState>>().is_some_and(|v| v.get().mini);
+        let _ = tx.try_send(TrayState { lines: menu_lines(s), warn, muted_until, mini_open });
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sample::disks::Drive;
+    use crate::sample::gpu::Gpu;
+    use crate::sample::{CpuView, LockedView, MemView, Rates, Rates2};
+
+    fn gpu(kind: GpuKind, load: f32, temp: f32) -> Gpu {
+        Gpu { name: "Card".into(), kind, load_pct: Some(load), temp_c: Some(temp), watts: None, clock_mhz: None, vram_used_mb: None, vram_total_mb: None, volts: None, power_limit_w: None }
+    }
+
+    fn sample(gpus: Vec<Gpu>) -> Sample {
+        let gib = 1024u64 * 1024 * 1024;
+        Sample {
+            t_ms: 0,
+            cpu: CpuView { load_pct: 14.2, per_thread: vec![], temp_c: Some(52.0), freq_mhz: None, watts: None, model: String::new() },
+            gpus,
+            mem: MemView { total_kb: (30.5 * 1024.0 * 1024.0) as u64, used_kb: (12.6 * 1024.0 * 1024.0) as u64, swap_total_kb: 0, swap_used_kb: 0, stick_temps_c: vec![], pressure: None, pressure_level: crate::sample::pressure::Level::None, swap_kind: crate::sample::swap::SwapKind::None },
+            drives: vec![
+                Drive { mount: "/data".into(), device: "sdb".into(), fs: "ext4".into(), total_bytes: 900 * gib, used_bytes: 0, model: None, temp_c: None, disk: None },
+                Drive { mount: "/".into(), device: "nvme0n1".into(), fs: "ext4".into(), total_bytes: 1000 * gib, used_bytes: 379 * gib, model: None, temp_c: None, disk: None },
+            ],
+            unmounted: vec![],
+            io: Rates { read_bps: 0, write_bps: 0 },
+            net: Rates2 { rx_bps: 0, tx_bps: 0 },
+            batteries: vec![],
+            locked: Vec::<LockedView>::new(),
+            fans: vec![],
+            volts: vec![],
+            uptime_secs: 0,
+        }
+    }
+
+    #[test]
+    fn menu_lines_exact() {
+        let s = sample(vec![gpu(GpuKind::Integrated, 90.0, 80.0), gpu(GpuKind::Discrete, 20.0, 38.0)]);
+        assert_eq!(menu_lines(&s), vec!["Processor  14% · 52 °C", "Graphics card  20% · 38 °C", "Memory  12.6 of 30.5 GB", "Main drive  621 GB free"]);
+    }
+
+    #[test]
+    fn menu_lines_with_missing_gpu() {
+        let lines = menu_lines(&sample(vec![gpu(GpuKind::Integrated, 90.0, 80.0)]));
+        assert_eq!(lines.len(), 3);
+        assert!(lines.iter().all(|l| !l.starts_with("Graphics card")));
+    }
+
+    // ---- the menu ----
+
+    /// A readable skeleton of the menu: label, plus what kind of item it is.
+    fn skeleton(items: &[MenuItem<LunarisTray>]) -> Vec<String> {
+        items
+            .iter()
+            .map(|i| match i {
+                MenuItem::Standard(s) => format!("{}{}", if s.enabled { "" } else { "(off) " }, s.label),
+                MenuItem::SubMenu(s) => format!("> {} [{}]", s.label, s.submenu.iter().map(|p| match p { MenuItem::Standard(x) => x.label.clone(), _ => "?".into() }).collect::<Vec<_>>().join(", ")),
+                MenuItem::Checkmark(c) => format!("[{}] {}", if c.checked { "x" } else { " " }, c.label),
+                MenuItem::Separator => "---".to_string(),
+                _ => "?".to_string(),
+            })
+            .collect()
+    }
+
+    fn state(muted: Option<&str>, mini: bool) -> TrayState {
+        TrayState { lines: vec!["Processor  14% · 52 °C".into(), "Memory  12.6 of 30.5 GB".into()], warn: false, muted_until: muted.map(String::from), mini_open: mini }
+    }
+
+    #[test]
+    fn the_tray_lists_the_pages_in_the_order_of_the_sidebar() {
+        let route = include_str!("../../renderer/js/lib/route.js");
+        let nav = &route[route.find("NAV_GROUPS = [").unwrap()..];
+        let nav = &nav[..nav.find("];").unwrap()];
+        let mut sidebar: Vec<String> = Vec::new();
+        for line in nav.lines().filter(|l| l.contains("pages: [")) {
+            let list = &line[line.find("pages: [").unwrap() + 8..];
+            sidebar.extend(list[..list.find(']').unwrap()].split(',').map(|p| p.trim().trim_matches('\'').to_string()));
+        }
+        assert_eq!(sidebar.len(), 15);
+        assert_eq!(PAGES.iter().map(|p| p.0.to_string()).collect::<Vec<_>>(), sidebar);
+    }
+
+    #[test]
+    fn the_menu_is_readings_then_open_then_pages_then_mini_then_mute_then_quit() {
+        let all_pages: Vec<&str> = PAGES.iter().map(|p| p.1).collect();
+        let want = vec![
+            "(off) Processor  14% · 52 °C".to_string(),
+            "(off) Memory  12.6 of 30.5 GB".to_string(),
+            "---".to_string(),
+            "Open Lunaris".to_string(),
+            format!("> Open page [{}]", all_pages.join(", ")),
+            "Ready to play?".to_string(),
+            "[ ] Mini mode".to_string(),
+            "---".to_string(),
+            "Mute alerts for 1 hour".to_string(),
+            "---".to_string(),
+            "Quit".to_string(),
+        ];
+        assert_eq!(skeleton(&menu_items(&state(None, false))), want);
+    }
+
+    #[test]
+    fn the_page_submenu_is_the_page_list_and_nothing_else() {
+        let items = menu_items(&state(None, false));
+        let sub = items.iter().find_map(|i| if let MenuItem::SubMenu(s) = i { Some(s) } else { None }).unwrap();
+        let labels: Vec<String> = sub.submenu.iter().map(|i| if let MenuItem::Standard(s) = i { s.label.clone() } else { panic!("only plain items") }).collect();
+        assert_eq!(labels, PAGES.iter().map(|p| p.1.to_string()).collect::<Vec<_>>());
+        assert_eq!(labels.len(), 15);
+        // No page sits loose in the top level any more.
+        let top = skeleton(&items);
+        assert!(top.iter().all(|l| !PAGES.iter().any(|p| l == p.1)), "{top:?}");
+    }
+
+    #[test]
+    fn mini_mode_is_ticked_only_while_it_is_open() {
+        let ticked = |mini| menu_items(&state(None, mini)).into_iter().find_map(|i| if let MenuItem::Checkmark(c) = i { Some(c.checked) } else { None });
+        assert_eq!(ticked(true), Some(true));
+        assert_eq!(ticked(false), Some(false));
+    }
+
+    #[test]
+    fn the_mute_item_says_until_when_and_offers_to_unmute() {
+        assert_eq!(mute_label(None), "Mute alerts for 1 hour");
+        assert_eq!(mute_label(Some("14:30")), "Alerts muted until 14:30 \u{2014} unmute");
+        assert!(skeleton(&menu_items(&state(Some("14:30"), false))).contains(&"Alerts muted until 14:30 \u{2014} unmute".to_string()));
+        assert!(!skeleton(&menu_items(&state(Some("14:30"), false))).iter().any(|l| l.starts_with("Mute alerts")));
+    }
+
+    #[test]
+    fn a_menu_without_readings_has_no_leading_separator_and_items_carry_icon_names() {
+        let items = menu_items(&TrayState::default());
+        assert!(matches!(&items[0], MenuItem::Standard(s) if s.label == "Open Lunaris"));
+        for i in &items {
+            match i {
+                MenuItem::Standard(s) if ["Open Lunaris", "Quit"].contains(&s.label.as_str()) => assert!(!s.icon_name.is_empty(), "{}", s.label),
+                MenuItem::SubMenu(s) => assert!(!s.icon_name.is_empty()),
+                MenuItem::Checkmark(c) => assert!(!c.icon_name.is_empty()),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn the_mute_write_runs_on_another_thread_than_the_caller() {
+        let me = std::thread::current().id();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = off_thread(move || tx.send(std::thread::current().id()).unwrap());
+        h.join().unwrap();
+        assert_ne!(rx.recv().unwrap(), me);
+    }
+
+    #[test]
+    fn the_clock_is_hours_and_minutes() {
+        let t = clock_text(1_796_774_400 + 5 * 3600 + 7 * 60);
+        assert_eq!(t.len(), 5);
+        assert_eq!(t.as_bytes()[2], b':');
+        assert!(t.bytes().enumerate().all(|(i, b)| i == 2 || b.is_ascii_digit()));
+    }
+
+    #[test]
+    fn toggle_action_decides() {
+        assert_eq!(toggle_action(true, false), ToggleAction::Hide);
+        assert_eq!(toggle_action(false, false), ToggleAction::Show);
+        assert_eq!(toggle_action(true, true), ToggleAction::Show);
+        assert_eq!(toggle_action(false, true), ToggleAction::Show);
+    }
+
+    fn exec_line(exe: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Paths::under(dir.path());
+        set_autostart(&p, true, Path::new(exe)).unwrap();
+        let text = std::fs::read_to_string(p.autostart_dir.join("lunaris.desktop")).unwrap();
+        text.lines().find(|l| l.starts_with("Exec=")).unwrap().to_string()
+    }
+
+    #[test]
+    fn autostart_exec_escapes_percent() {
+        assert_eq!(exec_line("/opt/100%/lunaris"), "Exec=\"/opt/100%%/lunaris\" --hidden");
+    }
+
+    #[test]
+    fn autostart_exec_escapes_quote_backslash_dollar_backtick() {
+        assert_eq!(exec_line("/a\"b"), "Exec=\"/a\\\\\"b\" --hidden");
+        assert_eq!(exec_line("/a\\b"), "Exec=\"/a\\\\\\\\b\" --hidden");
+        assert_eq!(exec_line("/a$b"), "Exec=\"/a\\\\$b\" --hidden");
+        assert_eq!(exec_line("/a`b"), "Exec=\"/a\\\\`b\" --hidden");
+    }
+
+    #[test]
+    fn autostart_rejects_newline_in_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Paths::under(dir.path());
+        assert!(set_autostart(&p, true, Path::new("/a\nExec=evil")).is_err());
+        assert!(!autostart_enabled(&p));
+    }
+
+    #[test]
+    fn autostart_creates_missing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Paths::under(dir.path());
+        assert!(!p.autostart_dir.exists());
+        set_autostart(&p, true, Path::new("/usr/bin/lunaris")).unwrap();
+        assert!(autostart_enabled(&p));
+        assert!(!p.autostart_dir.join("lunaris.desktop.tmp").exists());
+    }
+
+    #[test]
+    fn autostart_off_leaves_other_files_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Paths::under(dir.path());
+        std::fs::create_dir_all(&p.autostart_dir).unwrap();
+        std::fs::write(p.autostart_dir.join("other.desktop"), "x").unwrap();
+        set_autostart(&p, true, Path::new("/usr/bin/lunaris")).unwrap();
+        set_autostart(&p, false, Path::new("/usr/bin/lunaris")).unwrap();
+        assert!(p.autostart_dir.join("other.desktop").exists());
+        assert!(!autostart_enabled(&p));
+    }
+
+    #[test]
+    fn autostart_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Paths::under(dir.path());
+        assert!(!autostart_enabled(&p));
+        set_autostart(&p, true, Path::new("/usr/bin/lunaris")).unwrap();
+        assert!(autostart_enabled(&p));
+        let text = std::fs::read_to_string(p.autostart_dir.join("lunaris.desktop")).unwrap();
+        assert!(text.contains("Exec=/usr/bin/lunaris --hidden\n"));
+        assert!(text.starts_with("[Desktop Entry]"));
+        set_autostart(&p, false, Path::new("/usr/bin/lunaris")).unwrap();
+        assert!(!autostart_enabled(&p));
+        set_autostart(&p, false, Path::new("/usr/bin/lunaris")).unwrap();
+    }
+
+    #[test]
+    fn autostart_exec_is_quoted_when_path_has_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Paths::under(dir.path());
+        set_autostart(&p, true, Path::new("/opt/my apps/lunaris")).unwrap();
+        let text = std::fs::read_to_string(p.autostart_dir.join("lunaris.desktop")).unwrap();
+        assert!(text.contains("Exec=\"/opt/my apps/lunaris\" --hidden\n"));
+    }
+
+    #[test]
+    fn tray_icons_decode() {
+        for bytes in [TRAY_PNG, TRAY_WARN_PNG] {
+            let icons = argb(bytes);
+            assert_eq!(icons.len(), 1);
+            assert_eq!((icons[0].width, icons[0].data.len()), (24, 24 * 24 * 4));
+        }
+    }
+}

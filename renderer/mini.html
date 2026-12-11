@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Lunaris mini</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="css/observatory.css">
+</head>
+<body class="mini">
+  <div class="mini-card" id="mini" data-tauri-drag-region data-state="calm">
+    <div class="mini-edge" aria-hidden="true"></div>
+    <div class="mini-mark" id="mini-mark" data-tauri-drag-region></div>
+    <div class="mini-dials" id="mini-dials" data-tauri-drag-region></div>
+    <div class="mini-moon" id="mini-moon" data-tauri-drag-region hidden>
+      <svg class="mini-moon-art" viewBox="0 0 100 100" role="img" data-tauri-drag-region>
+        <circle class="mini-moon-halo" cx="50" cy="50" r="44"></circle>
+        <circle class="mini-moon-dark" cx="50" cy="50" r="40"></circle>
+        <path class="mini-moon-lit" d=""></path>
+        <circle class="mini-moon-rim" cx="50" cy="50" r="40"></circle>
+      </svg>
+      <div class="mini-moon-temp" data-tauri-drag-region></div>
+      <div class="mini-moon-part" data-tauri-drag-region></div>
+    </div>
+    <button type="button" class="mini-close" id="mini-close" title="Close the small window" aria-label="Close the small window">×</button>
+  </div>
+  <script type="module" src="js/mini.js"></script>
+</body>
+</html>

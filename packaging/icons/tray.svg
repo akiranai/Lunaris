@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <defs><linearGradient id="arc" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f6dca2"/><stop offset="1" stop-color="#c08a3c"/></linearGradient><linearGradient id="moon" x1="0.15" y1="0.85" x2="0.85" y2="0.15"><stop offset="0" stop-color="#f6dca2"/><stop offset="1" stop-color="#e2b96a"/></linearGradient></defs>
+  <path d="M 5.38 18.62 A 9.36 9.36 0 1 1 18.62 18.62" fill="none" stroke="url(#arc)" stroke-width="3.12" stroke-linecap="round"/>
+  <circle cx="18.62" cy="18.62" r="2.52" fill="#b0adff"/>
+  <path d="M 16.91 14.47 A 5.64 5.64 0 1 1 11.22 6.67 A 4.92 4.92 0 0 0 16.91 14.47 Z" fill="url(#moon)"/>
+</svg>

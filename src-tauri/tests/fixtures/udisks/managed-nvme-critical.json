@@ -1,0 +1,382 @@
+{
+ "type": "a{oa{sa{sv}}}",
+ "data": [
+  {
+   "/org/freedesktop/UDisks2/drives/Samsung_SSD_860_EVO_1TB_SERIAL0001": {
+    "org.freedesktop.UDisks2.Drive": {
+     "Vendor": {
+      "type": "s",
+      "data": ""
+     },
+     "Model": {
+      "type": "s",
+      "data": "Samsung SSD 850 EVO 1TB"
+     },
+     "Revision": {
+      "type": "s",
+      "data": "RVT04B6Q"
+     },
+     "Serial": {
+      "type": "s",
+      "data": "SERIAL0001"
+     },
+     "WWN": {
+      "type": "s",
+      "data": "0x0000000000000001"
+     },
+     "Id": {
+      "type": "s",
+      "data": "Samsung-SSD-860-EVO-1TB-SERIAL0001"
+     },
+     "MediaRemovable": {
+      "type": "b",
+      "data": false
+     },
+     "MediaAvailable": {
+      "type": "b",
+      "data": true
+     },
+     "Size": {
+      "type": "t",
+      "data": 1000204886016
+     },
+     "Optical": {
+      "type": "b",
+      "data": false
+     },
+     "RotationRate": {
+      "type": "i",
+      "data": 0
+     },
+     "ConnectionBus": {
+      "type": "s",
+      "data": ""
+     },
+     "Removable": {
+      "type": "b",
+      "data": false
+     }
+    },
+    "org.freedesktop.UDisks2.Drive.Ata": {
+     "SmartSupported": {
+      "type": "b",
+      "data": true
+     },
+     "SmartEnabled": {
+      "type": "b",
+      "data": true
+     },
+     "SmartUpdated": {
+      "type": "t",
+      "data": 1796768861
+     },
+     "SmartFailing": {
+      "type": "b",
+      "data": false
+     },
+     "SmartPowerOnSeconds": {
+      "type": "t",
+      "data": 107751600
+     },
+     "SmartTemperature": {
+      "type": "d",
+      "data": 308.0
+     },
+     "SmartNumAttributesFailing": {
+      "type": "i",
+      "data": 0
+     },
+     "SmartNumAttributesFailedInThePast": {
+      "type": "i",
+      "data": 0
+     },
+     "SmartNumBadSectors": {
+      "type": "x",
+      "data": 0
+     }
+    }
+   },
+   "/org/freedesktop/UDisks2/drives/Samsung_SSD_980_1TB_SERIAL0002": {
+    "org.freedesktop.UDisks2.Drive": {
+     "Vendor": {
+      "type": "s",
+      "data": ""
+     },
+     "Model": {
+      "type": "s",
+      "data": "Samsung SSD 970 1TB"
+     },
+     "Revision": {
+      "type": "s",
+      "data": "3B4QFXO7"
+     },
+     "Serial": {
+      "type": "s",
+      "data": "SERIAL0002"
+     },
+     "WWN": {
+      "type": "s",
+      "data": ""
+     },
+     "Id": {
+      "type": "s",
+      "data": "Samsung-SSD-980-1TB-SERIAL0002"
+     },
+     "MediaRemovable": {
+      "type": "b",
+      "data": false
+     },
+     "MediaAvailable": {
+      "type": "b",
+      "data": true
+     },
+     "Size": {
+      "type": "t",
+      "data": 1000204886016
+     },
+     "Optical": {
+      "type": "b",
+      "data": false
+     },
+     "RotationRate": {
+      "type": "i",
+      "data": 0
+     },
+     "ConnectionBus": {
+      "type": "s",
+      "data": ""
+     },
+     "Removable": {
+      "type": "b",
+      "data": false
+     }
+    },
+    "org.freedesktop.UDisks2.NVMe.Controller": {
+     "SmartUpdated": {
+      "type": "t",
+      "data": 1796768861
+     },
+     "SmartCriticalWarning": {
+      "type": "as",
+      "data": []
+     },
+     "SmartPowerOnHours": {
+      "type": "t",
+      "data": 6992
+     },
+     "SmartTemperature": {
+      "type": "q",
+      "data": 298
+     }
+    }
+   },
+   "/org/freedesktop/UDisks2/drives/Samsung_SSD_980_PRO_2TB_SERIAL0003": {
+    "org.freedesktop.UDisks2.Drive": {
+     "Vendor": {
+      "type": "s",
+      "data": ""
+     },
+     "Model": {
+      "type": "s",
+      "data": "Samsung SSD 970 PRO 2TB"
+     },
+     "Revision": {
+      "type": "s",
+      "data": "5B2QGXA7"
+     },
+     "Serial": {
+      "type": "s",
+      "data": "SERIAL0003"
+     },
+     "WWN": {
+      "type": "s",
+      "data": ""
+     },
+     "Id": {
+      "type": "s",
+      "data": "Samsung-SSD-980-PRO-2TB-SERIAL0003"
+     },
+     "MediaRemovable": {
+      "type": "b",
+      "data": false
+     },
+     "MediaAvailable": {
+      "type": "b",
+      "data": true
+     },
+     "Size": {
+      "type": "t",
+      "data": 2000398934016
+     },
+     "Optical": {
+      "type": "b",
+      "data": false
+     },
+     "RotationRate": {
+      "type": "i",
+      "data": 0
+     },
+     "ConnectionBus": {
+      "type": "s",
+      "data": ""
+     },
+     "Removable": {
+      "type": "b",
+      "data": false
+     }
+    },
+    "org.freedesktop.UDisks2.NVMe.Controller": {
+     "SmartUpdated": {
+      "type": "t",
+      "data": 1796768861
+     },
+     "SmartCriticalWarning": {
+      "type": "as",
+      "data": [
+       "spare",
+       "temperature"
+      ]
+     },
+     "SmartPowerOnHours": {
+      "type": "t",
+      "data": 5186
+     },
+     "SmartTemperature": {
+      "type": "q",
+      "data": 318
+     }
+    }
+   },
+   "/org/freedesktop/UDisks2/block_devices/sda": {
+    "org.freedesktop.UDisks2.Block": {
+     "Device": {
+      "type": "ay",
+      "data": [
+       47,
+       100,
+       101,
+       118,
+       47,
+       115,
+       100,
+       97,
+       0
+      ]
+     },
+     "Drive": {
+      "type": "o",
+      "data": "/org/freedesktop/UDisks2/drives/Samsung_SSD_860_EVO_1TB_SERIAL0001"
+     },
+     "Size": {
+      "type": "t",
+      "data": 1000204886016
+     },
+     "Id": {
+      "type": "s",
+      "data": "by-id-ata-Samsung_SSD_860_EVO_1TB_SERIAL0001"
+     }
+    }
+   },
+   "/org/freedesktop/UDisks2/block_devices/nvme1n1": {
+    "org.freedesktop.UDisks2.Block": {
+     "Device": {
+      "type": "ay",
+      "data": [
+       47,
+       100,
+       101,
+       118,
+       47,
+       110,
+       118,
+       109,
+       101,
+       49,
+       110,
+       49,
+       0
+      ]
+     },
+     "Drive": {
+      "type": "o",
+      "data": "/org/freedesktop/UDisks2/drives/Samsung_SSD_980_1TB_SERIAL0002"
+     },
+     "Size": {
+      "type": "t",
+      "data": 1000204886016
+     },
+     "Id": {
+      "type": "s",
+      "data": "by-id-nvme-Samsung_SSD_980_1TB_SERIAL0002"
+     }
+    }
+   },
+   "/org/freedesktop/UDisks2/block_devices/nvme0n1": {
+    "org.freedesktop.UDisks2.Block": {
+     "Device": {
+      "type": "ay",
+      "data": [
+       47,
+       100,
+       101,
+       118,
+       47,
+       110,
+       118,
+       109,
+       101,
+       48,
+       110,
+       49,
+       0
+      ]
+     },
+     "Drive": {
+      "type": "o",
+      "data": "/org/freedesktop/UDisks2/drives/Samsung_SSD_980_PRO_2TB_SERIAL0003"
+     },
+     "Size": {
+      "type": "t",
+      "data": 2000398934016
+     },
+     "Id": {
+      "type": "s",
+      "data": "by-id-nvme-Samsung_SSD_980_PRO_2TB_SERIAL0003"
+     }
+    }
+   },
+   "/org/freedesktop/UDisks2/block_devices/zram0": {
+    "org.freedesktop.UDisks2.Block": {
+     "Device": {
+      "type": "ay",
+      "data": [
+       47,
+       100,
+       101,
+       118,
+       47,
+       122,
+       114,
+       97,
+       109,
+       48,
+       0
+      ]
+     },
+     "Drive": {
+      "type": "o",
+      "data": "/"
+     },
+     "Size": {
+      "type": "t",
+      "data": 1000
+     },
+     "Id": {
+      "type": "s",
+      "data": ""
+     }
+    }
+   }
+  }
+ ]
+}

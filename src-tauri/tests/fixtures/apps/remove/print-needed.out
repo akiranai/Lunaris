@@ -1,0 +1,2 @@
+:: removing example-lib breaks dependency 'example-lib' required by example-plugin
+:: removing example-lib breaks dependency 'libexample.so=1-64' required by example-editor

@@ -1,0 +1,464 @@
+//! Readers for the machine's own sensors. Every reader takes `root`, the path
+//! that stands for `/`, so tests can point it at a fixture tree. A missing or
+//! unreadable file is never an error: that reading is simply absent.
+
+pub mod battery;
+pub mod cpu;
+pub mod disks;
+pub mod fanheat;
+pub mod gpu;
+pub mod hwmon;
+pub mod mem;
+pub mod pressure;
+pub mod swap;
+pub mod net;
+
+use std::fs;
+use std::path::Path;
+
+/// File contents with surrounding whitespace removed; `None` if unreadable.
+pub(crate) fn read_trim(path: &Path) -> Option<String> {
+    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+}
+
+pub(crate) fn read_u64(path: &Path) -> Option<u64> {
+    read_trim(path)?.parse().ok()
+}
+
+use disks::{Drive, Unmounted};
+use gpu::{Gpu, GpuSource};
+use serde::Serialize;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CpuView {
+    pub load_pct: f32,
+    pub per_thread: Vec<f32>,
+    pub temp_c: Option<f32>,
+    pub freq_mhz: Option<f32>,
+    pub watts: Option<f32>,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MemView {
+    pub total_kb: u64,
+    pub used_kb: u64,
+    pub swap_total_kb: u64,
+    pub swap_used_kb: u64,
+    pub stick_temps_c: Vec<f32>,
+    /// The kernel's memory-pressure figures; None when this kernel does not give them.
+    pub pressure: Option<pressure::Pressure>,
+    /// What the figures above mean (none / some / real), from `pressure::level`.
+    pub pressure_level: pressure::Level,
+    pub swap_kind: swap::SwapKind,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Rates {
+    pub read_bps: u64,
+    pub write_bps: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Rates2 {
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LockedView {
+    pub id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Sample {
+    pub t_ms: i64,
+    pub cpu: CpuView,
+    pub gpus: Vec<Gpu>,
+    pub mem: MemView,
+    pub drives: Vec<Drive>,
+    pub unmounted: Vec<Unmounted>,
+    pub io: Rates,
+    pub net: Rates2,
+    pub batteries: Vec<battery::Battery>,
+    pub locked: Vec<LockedView>,
+    /// Fans that are turning, and voltages the board names; empty until the board's driver is loaded.
+    pub fans: Vec<hwmon::Fan>,
+    pub volts: Vec<hwmon::Volt>,
+    pub uptime_secs: u64,
+}
+
+/// Counters seen at the previous sample, to turn totals into rates.
+struct Previous {
+    t_ms: i64,
+    cpu: cpu::CpuTimes,
+    io: disks::IoCounters,
+    net: net::NetCounters,
+    energy_uj: Option<u64>,
+}
+
+pub struct Collector {
+    root: PathBuf,
+    gpus: Vec<Box<dyn GpuSource>>,
+    prev: Option<Previous>,
+    /// The fastest each fan has been seen since Lunaris started (for the Overview's fan bars).
+    fan_max: std::collections::BTreeMap<String, u32>,
+}
+
+fn real_statvfs(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid NUL-terminated path and `st` is a properly sized, writable statvfs.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let unit = st.f_frsize as u64;
+    Some((st.f_blocks as u64 * unit, (st.f_blocks as u64).saturating_sub(st.f_bfree as u64) * unit))
+}
+
+/// The processor package's energy counter and the value at which it wraps.
+fn read_energy(root: &Path) -> Option<(u64, u64)> {
+    let mut zones: Vec<PathBuf> = fs::read_dir(root.join("sys/class/powercap")).ok()?.flatten().map(|e| e.path()).collect();
+    zones.sort();
+    let readable = |z: &PathBuf| read_u64(&z.join("energy_uj"));
+    let zone = zones
+        .iter()
+        .find(|z| read_trim(&z.join("name")).is_some_and(|n| n.starts_with("package")) && readable(z).is_some())
+        .or_else(|| zones.iter().find(|z| readable(z).is_some()))?;
+    Some((readable(zone)?, read_u64(&zone.join("max_energy_range_uj")).unwrap_or(u64::MAX)))
+}
+
+fn per_second(delta: u64, dt_ms: i64) -> u64 {
+    if dt_ms <= 0 {
+        0
+    } else {
+        (delta as u128 * 1000 / dt_ms as u128) as u64
+    }
+}
+
+impl Collector {
+    pub fn new(root: PathBuf, gpus: Vec<Box<dyn GpuSource>>) -> Self {
+        Self { root, gpus, prev: None, fan_max: Default::default() }
+    }
+
+    /// The real machine: graphics from NVIDIA's library and amdgpu sysfs.
+    pub fn system() -> Self {
+        let root = PathBuf::from("/");
+        let gpus: Vec<Box<dyn GpuSource>> = vec![Box::new(gpu::NvmlSource::new()), Box::new(gpu::AmdSysfsSource::new(root.clone()))];
+        Self::new(root, gpus)
+    }
+
+    pub fn collect(&mut self, now_ms: i64) -> Sample {
+        let root = self.root.as_path();
+        let times = cpu::read_cpu_times(root);
+        let io_now = disks::read_io(root);
+        let net_now = net::read_net(root);
+        let energy = read_energy(root);
+
+        let (mut load, mut per_thread, mut watts) = (0.0, vec![0.0; times.thread_count()], None);
+        let (mut io, mut net) = (Rates { read_bps: 0, write_bps: 0 }, Rates2 { rx_bps: 0, tx_bps: 0 });
+        if let Some(p) = &self.prev {
+            let dt = now_ms - p.t_ms;
+            (load, per_thread) = cpu::load_pct(&p.cpu, &times);
+            io = Rates { read_bps: per_second(io_now.read_bytes.saturating_sub(p.io.read_bytes), dt), write_bps: per_second(io_now.write_bytes.saturating_sub(p.io.write_bytes), dt) };
+            net = Rates2 { rx_bps: per_second(net_now.rx.saturating_sub(p.net.rx), dt), tx_bps: per_second(net_now.tx.saturating_sub(p.net.tx), dt) };
+            if let (Some(before), Some((now, max)), true) = (p.energy_uj, energy, dt > 0) {
+                let used = if now >= before { now - before } else { max.saturating_sub(before).saturating_add(now) };
+                watts = Some((used as f64 / 1e6 / (dt as f64 / 1000.0)) as f32);
+            }
+        }
+
+        let mut gpus: Vec<Gpu> = self.gpus.iter_mut().flat_map(|s| s.read()).collect();
+        gpus.sort_by_key(|g| g.kind); // stable: discrete first, order kept within a kind
+
+        let m = mem::read_mem(root);
+        let pr = pressure::read(root);
+        let (mut fans, volts) = (hwmon::fans(root), hwmon::volts(root));
+        for f in &mut fans {
+            let top = self.fan_max.entry(f.label.clone()).or_insert(0);
+            *top = (*top).max(f.rpm);
+            f.max_rpm = *top;
+        }
+        let mut sample = Sample {
+            t_ms: now_ms,
+            cpu: CpuView { load_pct: load, per_thread, temp_c: hwmon::cpu_temp_c(root), freq_mhz: cpu::cpu_freq_mhz(root), watts, model: cpu::cpu_model(root) },
+            gpus,
+            mem: MemView { total_kb: m.total_kb, used_kb: m.used_kb, swap_total_kb: m.swap_total_kb, swap_used_kb: m.swap_used_kb, stick_temps_c: hwmon::ram_temps_c(root), pressure: pr, pressure_level: pressure::level(pr.as_ref()), swap_kind: swap::kind_at(root) },
+            drives: disks::mounted_drives(root, &real_statvfs),
+            unmounted: disks::unmounted_disks(root),
+            io,
+            net,
+            batteries: battery::batteries(root),
+            locked: locked_from(root, fans.is_empty(), volts.is_empty())
+                .into_iter()
+                .map(|(k, why)| LockedView {
+                    id: match k {
+                        Locked::CpuWatts => "cpu_watts",
+                        Locked::Fans => "fans",
+                        Locked::BoardVolts => "board_volts",
+                    }
+                    .to_string(),
+                    reason: why.to_string(),
+                })
+                .collect(),
+            fans,
+            volts,
+            uptime_secs: read_trim(&root.join("proc/uptime")).and_then(|u| u.split_whitespace().next()?.split('.').next()?.parse().ok()).unwrap_or(0),
+        };
+        // Which temperature each fan sits next to: a guess from its name, worded as such in the window.
+        let temps = fanheat::temps_of(&sample);
+        for f in &mut sample.fans {
+            f.follows = fanheat::pair(&f.label, &temps);
+        }
+        self.prev = Some(Previous { t_ms: now_ms, cpu: times, io: io_now, net: net_now, energy_uj: energy.map(|e| e.0) });
+        sample
+    }
+}
+
+
+/// Readings this machine cannot give, so the app can say why they are missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Locked {
+    CpuWatts,
+    Fans,
+    BoardVolts,
+}
+
+/// True when some powercap zone has an `energy_uj` this user may read.
+fn energy_counter_readable(root: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(root.join("sys/class/powercap")) else { return false };
+    rd.flatten().any(|e| fs::read_to_string(e.path().join("energy_uj")).is_ok())
+}
+
+pub fn locked(root: &Path) -> Vec<(Locked, &'static str)> {
+    locked_from(root, hwmon::fans(root).is_empty(), hwmon::volts(root).is_empty())
+}
+
+/// Same, from fan and voltage lists the caller already read (the sampler scans hwmon once per sample).
+pub fn locked_from(root: &Path, no_fans: bool, no_volts: bool) -> Vec<(Locked, &'static str)> {
+    let mut out = Vec::new();
+    if !energy_counter_readable(root) {
+        out.push((Locked::CpuWatts, "Processor power use can only be read by an administrator on this computer."));
+    }
+    if no_fans {
+        out.push((Locked::Fans, "This computer does not report fan speeds."));
+    }
+    if no_volts {
+        out.push((Locked::BoardVolts, "This computer does not report motherboard voltages."));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testutil::*;
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn minimal_root_gives_none_and_all_locked() {
+        let root = fixture("sysroot-minimal");
+        let l = locked(&root);
+        assert_eq!(l.iter().map(|(k, _)| *k).collect::<Vec<_>>(), vec![Locked::CpuWatts, Locked::Fans, Locked::BoardVolts]);
+        assert!(l.iter().all(|(_, why)| !why.is_empty()));
+        assert_eq!(hwmon::cpu_temp_c(&root), None);
+        assert!(hwmon::ram_temps_c(&root).is_empty());
+        assert_eq!(cpu::cpu_freq_mhz(&root), None);
+        assert!(battery::batteries(&root).is_empty());
+    }
+
+    #[test]
+    fn desktop_without_readable_sensors_is_locked() {
+        // the fixture has a powercap zone but no readable energy counter, no fans, only GPU volts
+        assert_eq!(locked(&fixture("sysroot-desktop")).len(), 3);
+    }
+
+    #[test]
+    fn readable_sensors_unlock_their_readings() {
+        let t = temp_copy("sysroot-desktop");
+        put(t.path(), "sys/class/powercap/intel-rapl:0/energy_uj", "12345\n");
+        assert!(!locked(t.path()).iter().any(|(k, _)| *k == Locked::CpuWatts));
+        put(t.path(), "sys/class/hwmon/hwmon5/fan1_input", "900\n");
+        assert!(!locked(t.path()).iter().any(|(k, _)| *k == Locked::Fans));
+        put(t.path(), "sys/class/hwmon/hwmon5/in0_input", "1200\n");
+        assert!(locked(t.path()).iter().any(|(k, _)| *k == Locked::BoardVolts), "an unnamed voltage is not shown, so it does not unlock");
+        put(t.path(), "sys/class/hwmon/hwmon9/in0_input", "1200\n"); // the graphics chip
+        put(t.path(), "sys/class/hwmon/hwmon9/in0_label", "vddgfx\n");
+        assert!(locked(t.path()).iter().any(|(k, _)| *k == Locked::BoardVolts), "a graphics chip's voltage is not the board's");
+        put(t.path(), "sys/class/hwmon/hwmon5/in0_label", "Vcore\n");
+        assert!(locked(t.path()).is_empty());
+    }
+
+
+    // ---- collector ----
+
+    use super::gpu::{Gpu, GpuKind, GpuSource};
+
+    fn card(name: &str, kind: GpuKind) -> Gpu {
+        Gpu { name: name.into(), kind, load_pct: Some(1.0), temp_c: None, watts: None, clock_mhz: None, vram_used_mb: None, vram_total_mb: None, volts: None, power_limit_w: None }
+    }
+
+    struct Scripted(Vec<Vec<Gpu>>);
+    impl GpuSource for Scripted {
+        fn read(&mut self) -> Vec<Gpu> {
+            if self.0.len() > 1 { self.0.remove(0) } else { self.0.first().cloned().unwrap_or_default() }
+        }
+    }
+
+    #[test]
+    fn the_sample_carries_the_pressure_figures_the_level_and_the_swap_kind() {
+        let t = temp_copy("sysroot-desktop");
+        let s = Collector::new(t.path().to_path_buf(), vec![]).collect(10_000);
+        assert_eq!(s.mem.pressure.map(|p| p.some_avg60), Some(0.12));
+        assert_eq!(s.mem.pressure_level, pressure::Level::None);
+        assert_eq!(s.mem.swap_kind, swap::SwapKind::Zram);
+        // A kernel without the file: no figure, level none.
+        std::fs::remove_file(t.path().join("proc/pressure/memory")).unwrap();
+        let s = Collector::new(t.path().to_path_buf(), vec![]).collect(10_000);
+        assert!(s.mem.pressure.is_none() && s.mem.pressure_level == pressure::Level::None);
+    }
+
+    #[test]
+    fn collector_first_sample_has_zero_rates_then_real_rates() {
+        let t = temp_copy("sysroot-amd");
+        put(t.path(), "sys/block/sda/size", "1000\n");
+        put(t.path(), "proc/diskstats", "8 0 sda 1 0 100 0 1 0 200 0 0 0 0\n");
+        let mut c = Collector::new(t.path().to_path_buf(), vec![]);
+        let a = c.collect(10_000);
+        assert_eq!((a.io.read_bps, a.io.write_bps, a.net.rx_bps, a.net.tx_bps), (0, 0, 0, 0));
+        assert_eq!((a.cpu.load_pct, a.cpu.per_thread.clone()), (0.0, vec![0.0, 0.0]));
+        assert_eq!((a.uptime_secs, a.mem.total_kb, a.mem.used_kb), (1000, 1000, 600));
+        put(t.path(), "proc/diskstats", "8 0 sda 1 0 1100 0 1 0 2200 0 0 0 0\n"); // +1000 and +2000 sectors
+        put(t.path(), "proc/net/dev", "Inter-|\n face |\n eth0: 3000 1 0 0 0 0 0 0 9000 1 0 0 0 0 0 0\n");
+        put(t.path(), "proc/stat", "cpu  200 0 200 1000 0 0 0 0 0 0\ncpu0 100 0 100 500 0 0 0 0 0 0\ncpu1 100 0 100 500 0 0 0 0 0 0\n");
+        let b = c.collect(12_000); // two seconds later
+        assert_eq!((b.io.read_bps, b.io.write_bps), (256_000, 512_000));
+        assert_eq!((b.net.rx_bps, b.net.tx_bps), (1000, 2000));
+        assert!((b.cpu.load_pct - 50.0).abs() < 0.01, "{}", b.cpu.load_pct);
+        assert_eq!(b.t_ms, 12_000);
+    }
+
+    #[test]
+    fn fans_carry_their_fastest_speed_so_far_and_the_temperature_they_sit_next_to() {
+        let t = temp_copy("sysroot-board");
+        let mut c = Collector::new(t.path().to_path_buf(), vec![]);
+        let a = c.collect(1000);
+        let cpu_fan = a.fans.iter().find(|f| f.label == "CPU Fan").unwrap();
+        assert_eq!((cpu_fan.rpm, cpu_fan.max_rpm), (1204, 1204));
+        // The label says "CPU": it goes with the processor, if the processor has a temperature here.
+        assert_eq!(cpu_fan.follows.as_ref().map(|f| f.kind), a.cpu.temp_c.map(|_| "processor"));
+        put(t.path(), "sys/class/hwmon/hwmon3/fan1_input", "800\n");
+        let b = c.collect(2000);
+        let f = b.fans.iter().find(|f| f.label == "CPU Fan").unwrap();
+        assert_eq!((f.rpm, f.max_rpm), (800, 1204), "the highest seen is kept");
+    }
+
+    #[test]
+    fn counters_going_backwards_give_zero_not_a_wrap() {
+        let t = temp_copy("sysroot-amd");
+        let mut c = Collector::new(t.path().to_path_buf(), vec![]);
+        c.collect(0);
+        put(t.path(), "proc/net/dev", "Inter-|\n face |\n eth0: 10 1 0 0 0 0 0 0 10 1 0 0 0 0 0 0\n");
+        let s = c.collect(1000);
+        assert_eq!((s.net.rx_bps, s.net.tx_bps), (0, 0));
+    }
+
+    #[test]
+    fn gpu_source_that_starts_failing_drops_out_and_sample_continues() {
+        let t = temp_copy("sysroot-amd");
+        let src = Scripted(vec![vec![card("A", GpuKind::Discrete)], vec![]]);
+        let mut c = Collector::new(t.path().to_path_buf(), vec![Box::new(src)]);
+        assert_eq!(c.collect(0).gpus.len(), 1);
+        let s = c.collect(1000);
+        assert!(s.gpus.is_empty());
+        assert_eq!(s.mem.total_kb, 1000);
+    }
+
+    #[test]
+    fn discrete_listed_before_integrated() {
+        let t = temp_copy("sysroot-amd");
+        let a = Scripted(vec![vec![card("igpu", GpuKind::Integrated)]]);
+        let b = Scripted(vec![vec![card("dgpu", GpuKind::Discrete)]]);
+        let mut c = Collector::new(t.path().to_path_buf(), vec![Box::new(a), Box::new(b)]);
+        let names: Vec<_> = c.collect(0).gpus.into_iter().map(|g| g.name).collect();
+        assert_eq!(names, ["dgpu", "igpu"]);
+    }
+
+    #[test]
+    fn cpu_watts_come_from_the_energy_counter_with_wraparound() {
+        let t = temp_copy("sysroot-amd");
+        let z = "sys/class/powercap/intel-rapl:0";
+        put(t.path(), &format!("{z}/name"), "package-0\n");
+        put(t.path(), &format!("{z}/max_energy_range_uj"), "1000000\n");
+        put(t.path(), &format!("{z}/energy_uj"), "900000\n");
+        let mut c = Collector::new(t.path().to_path_buf(), vec![]);
+        let a = c.collect(0);
+        assert_eq!(a.cpu.watts, None);
+        assert!(!a.locked.iter().any(|l| l.id == "cpu_watts"));
+        put(t.path(), &format!("{z}/energy_uj"), "100000\n"); // wrapped: 200000 uJ in 2 s
+        assert_eq!(c.collect(2000).cpu.watts, Some(0.1));
+    }
+
+    #[test]
+    fn unreadable_energy_is_reported_as_locked_with_a_reason() {
+        let t = temp_copy("sysroot-amd");
+        let s = Collector::new(t.path().to_path_buf(), vec![]).collect(0);
+        assert_eq!(s.cpu.watts, None);
+        let l = s.locked.iter().find(|l| l.id == "cpu_watts").unwrap();
+        assert!(l.reason.contains("administrator"));
+    }
+
+    #[test]
+    fn unreadable_energy_counter_is_locked() {
+        let t = temp_copy("sysroot-desktop");
+        let f = t.path().join("sys/class/powercap/intel-rapl:0/energy_uj");
+        fs::write(&f, "12345\n").unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_to_string(&f).is_ok() {
+            return; // running as root: permissions do not apply
+        }
+        assert!(locked(t.path()).iter().any(|(k, _)| *k == Locked::CpuWatts));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod testutil {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    pub fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
+    }
+
+    /// Copy a tree, keeping symlinks as symlinks.
+    pub fn copy_tree(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for e in fs::read_dir(from).unwrap().flatten() {
+            let (src, dst) = (e.path(), to.join(e.file_name()));
+            let ft = e.file_type().unwrap();
+            if ft.is_symlink() {
+                std::os::unix::fs::symlink(fs::read_link(&src).unwrap(), &dst).unwrap();
+            } else if ft.is_dir() {
+                copy_tree(&src, &dst);
+            } else {
+                fs::copy(&src, &dst).unwrap();
+            }
+        }
+    }
+
+    /// A writable copy of a fixture tree.
+    pub fn temp_copy(name: &str) -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        copy_tree(&fixture(name), t.path());
+        t
+    }
+
+    pub fn put(root: &Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+}

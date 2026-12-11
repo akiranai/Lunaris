@@ -1,0 +1,52 @@
+/* Lunaris design tokens. Copied from renderer/css/observatory.css (:root); a test keeps them equal. */
+:root {
+  --bg: #0B0E20; /* Window background: deep night blue, shown before the sky draws */
+  --bg-glow: #8476E6; /* Lavender glow low in the sky */
+  --bg-glow-2: #E59AAE; /* Rose haze near the horizon */
+  --panel: #171B38; /* Solid panel and dialog fill */
+  --card: color-mix(in srgb, var(--panel) 66%, transparent); /* Translucent card fill over the sky (panel at 66%) */
+  --card-edge: color-mix(in srgb, var(--c2) 10%, transparent); /* Card border: a faint lavender line */
+  --card-sheen: rgba(255, 255, 255, 0.04); /* Top highlight inside a floating card */
+  --tile: rgba(255, 255, 255, 0.035); /* Small inset tile inside a card */
+  --track: rgba(255, 255, 255, 0.07); /* Empty part of a gauge, bar or meter */
+  --divider: color-mix(in srgb, var(--c2) 8%, transparent); /* Hairline between sections */
+  --nav-bg: color-mix(in srgb, var(--bg) 55%, transparent); /* Sidebar fill, translucent */
+  --line: color-mix(in srgb, var(--c2) 14%, transparent); /* Border for inputs, list rows and chips */
+  --text: #F1EADB; /* Primary text: warm ivory */
+  --muted: #A5A9C6; /* Secondary text */
+  --label: #8E93B5; /* Small labels (at least 4.5:1 on a card) */
+  --nav-text: #B9BCD6; /* Navigation entries and list names */
+  --text-soft: #CFD1E6; /* Softer body text */
+  --accent: #E3B866; /* The one accent: warm gold */
+  --accent-text: #F4DBA6; /* Lighter gold for text on dark */
+  --on-accent: #1A1530; /* Text on a gold fill */
+  --c1: #E3B866; /* Part colour 1: gold (processor) */
+  --c1-text: #E9C47D; /* Text tint for part 1 */
+  --c2: #A9A6FF; /* Part colour 2: lavender (graphics) */
+  --c2-text: #BDBAFF; /* Text tint for part 2 */
+  --c3: #6FD6B0; /* Part colour 3: teal green (memory), also "cool/healthy" */
+  --c3-text: #8FE3C4; /* Text tint for part 3 */
+  --c4: #E59AAE; /* Part colour 4: rose (drives), also "danger" */
+  --c4-text: #F2AAB7; /* Text tint for part 4 */
+  --c5: #8fd0ff; /* Series colour 5: pale sky blue */
+  --c6: #6abfbf; /* Series colour 6: deep teal */
+  --hot: #E8909F; /* Hot temperature tone: soft rose */
+  --danger: var(--c4); /* Destructive actions and errors (same as rose) */
+  --font-serif: "Cormorant Garamond", "Cormorant", "DM Serif Display", Georgia, serif; /* Titles and numbers of emphasis */
+  --font-sans: "Manrope", "DM Sans", system-ui, sans-serif; /* Body, labels, numbers */
+  --font-mono: ui-monospace, "DM Mono", monospace; /* Commands and logs */
+  --serif-weight: 600; /* Weight for serif titles */
+  --fs: 1; /* Text scale; 1.1 from 1700px wide, 1.22 from 2200px */
+  --page-max: 2400px; /* Widest the content grows */
+  --pad: clamp(18px, 2.8vw, 40px); /* Page padding, grows with the window */
+  --warn: #f2a65a; /* Warning: amber */
+  --alarm: #f2646a; /* Alarm: red */
+  --glass: var(--card); /* Alias of the card fill */
+  --edge: var(--card-edge); /* Alias of the card border */
+  --edge-hover: color-mix(in srgb, var(--accent) 32%, transparent); /* Card or button border on hover (gold 32%) */
+  --sheen: var(--card-sheen); /* Alias of the card sheen */
+  --ease-out: cubic-bezier(.2, .7, .2, 1); /* The one easing curve for arrivals */
+}
+/* Text scale steps (from observatory.css): */
+/* @media (min-width: 1700px) { :root { --fs: 1.1; } } */
+/* @media (min-width: 2200px) { :root { --fs: 1.22; } } */

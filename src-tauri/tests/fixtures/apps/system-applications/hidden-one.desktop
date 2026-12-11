@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Hidden One
+NoDisplay=true
+Exec=/usr/bin/example-editor

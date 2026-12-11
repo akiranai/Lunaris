@@ -1,0 +1,5 @@
+[Path]
+PathChanged=/tmp/x
+
+[Install]
+WantedBy=default.target

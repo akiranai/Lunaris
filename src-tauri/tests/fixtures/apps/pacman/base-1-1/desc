@@ -1,0 +1,16 @@
+%NAME%
+base
+
+%VERSION%
+1-1
+
+%SIZE%
+0
+
+%DEPENDS%
+example-shell
+example-core
+
+%VALIDATION%
+pgp
+

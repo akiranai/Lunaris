@@ -1,0 +1,32 @@
+{
+  "productName": "Lunaris",
+  "version": "0.1.0",
+  "identifier": "dev.lunaris.app",
+  "build": {
+    "frontendDist": "../renderer"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Lunaris",
+        "width": 1180,
+        "height": 760,
+        "minWidth": 960,
+        "minHeight": 620,
+        "backgroundColor": "#060818",
+        "resizable": true,
+        "visible": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' ipc: http://ipc.localhost; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src ipc: http://ipc.localhost"
+    },
+    "withGlobalTauri": true
+  },
+  "bundle": {
+    "active": false,
+    "targets": [],
+    "icon": ["icons/icon.png"]
+  }
+}

@@ -1,0 +1,4 @@
+[Desktop Entry]
+Type=Application
+Name=Accessibility example
+Exec=at-spi-example

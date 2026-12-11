@@ -1,0 +1,21 @@
+[2026-11-29T01:17:49+0100] [PACMAN] Running 'pacman -Syu'
+[2026-11-29T01:17:50+0100] [PACMAN] starting full system upgrade
+[2026-11-29T01:17:53+0100] [ALPM] running '05-snap-pac-pre.hook'...
+[2026-11-29T01:17:54+0100] [ALPM] transaction started
+[2026-11-29T01:17:55+0100] [ALPM] upgraded bash (5.3.9-1 -> 5.3.20-2)
+[2026-11-29T01:17:56+0100] [ALPM] upgraded zlib (1.3.1-2 -> 1.3.2-1)
+[2026-11-29T01:18:34+0100] [ALPM] transaction completed
+[2026-11-29T01:18:35+0100] [ALPM] running '35-systemd-update.hook'...
+[2026-11-29T01:18:36+0100] [ALPM] running 'zz-snap-pac-post.hook'...
+[2026-12-08T10:31:40+0100] [PACMAN] Running 'pacman -S rust-analyzer'
+[2026-12-08T10:31:41+0100] [ALPM] transaction started
+[2026-12-08T10:31:42+0100] [ALPM] upgraded rust-analyzer (20260801-1.1 -> 20260907-1.1)
+[2026-12-08T10:31:42+0100] [ALPM] transaction completed
+[2026-12-08T11:24:11+0100] [PACMAN] Running 'pacman -R example-gaming-bundle'
+[2026-12-08T11:24:24+0100] [ALPM] transaction started
+[2026-12-08T11:24:24+0100] [ALPM] removed example-gaming-bundle (1.0.0-4)
+[2026-12-08T11:24:24+0100] [ALPM] transaction completed
+[2026-12-08T13:34:44+0100] [PACMAN] Running 'pacman -S --asdeps vulkan-headers'
+[2026-12-08T13:34:46+0100] [ALPM] transaction started
+[2026-12-08T13:34:46+0100] [ALPM] installed vulkan-headers (1:1.4.363.0-1)
+[2026-12-08T13:34:46+0100] [ALPM] transaction completed

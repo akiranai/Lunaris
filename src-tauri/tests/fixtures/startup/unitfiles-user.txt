@@ -1,0 +1,7 @@
+example-fixer.path        enabled enabled
+example-fixer.timer       enabled enabled
+sound-example.service     enabled enabled
+sound-example.socket      enabled enabled
+xdg-example.service       enabled enabled
+example-updater.timer     enabled enabled
+portal-example.service    enabled enabled

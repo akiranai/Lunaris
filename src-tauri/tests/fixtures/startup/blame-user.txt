@@ -1,0 +1,5 @@
+3.729s example-updater.service
+2.257s example-fixer.service
+ 425ms portal-example.service
+  98ms example-runner@a1.service
+  12us tiny.service

@@ -1,0 +1,5 @@
+org.example.Viewer	Example Viewer	232.8 MB	system
+org.example.Notes	Example Notes	1.2 GB	user
+org.example.Tiny	Tiny	12 bytes	user
+org.example.Odd	Odd Size	lots	system
+not an app line

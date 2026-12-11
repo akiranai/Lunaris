@@ -1,0 +1,4 @@
+{"home":[
+{"subvolume":"/home","number":0,"default":false,"active":false,"type":"single","pre-number":null,"date":"","user":"root","used-space":null,"cleanup":"","description":"current","userdata":{}},
+{"subvolume":"/home","number":5,"default":false,"active":false,"type":"mystery","pre-number":null,"date":"2026-12-02 10:00:00","user":"root","used-space":1048576,"cleanup":"","description":"from a newer tool","userdata":{},"future-key":[1,2,3]}
+]}

@@ -1,0 +1,5 @@
+example-network.service  enabled disabled
+example-daemon.service   enabled disabled
+example-daemon.timer     enabled disabled
+getty@.service           enabled enabled
+example.socket           enabled disabled

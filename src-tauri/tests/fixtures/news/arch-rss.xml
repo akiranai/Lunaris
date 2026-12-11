@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:atom="http://www.w3.org/2005/Atom">
+  <channel>
+    <title>Example Arch news</title>
+    <link>https://archlinux.org/news/</link>
+    <atom:link href="https://archlinux.org/feeds/news/" rel="self"/>
+    <description>Invented fixture</description>
+    <item>
+      <title>Example package needs manual intervention</title>
+      <link>https://archlinux.org/news/example-package-manual-intervention/</link>
+      <description><![CDATA[<p>The <code>example-pkg</code> package &amp; its helpers changed.</p>
+<p>Before upgrading, stop the example service and remove the old <em>config</em>.</p><script>alert(1)</script><style>p { color: red }</style>]]></description>
+      <pubDate>Tue, 08 Dec 2026 10:30:00 +0000</pubDate>
+      <dc:creator>Someone</dc:creator>
+      <guid isPermaLink="true">https://archlinux.org/news/example-package-manual-intervention/</guid>
+    </item>
+    <item>
+      <title>Plain announcement about a mirror</title>
+      <link>https://archlinux.org/news/mirror-announcement/</link>
+      <description>&lt;p&gt;A new mirror joined.&lt;/p&gt; Nothing to do.</description>
+      <pubDate>Sat, 28 Nov 2026 08:00:00 GMT</pubDate>
+    </item>
+    <item>
+      <title>An old note</title>
+      <link>https://archlinux.org/news/old-note/</link>
+      <description>From long ago.</description>
+      <pubDate>Mon, 01 Jun 2026 08:00:00 +0200</pubDate>
+    </item>
+    <item>
+      <title>Link elsewhere</title>
+      <link>https://evil.example.com/news/x</link>
+      <description>The link goes to another host.</description>
+      <pubDate>Tue, 08 Dec 2026 11:00:00 +0000</pubDate>
+    </item>
+    <item>
+      <title>Plain http link</title>
+      <link>http://archlinux.org/news/plain/</link>
+      <description>Not https.</description>
+      <pubDate>Tue, 08 Dec 2026 12:00:00 +0000</pubDate>
+    </item>
+    <item>
+      <title>No date at all</title>
+      <link>https://archlinux.org/news/no-date/</link>
+      <description>This item has no date.</description>
+    </item>
+  </channel>
+</rss>

@@ -1,0 +1,12 @@
+{"root":[
+{"subvolume":"/","number":0,"default":false,"active":false,"type":"single","pre-number":null,"date":"","user":"root","used-space":null,"cleanup":"","description":"current","userdata":{}},
+{"subvolume":"/","number":1,"default":false,"active":false,"type":"single","pre-number":null,"date":"2026-11-20 09:12:44","user":"root","used-space":null,"cleanup":"","description":"fresh install","userdata":{"important":"yes"}},
+{"subvolume":"/","number":2,"default":true,"active":true,"type":"single","pre-number":null,"date":"2026-11-21 18:03:10","user":"root","used-space":null,"cleanup":"number","description":"system in use","userdata":{}},
+{"subvolume":"/","number":10,"default":false,"active":false,"type":"pre","pre-number":null,"date":"2026-12-01 08:30:01","user":"root","used-space":null,"cleanup":"number","description":"pacman -Syu","userdata":{"important":"no"}},
+{"subvolume":"/","number":11,"default":false,"active":false,"type":"post","pre-number":10,"date":"2026-12-01 08:41:57","user":"root","used-space":null,"cleanup":"number","description":"pacman -Syu","userdata":{}},
+{"subvolume":"/","number":12,"default":false,"active":false,"type":"single","pre-number":null,"date":"2026-12-02 10:00:00","user":"root","used-space":null,"cleanup":"timeline","description":"timeline","userdata":{}},
+{"subvolume":"/","number":13,"default":false,"active":false,"type":"single","pre-number":null,"date":"2026-12-02 11:00:00","user":"root","used-space":null,"cleanup":"number","description":"boot","userdata":{}},
+{"subvolume":"/","number":14,"default":false,"active":false,"type":"single","pre-number":null,"date":"2026-12-03 14:22:05","user":"alice","used-space":null,"cleanup":"","description":"Before the big change","userdata":{}},
+{"subvolume":"/","number":15,"default":false,"active":false,"type":"pre","pre-number":null,"date":"2026-12-04 07:55:12","user":"root","used-space":null,"cleanup":"number","description":"pacman -S example","userdata":{}},
+{"subvolume":"/","number":16,"default":false,"active":false,"type":"single","pre-number":null,"date":"2026-12-05 12:00:00","user":"root","used-space":null,"cleanup":"number","description":"something else","userdata":{}}
+]}

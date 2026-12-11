@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Example Editor
+Name[de]=Beispiel-Editor
+Exec=/usr/bin/example-editor %F

@@ -1,0 +1,16 @@
+"AppState"
+{
+	"appid"		"1000001"
+	"name"		"Example Game"
+	"StateFlags"		"4"
+	"installdir"		"x"
+	"LastPlayed"		"1780000000"
+	"SizeOnDisk"		"4294967296"
+	"InstalledDepots"
+	{
+		"1"
+		{
+			"name"		"depot"
+		}
+	}
+}

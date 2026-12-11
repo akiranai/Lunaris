@@ -1,0 +1,28 @@
+{
+  "accent": "#44aa88",
+  "appUsage": {
+    "example-editor": {
+      "n": 4,
+      "t": 1790000000000
+    },
+    "org.example.Viewer": {
+      "n": 2,
+      "t": 1780000000
+    },
+    "count-only": {
+      "n": 9
+    },
+    "zero-time": {
+      "n": 3,
+      "t": 0
+    },
+    "bad-time": {
+      "n": 3,
+      "t": "yesterday"
+    },
+    "future-app": {
+      "n": 1,
+      "t": 99999999999999
+    }
+  }
+}

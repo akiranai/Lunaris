@@ -1,0 +1,16 @@
+"AppState"
+{
+	"appid"		"1000004"
+	"name"		"Example Racer"
+	"StateFlags"		"4"
+	"installdir"		"x"
+	"LastPlayed"		"1790000000"
+	"SizeOnDisk"		"1073741824"
+	"InstalledDepots"
+	{
+		"1"
+		{
+			"name"		"depot"
+		}
+	}
+}

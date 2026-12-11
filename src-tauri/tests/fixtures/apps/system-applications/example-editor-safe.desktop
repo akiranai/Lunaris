@@ -1,0 +1,4 @@
+[Desktop Entry]
+Type=Application
+Name=Example Editor (Safe Mode)
+Exec=/usr/bin/example-editor --safe %F

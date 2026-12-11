@@ -1,0 +1,6 @@
+1password 8.12.40-31 -> 8.12.48-25
+ckb-next-git 1:0.6.2.r161.g833ab509-1 -> latest-commit
+dotnet-runtime-9.0 9.0.21.sdk122-1 -> 9.0.22.sdk123-2
+dotnet-sdk-9.0 9.0.21.sdk122-1 -> 9.0.22.sdk123-2
+dotnet-targeting-pack-9.0 9.0.21.sdk122-1 -> 9.0.22.sdk123-2
+hyprwayland-scanner-git 0.4.6.r1.g62e62c1-1 -> latest-commit

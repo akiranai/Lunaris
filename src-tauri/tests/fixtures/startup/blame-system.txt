@@ -1,0 +1,5 @@
+1min 56.067s dev-disk-by\x2did-wwn\x2d0x0000000000000001.device
+1min 56.067s dev-sda.device
+2.100s example-network.service
+ 900ms example-daemon.service
+ 120ms example-daemon.timer

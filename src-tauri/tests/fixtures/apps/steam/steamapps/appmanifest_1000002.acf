@@ -1,0 +1,16 @@
+"AppState"
+{
+	"appid"		"1000002"
+	"name"		"Example Puzzle"
+	"StateFlags"		"4"
+	"installdir"		"x"
+	"LastPlayed"		"0"
+	"SizeOnDisk"		"524288000"
+	"InstalledDepots"
+	{
+		"1"
+		{
+			"name"		"depot"
+		}
+	}
+}

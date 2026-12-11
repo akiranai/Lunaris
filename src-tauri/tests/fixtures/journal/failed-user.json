@@ -1,0 +1,16 @@
+[
+ {
+  "unit": "example-launcher.service",
+  "load": "loaded",
+  "active": "failed",
+  "sub": "failed",
+  "description": "Example launcher entries"
+ },
+ {
+  "unit": "example-launcher.path",
+  "load": "loaded",
+  "active": "failed",
+  "sub": "failed",
+  "description": "Watch the example list"
+ }
+]

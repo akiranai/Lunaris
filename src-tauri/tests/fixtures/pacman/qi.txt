@@ -1,0 +1,31 @@
+Name            : libfoo-extra
+Version         : 2.1.0-1
+Description     : Example extra library
+Architecture    : x86_64
+Required By     : None
+Installed Size  : 12.50 MiB
+Install Reason  : Installed as a dependency for another package
+
+Name            : zzz-old-tool
+Version         : 1:0.9-3
+Description     : Example tool nothing needs any more
+Architecture    : any
+Required By     : None
+Installed Size  : 840.00 KiB
+Install Reason  : Installed as a dependency for another package
+
+Name            : lib32-barlib
+Version         : 1.4-2
+Description     : Example 32-bit library
+Architecture    : x86_64
+Required By     : None
+Installed Size  : 1.25 GiB
+Install Reason  : Installed as a dependency for another package
+
+Name            : gtk2-compat
+Version         : 2.24-1
+Description     : Tiny example package
+Architecture    : x86_64
+Required By     : None
+Installed Size  : 512.00 B
+Install Reason  : Installed as a dependency for another package

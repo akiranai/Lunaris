@@ -1,0 +1,12 @@
+"libraryfolders"
+{
+	"0"
+	{
+		"path"		"@ROOT@/steam"
+		"label"		""
+	}
+	"1"
+	{
+		"path"		"@ROOT@/steam-second"
+	}
+}

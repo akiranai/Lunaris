@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "mini",
+  "description": "The small mini-mode window: it can listen to readings (not send events) and be dragged. Nothing else.",
+  "windows": ["mini", "mini-moon"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "core:window:allow-start-dragging"]
+}

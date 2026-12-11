@@ -1,0 +1,273 @@
+//! Temperature chips under `/sys/class/hwmon`, found by their `name` file
+//! because the `hwmonN` numbers change between boots and driver reloads.
+
+use super::read_trim;
+use serde::Serialize;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hwmon {
+    pub name: String,
+    pub dir: PathBuf,
+}
+
+/// The number in `hwmonN`, so `hwmon2` sorts before `hwmon10`.
+fn number_of(dir: &Path) -> u64 {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix("hwmon"))
+        .and_then(|d| d.parse().ok())
+        .unwrap_or(u64::MAX)
+}
+
+/// Every chip that has a `name`, ordered by the number in the directory name.
+pub fn hwmons(root: &Path) -> Vec<Hwmon> {
+    let Ok(rd) = fs::read_dir(root.join("sys/class/hwmon")) else { return Vec::new() };
+    let mut out: Vec<Hwmon> = rd
+        .flatten()
+        .filter_map(|e| Some(Hwmon { name: read_trim(&e.path().join("name"))?, dir: e.path() }))
+        .collect();
+    out.sort_by(|a, b| number_of(&a.dir).cmp(&number_of(&b.dir)).then_with(|| a.dir.cmp(&b.dir)));
+    out
+}
+
+/// `tempN_input` in degrees Celsius.
+pub fn temp_c(h: &Hwmon, index: u32) -> Option<f32> {
+    let milli = read_trim(&h.dir.join(format!("temp{index}_input")))?.parse::<i64>().ok()?;
+    Some(milli as f32 / 1000.0)
+}
+
+/// Processor temperature: AMD `k10temp`, else Intel `coretemp`; both use temp1.
+pub fn cpu_temp_c(root: &Path) -> Option<f32> {
+    let all = hwmons(root);
+    ["k10temp", "coretemp"]
+        .iter()
+        .find_map(|want| all.iter().filter(|h| h.name == *want).find_map(|h| temp_c(h, 1)))
+}
+
+/// One reading per memory module that has a temperature chip (`spd5118`).
+pub fn ram_temps_c(root: &Path) -> Vec<f32> {
+    hwmons(root).iter().filter(|h| h.name == "spd5118").filter_map(|h| temp_c(h, 1)).collect()
+}
+
+/// One fan that is turning. A header that reports 0 has nothing plugged in
+/// (or is stopped), so it is not listed.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Fan {
+    pub label: String,
+    pub rpm: u32,
+    /// The fastest this fan has been seen since Lunaris started (filled in by the collector).
+    pub max_rpm: u32,
+    /// The temperature it sits next to, a guess from its name (filled in by the collector).
+    pub follows: Option<super::fanheat::Follows>,
+}
+
+/// One voltage the board names, in volts, as the board reports it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Volt {
+    pub label: String,
+    pub volts: f32,
+}
+
+/// The numbers N for which `<prefix>N_input` exists, ascending.
+fn indices(h: &Hwmon, prefix: &str) -> Vec<u32> {
+    let Ok(rd) = fs::read_dir(&h.dir) else { return Vec::new() };
+    let mut out: Vec<u32> = rd
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            let d = n.strip_prefix(prefix)?.strip_suffix("_input")?;
+            if d.is_empty() || !d.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            d.parse().ok()
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// The text of `<prefix>N_label`, if the chip has one with something in it.
+fn label(h: &Hwmon, prefix: &str, n: u32) -> Option<String> {
+    read_trim(&h.dir.join(format!("{prefix}{n}_label"))).filter(|l| !l.is_empty())
+}
+
+/// Chips that are a graphics card; their voltages are not the board's.
+const GPU_CHIPS: [&str; 3] = ["amdgpu", "radeon", "nouveau"];
+
+/// Readings outside these are a broken sensor or a wrong scale, not a measurement: never shown.
+pub const MAX_RPM: u32 = 30_000;
+pub const MAX_VOLTS: f32 = 30.0;
+
+/// Every fan from 1 to 30000 rpm on any chip, named by its label file or "Fan N".
+pub fn fans(root: &Path) -> Vec<Fan> {
+    let mut out = Vec::new();
+    for h in hwmons(root) {
+        for n in indices(&h, "fan") {
+            let Some(rpm) = read_trim(&h.dir.join(format!("fan{n}_input"))).and_then(|v| v.parse::<u32>().ok()) else { continue };
+            if (1..=MAX_RPM).contains(&rpm) {
+                out.push(Fan { label: label(&h, "fan", n).unwrap_or_else(|| format!("Fan {n}")), rpm, max_rpm: rpm, follows: None });
+            }
+        }
+    }
+    out
+}
+
+/// Voltages that have a label file, on chips that are not a graphics card; the
+/// file holds millivolts. An input without a name is never shown, nor one outside 0 to 30 V.
+pub fn volts(root: &Path) -> Vec<Volt> {
+    let mut out = Vec::new();
+    for h in hwmons(root).iter().filter(|h| !GPU_CHIPS.contains(&h.name.as_str())) {
+        for n in indices(h, "in") {
+            let Some(name) = label(h, "in", n) else { continue };
+            let Some(milli) = read_trim(&h.dir.join(format!("in{n}_input"))).and_then(|v| v.parse::<i64>().ok()) else { continue };
+            let volts = milli as f32 / 1000.0;
+            if (0.0..=MAX_VOLTS).contains(&volts) {
+                out.push(Volt { label: name, volts });
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sample::testutil::*;
+
+    #[test]
+    fn finds_every_named_chip() {
+        let names: Vec<String> = hwmons(&fixture("sysroot-desktop")).into_iter().map(|h| h.name).collect();
+        assert_eq!(
+            names,
+            ["nvme", "nvme", "hidpp_battery_0", "prom21_xhci", "k10temp", "asus", "r8169_0_800:00", "spd5118", "spd5118", "amdgpu"]
+        );
+    }
+
+    #[test]
+    fn chips_are_ordered_by_number_not_text() {
+        let t = tempfile::tempdir().unwrap();
+        for n in [10, 2, 1, 9] {
+            put(t.path(), &format!("sys/class/hwmon/hwmon{n}/name"), &format!("chip{n}\n"));
+        }
+        let names: Vec<String> = hwmons(t.path()).into_iter().map(|h| h.name).collect();
+        assert_eq!(names, ["chip1", "chip2", "chip9", "chip10"]);
+    }
+
+    #[test]
+    fn cpu_and_ram_temperatures() {
+        let root = fixture("sysroot-desktop");
+        assert_eq!(cpu_temp_c(&root), Some(68.5));
+        assert_eq!(ram_temps_c(&root), vec![46.0, 44.75]);
+        let k = hwmons(&root).into_iter().find(|h| h.name == "k10temp").unwrap();
+        assert_eq!(temp_c(&k, 3), Some(53.75));
+        assert_eq!(temp_c(&k, 2), None);
+    }
+
+    #[test]
+    fn intel_coretemp_is_the_fallback() {
+        let t = tempfile::tempdir().unwrap();
+        put(t.path(), "sys/class/hwmon/hwmon0/name", "coretemp\n");
+        put(t.path(), "sys/class/hwmon/hwmon0/temp1_input", "55000\n");
+        assert_eq!(cpu_temp_c(t.path()), Some(55.0));
+    }
+
+    #[test]
+    fn minimal_root_has_nothing() {
+        let root = fixture("sysroot-minimal");
+        assert!(hwmons(&root).is_empty());
+        assert_eq!(cpu_temp_c(&root), None);
+        assert!(ram_temps_c(&root).is_empty());
+        assert!(fans(&root).is_empty() && volts(&root).is_empty());
+    }
+
+    #[test]
+    fn hwmon_found_by_name_regardless_of_number() {
+        let t = temp_copy("sysroot-desktop");
+        let base = t.path().join("sys/class/hwmon");
+        fs::rename(base.join("hwmon4"), base.join("hwmon17")).unwrap();
+        assert_eq!(cpu_temp_c(t.path()), Some(68.5));
+        assert!(hwmons(t.path()).iter().any(|h| h.name == "k10temp" && h.dir.ends_with("hwmon17")));
+    }
+
+    #[test]
+    fn reader_survives_vanished_file() {
+        let t = temp_copy("sysroot-desktop");
+        fs::remove_file(t.path().join("sys/class/hwmon/hwmon4/temp1_input")).unwrap();
+        assert_eq!(cpu_temp_c(t.path()), None);
+        fs::remove_dir_all(t.path().join("sys/class/hwmon/hwmon7")).unwrap();
+        assert_eq!(ram_temps_c(t.path()), vec![44.75]);
+        // garbage content is also just "no reading"
+        put(t.path(), "sys/class/hwmon/hwmon8/temp1_input", "not a number\n");
+        assert!(ram_temps_c(t.path()).is_empty());
+    }
+
+    #[test]
+    fn the_desktop_without_a_board_driver_reports_no_fans_or_voltages() {
+        let root = fixture("sysroot-desktop");
+        assert!(volts(&root).is_empty()); // only the amdgpu chip has inN_input
+        assert!(fans(&root).is_empty());
+    }
+
+    #[test]
+    fn fans_are_the_ones_above_zero_named_by_label_or_number() {
+        let f = fans(&fixture("sysroot-board"));
+        let got: Vec<(&str, u32)> = f.iter().map(|x| (x.label.as_str(), x.rpm)).collect();
+        // fan3 is 0 (nothing plugged in) and fan4 is 0 even though it has a label; fan10 sorts after fan5.
+        assert_eq!(got, [("CPU Fan", 1204), ("Fan 2", 812), ("Pump", 640), ("Fan 10", 905)]);
+    }
+
+    #[test]
+    fn voltages_need_a_label_and_are_given_in_volts() {
+        let v = volts(&fixture("sysroot-board"));
+        let got: Vec<(&str, f32)> = v.iter().map(|x| (x.label.as_str(), x.volts)).collect();
+        // in3 has no label file, so it is not shown; the graphics chip's vddgfx is not the board's.
+        assert_eq!(got, [("Vcore", 1.008), ("+12V", 12.096), ("AVCC", 3.328), ("+5V", 5.04)]);
+    }
+
+    #[test]
+    fn odd_fan_and_voltage_files_are_just_missing_readings() {
+        let t = tempfile::tempdir().unwrap();
+        let c = "sys/class/hwmon/hwmon0";
+        put(t.path(), &format!("{c}/name"), "nct6799\n");
+        put(t.path(), &format!("{c}/fan1_input"), "not a number\n");
+        put(t.path(), &format!("{c}/fan2_input"), "-5\n");
+        put(t.path(), &format!("{c}/fan3_input"), "700\n");
+        put(t.path(), &format!("{c}/fan3_label"), "   \n"); // an empty label falls back to the number
+        put(t.path(), &format!("{c}/fanx_input"), "900\n");
+        put(t.path(), &format!("{c}/in0_label"), "Vcore\n"); // label but no input
+        put(t.path(), &format!("{c}/in1_input"), "garbage\n");
+        put(t.path(), &format!("{c}/in1_label"), "AVCC\n");
+        assert_eq!(fans(t.path()), vec![Fan { label: "Fan 3".into(), rpm: 700, max_rpm: 700, follows: None }]);
+        assert!(volts(t.path()).is_empty());
+    }
+
+    #[test]
+    fn implausible_readings_are_dropped_and_the_edges_are_kept() {
+        let t = tempfile::tempdir().unwrap();
+        let c = "sys/class/hwmon/hwmon0";
+        put(t.path(), &format!("{c}/name"), "nct6799\n");
+        for (n, v) in [(1, "65535"), (2, "4294967295"), (3, "30001"), (4, "30000"), (5, "1"), (6, "0")] {
+            put(t.path(), &format!("{c}/fan{n}_input"), &format!("{v}\n"));
+        }
+        for (n, v) in [(0, "-12000"), (1, "30001"), (2, "9223372036854775807"), (3, "30000"), (4, "0"), (5, "-1")] {
+            put(t.path(), &format!("{c}/in{n}_input"), &format!("{v}\n"));
+            put(t.path(), &format!("{c}/in{n}_label"), &format!("V{n}\n"));
+        }
+        let f: Vec<u32> = fans(t.path()).iter().map(|x| x.rpm).collect();
+        assert_eq!(f, [30000, 1]);
+        let v: Vec<(String, f32)> = volts(t.path()).into_iter().map(|x| (x.label, x.volts)).collect();
+        assert_eq!(v, [("V3".to_string(), 30.0), ("V4".to_string(), 0.0)]);
+    }
+
+    #[test]
+    fn a_fan_on_a_graphics_chip_counts_but_its_voltages_do_not() {
+        let t = temp_copy("sysroot-desktop");
+        put(t.path(), "sys/class/hwmon/hwmon9/in0_input", "1200\n"); // hwmon9 is the amdgpu chip
+        put(t.path(), "sys/class/hwmon/hwmon9/in0_label", "vddgfx\n");
+        put(t.path(), "sys/class/hwmon/hwmon9/fan1_input", "900\n");
+        assert!(volts(t.path()).is_empty());
+        assert_eq!(fans(t.path()), vec![Fan { label: "Fan 1".into(), rpm: 900, max_rpm: 900, follows: None }]);
+    }
+}

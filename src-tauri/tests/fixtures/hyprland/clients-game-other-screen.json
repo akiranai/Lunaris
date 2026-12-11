@@ -1,0 +1,134 @@
+[
+ {
+  "address": "0x1a",
+  "mapped": true,
+  "hidden": false,
+  "visible": true,
+  "at": [
+   0,
+   0
+  ],
+  "size": [
+   2560,
+   1440
+  ],
+  "workspace": {
+   "address": "12",
+   "id": 12,
+   "type": "normal",
+   "name": "12"
+  },
+  "floating": false,
+  "monitor": 0,
+  "class": "browser",
+  "title": "Example Notes",
+  "initialClass": "browser",
+  "initialTitle": "Example Notes",
+  "pid": 4012,
+  "xwayland": false,
+  "pinned": false,
+  "fullscreen": 0,
+  "fullscreenClient": 0,
+  "tags": [],
+  "focusHistoryID": 0
+ },
+ {
+  "address": "0x1b",
+  "mapped": true,
+  "hidden": false,
+  "visible": true,
+  "at": [
+   0,
+   0
+  ],
+  "size": [
+   2560,
+   1440
+  ],
+  "workspace": {
+   "address": "3",
+   "id": 3,
+   "type": "normal",
+   "name": "3"
+  },
+  "floating": false,
+  "monitor": 1,
+  "class": "steam",
+  "title": "Steam",
+  "initialClass": "steam",
+  "initialTitle": "Steam",
+  "pid": 4003,
+  "xwayland": true,
+  "pinned": false,
+  "fullscreen": 0,
+  "fullscreenClient": 0,
+  "tags": [],
+  "focusHistoryID": 0
+ },
+ {
+  "address": "0x1c",
+  "mapped": true,
+  "hidden": false,
+  "visible": true,
+  "at": [
+   0,
+   0
+  ],
+  "size": [
+   2560,
+   1440
+  ],
+  "workspace": {
+   "address": "3",
+   "id": 3,
+   "type": "normal",
+   "name": "3"
+  },
+  "floating": false,
+  "monitor": 1,
+  "class": "steam_proton",
+  "title": "Example Racer",
+  "initialClass": "steam_proton",
+  "initialTitle": "Example Racer",
+  "pid": 4003,
+  "xwayland": true,
+  "pinned": false,
+  "fullscreen": 2,
+  "fullscreenClient": 2,
+  "tags": [],
+  "focusHistoryID": 0
+ },
+ {
+  "address": "0x1d",
+  "mapped": true,
+  "hidden": false,
+  "visible": true,
+  "at": [
+   0,
+   0
+  ],
+  "size": [
+   2560,
+   1440
+  ],
+  "workspace": {
+   "address": "2",
+   "id": 2,
+   "type": "normal",
+   "name": "2"
+  },
+  "floating": false,
+  "monitor": 1,
+  "class": "chat-app",
+  "title": "Example Chat",
+  "initialClass": "chat-app",
+  "initialTitle": "Example Chat",
+  "pid": 4002,
+  "xwayland": false,
+  "pinned": false,
+  "fullscreen": 0,
+  "fullscreenClient": 0,
+  "tags": [],
+  "focusHistoryID": 0
+ }
+]

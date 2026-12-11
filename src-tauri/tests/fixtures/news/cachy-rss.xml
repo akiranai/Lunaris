@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+<channel>
+  <title>Example CachyOS news</title>
+  <link>https://cachyos.org</link>
+  <description>Invented fixture shaped like an RSS 2.0 site feed</description>
+  <atom:link href="https://cachyos.org/rss.xml" rel="self" type="application/rss+xml" />
+  <item>
+    <title>Example release with a step to do first</title>
+    <link>https://cachyos.org/blog/example-release/</link>
+    <guid>https://cachyos.org/blog/example-release/</guid>
+    <pubDate>Wed, 09 Dec 2026 10:00:00 +0000</pubDate>
+    <description>Before updating, run the example command once. More details follow.</description>
+  </item>
+  <item>
+    <title>Another note</title>
+    <link>https://cachyos.org/blog/another-note/</link>
+    <pubDate>Mon, 30 Nov 2026 10:00:00 +0000</pubDate>
+    <description>Plain text.</description>
+  </item>
+</channel>
+</rss>

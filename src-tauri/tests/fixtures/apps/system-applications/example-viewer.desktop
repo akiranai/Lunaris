@@ -1,0 +1,4 @@
+[Desktop Entry]
+Type=Application
+Name=Example Viewer
+Exec=sh -c "/usr/bin/example-viewer %U"

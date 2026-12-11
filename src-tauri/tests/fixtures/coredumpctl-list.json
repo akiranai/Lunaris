@@ -1,0 +1,42 @@
+[
+ {
+  "time": 1796000000000000,
+  "pid": 1000,
+  "uid": 1000,
+  "gid": 1000,
+  "sig": 6,
+  "corefile": "present",
+  "exe": "/usr/bin/example-daemon",
+  "size": 37354
+ },
+ {
+  "time": 1796086400000000,
+  "pid": 1001,
+  "uid": 1000,
+  "gid": 1000,
+  "sig": 6,
+  "corefile": "present",
+  "exe": "/app/bin/example-app",
+  "size": 3212922
+ },
+ {
+  "time": 1796172800000000,
+  "pid": 1002,
+  "uid": 1000,
+  "gid": 1000,
+  "sig": 11,
+  "corefile": "present",
+  "exe": "/usr/bin/python3.14",
+  "size": 11435452
+ },
+ {
+  "time": 1796300000000000,
+  "pid": 1010,
+  "uid": 1000,
+  "gid": 1000,
+  "sig": 11,
+  "corefile": "missing",
+  "exe": null,
+  "size": null
+ }
+]

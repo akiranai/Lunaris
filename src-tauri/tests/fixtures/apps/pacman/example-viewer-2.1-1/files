@@ -1,0 +1,4 @@
+%FILES%
+usr/bin/example-viewer
+usr/share/applications/example-viewer.desktop
+usr/share/applications/shared.desktop

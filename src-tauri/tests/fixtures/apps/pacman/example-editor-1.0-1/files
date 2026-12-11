@@ -1,0 +1,9 @@
+%FILES%
+usr/
+usr/bin/
+usr/bin/example-editor
+opt/example/real-editor
+usr/share/applications/
+usr/share/applications/example-editor.desktop
+usr/share/applications/example-editor-safe.desktop
+usr/share/applications/shared.desktop

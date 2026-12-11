@@ -1,0 +1,15 @@
+%NAME%
+example-viewer
+
+%VERSION%
+2.1-1
+
+%SIZE%
+20971520
+
+%DEPENDS%
+example-libc
+
+%VALIDATION%
+pgp
+

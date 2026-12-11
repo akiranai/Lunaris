@@ -1,0 +1,4 @@
+[Desktop Entry]
+Type=Application
+Name=Odd Bytes ÿþ café
+Exec=/opt/example/odd %U

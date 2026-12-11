@@ -1,0 +1,4 @@
+[Desktop Entry]
+Type=Application
+Name=Example Tool
+Exec="/opt/example/tool" --open %F

@@ -1,0 +1,16 @@
+"AppState"
+{
+	"appid"		"1070560"
+	"name"		"Steam Linux Runtime 1.0 (scout)"
+	"StateFlags"		"4"
+	"installdir"		"x"
+	"LastPlayed"		"0"
+	"SizeOnDisk"		"223012461"
+	"InstalledDepots"
+	{
+		"1"
+		{
+			"name"		"depot"
+		}
+	}
+}

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/">
+  <title>Example CachyOS blog</title>
+  <link href="https://cachyos.org/blog/" rel="alternate"/>
+  <link href="https://cachyos.org/blog/index.xml" rel="self"/>
+  <updated>2026-12-09T09:00:00+01:00</updated>
+  <entry>
+    <title type="html">Kernel &amp; driver update, action required</title>
+    <link rel="alternate" href="https://cachyos.org/blog/kernel-driver/"/>
+    <link rel="enclosure" href="https://cachyos.org/files/big.bin"/>
+    <published>2026-12-09T09:00:00+01:00</published>
+    <updated>2026-12-09T09:30:00Z</updated>
+    <summary type="html">&lt;p&gt;New &lt;b&gt;kernel&lt;/b&gt; &amp;amp; drivers.&lt;/p&gt;</summary>
+    <media:content url="https://cachyos.org/img.png"/>
+  </entry>
+  <entry>
+    <title>Release notes</title>
+    <link href="https://cachyos.org/blog/release/"/>
+    <updated>2026-11-20T12:00:00Z</updated>
+    <content type="html"><![CDATA[<h2>Release</h2><p>Many changes.</p>]]></content>
+  </entry>
+</feed>

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Lunaris
+Comment=Keeps an eye on your PC's health
+Exec=lunaris --hidden
+Icon=lunaris
+Terminal=false
+X-GNOME-Autostart-enabled=true

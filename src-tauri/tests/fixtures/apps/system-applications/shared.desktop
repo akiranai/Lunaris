@@ -1,0 +1,4 @@
+[Desktop Entry]
+Type=Application
+Name=Shared Helper
+Exec=env SHARED=1 /usr/bin/example-editor --shared

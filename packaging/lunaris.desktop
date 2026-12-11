@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Lunaris
+Comment=Keep an eye on this PC
+Exec=@EXEC@
+Icon=lunaris
+Terminal=false
+Categories=System;Monitor;
+StartupWMClass=lunaris

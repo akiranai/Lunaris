@@ -1,0 +1,4 @@
+[Desktop Entry]
+Type=Application
+Name=Program Gone
+Exec=/nonexistent/example-gone %f

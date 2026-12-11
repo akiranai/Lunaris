@@ -1,0 +1,16 @@
+"AppState"
+{
+	"appid"		"1000003"
+	"name"		"Half Downloaded"
+	"StateFlags"		"1026"
+	"installdir"		"x"
+	"LastPlayed"		"0"
+	"SizeOnDisk"		"100"
+	"InstalledDepots"
+	{
+		"1"
+		{
+			"name"		"depot"
+		}
+	}
+}

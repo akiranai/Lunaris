@@ -1,0 +1,159 @@
+{
+ "type": "a{oa{sa{sv}}}",
+ "data": [
+  {
+   "/org/freedesktop/UDisks2/drives/Samsung_SSD_860_EVO_1TB_SERIAL0001": {
+    "org.freedesktop.UDisks2.Drive": {
+     "Model": {
+      "type": "s",
+      "data": "Samsung SSD 850 EVO 1TB"
+     },
+     "Serial": {
+      "type": "s",
+      "data": "SERIAL0001"
+     },
+     "Size": {
+      "type": "t",
+      "data": 1000204886016
+     },
+     "Optical": {
+      "type": "b",
+      "data": false
+     }
+    },
+    "org.freedesktop.UDisks2.Drive.Ata": {
+     "SmartSupported": {
+      "type": "b",
+      "data": true
+     },
+     "SmartUpdated": {
+      "type": "t",
+      "data": 1796818661
+     },
+     "SmartSelftestStatus": {
+      "type": "s",
+      "data": "success"
+     },
+     "SmartSelftestPercentRemaining": {
+      "type": "i",
+      "data": 0
+     }
+    }
+   },
+   "/org/freedesktop/UDisks2/drives/Samsung_SSD_980_1TB_SERIAL0002": {
+    "org.freedesktop.UDisks2.Drive": {
+     "Model": {
+      "type": "s",
+      "data": "Samsung SSD 970 1TB"
+     },
+     "Serial": {
+      "type": "s",
+      "data": "SERIAL0002"
+     },
+     "Size": {
+      "type": "t",
+      "data": 1000204886016
+     },
+     "Optical": {
+      "type": "b",
+      "data": false
+     }
+    },
+    "org.freedesktop.UDisks2.NVMe.Controller": {
+     "SmartUpdated": {
+      "type": "t",
+      "data": 1796818661
+     },
+     "SmartCriticalWarning": {
+      "type": "as",
+      "data": []
+     },
+     "SmartSelftestStatus": {
+      "type": "s",
+      "data": "success"
+     },
+     "SmartSelftestPercentRemaining": {
+      "type": "i",
+      "data": -1
+     }
+    }
+   },
+   "/org/freedesktop/UDisks2/drives/Samsung_SSD_980_PRO_2TB_SERIAL0003": {
+    "org.freedesktop.UDisks2.Drive": {
+     "Model": {
+      "type": "s",
+      "data": "Samsung SSD 970 PRO 2TB"
+     },
+     "Serial": {
+      "type": "s",
+      "data": "SERIAL0003"
+     },
+     "Size": {
+      "type": "t",
+      "data": 2000398934016
+     },
+     "Optical": {
+      "type": "b",
+      "data": false
+     }
+    },
+    "org.freedesktop.UDisks2.NVMe.Controller": {
+     "SmartUpdated": {
+      "type": "t",
+      "data": 1796818661
+     },
+     "SmartCriticalWarning": {
+      "type": "as",
+      "data": []
+     },
+     "SmartSelftestStatus": {
+      "type": "s",
+      "data": "success"
+     },
+     "SmartSelftestPercentRemaining": {
+      "type": "i",
+      "data": -1
+     }
+    }
+   },
+   "/org/freedesktop/UDisks2/drives/Portable_USB_Disk_SERIAL0009": {
+    "org.freedesktop.UDisks2.Drive": {
+     "Model": {
+      "type": "s",
+      "data": "Portable USB Disk"
+     },
+     "Serial": {
+      "type": "s",
+      "data": "SERIAL0009"
+     },
+     "Size": {
+      "type": "t",
+      "data": 500107862016
+     },
+     "Optical": {
+      "type": "b",
+      "data": false
+     }
+    },
+    "org.freedesktop.UDisks2.Drive.Ata": {
+     "SmartSupported": {
+      "type": "b",
+      "data": false
+     },
+     "SmartUpdated": {
+      "type": "t",
+      "data": 0
+     },
+     "SmartSelftestStatus": {
+      "type": "s",
+      "data": "success"
+     },
+     "SmartSelftestPercentRemaining": {
+      "type": "i",
+      "data": 0
+     }
+    }
+   }
+  }
+ ]
+}

@@ -1,0 +1,4 @@
+libfoo-extra
+zzz-old-tool
+lib32-barlib
+gtk2-compat

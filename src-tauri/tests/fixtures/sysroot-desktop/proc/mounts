@@ -1,0 +1,10 @@
+/dev/mapper/luks-root / btrfs rw,noatime,compress=zstd:1,ssd,space_cache=v2,subvolid=256,subvol=/@ 0 0
+devtmpfs /dev devtmpfs rw,nosuid,size=4096k,nr_inodes=3966784,mode=755,inode64,huge=advise 0 0
+sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0
+proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
+tmpfs /run tmpfs rw,nosuid,nodev,size=6396640k,nr_inodes=819200,mode=755,inode64,huge=advise 0 0
+tmpfs /tmp tmpfs rw,noatime,inode64,huge=advise 0 0
+/dev/mapper/luks-root /var/tmp btrfs rw,noatime,compress=zstd:1,ssd,space_cache=v2,subvolid=261,subvol=/@tmp 0 0
+/dev/mapper/luks-root /home btrfs rw,noatime,compress=zstd:1,ssd,space_cache=v2,subvolid=257,subvol=/@home 0 0
+/dev/nvme0n1p1 /boot vfat rw,relatime,fmask=0077,dmask=0077,codepage=437,iocharset=ascii,shortname=mixed,utf8,errors=remount-ro 0 0
+gvfsd-fuse /run/user/1000/gvfs fuse.gvfsd-fuse rw,nosuid,nodev,relatime,user_id=1000,group_id=1000 0 0
