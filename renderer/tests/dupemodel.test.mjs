@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { keepNewest, keepOldest, toggleCopy, canTick, clampPicked, selectionSummary, progressLine, finishedLine, removeOutcome, groupTitle, copyView, INTRO } from '../js/lib/dupemodel.js';
+import { keepNewest, keepOldest, toggleCopy, canTick, clampPicked, selectionSummary, progressLine, finishedLine, removeOutcome, groupTitle, copyView, openedNote, INTRO, groupSpace, spaceSentence } from '../js/lib/dupemodel.js';
 
 const NOW = 1_800_000_000;
 const DAY = 86400;
@@ -51,6 +51,10 @@ test('titles and rows read in plain words', () => {
   assert.equal(groupTitle(g(5 * 1024 ** 2, ['a', 1], ['b', 2], ['c', 3])), '3 identical files, 5.00 MB each');
   const v = copyView({ name: 'a.iso', folder: '~/Downloads', path: '/h/Downloads/a.iso', mtime_s: NOW - 3 * DAY, atime_s: NOW - 400 * DAY }, NOW);
   assert.deepEqual([v.name, v.folder, v.changed, v.opened], ['a.iso', '~/Downloads', 'changed 3 days ago', 'opened 1 year ago']);
+  assert.equal(copyView({ name: 'a', folder: '~', path: '/a', mtime_s: NOW, atime_s: NOW - 400 * DAY, opened_known: false }, NOW).opened, 'last opened: not known');
+  const quiet = { copies: [{ opened_known: true }, { opened_known: false }] };
+  assert.equal(openedNote([{ copies: [{ opened_known: true }] }]), '');
+  assert.match(openedNote([quiet]), /does not note when files are opened/);
 });
 
 test('progress words follow the phase', () => {
@@ -58,6 +62,23 @@ test('progress words follow the phase', () => {
   assert.match(progressLine({ state: 'running', phase: 'start', files_found: 50, files_checked: 10, bytes_hashed: 2048 }), /Comparing .*10 .*2\.00 KB/);
   assert.match(progressLine({ state: 'running', phase: 'whole', files_found: 50, files_checked: 4, bytes_hashed: 5 * 1024 ** 3 }), /4 .*5\.00 GB/);
   assert.equal(progressLine({ state: 'idle' }), '');
+});
+
+test('shared blocks are not promised as free space', () => {
+  const s = { state: 'done', groups: 2, wasted_bytes: 2048, unreadable: 0, folder: '~/x', note: null };
+  assert.match(finishedLine({ ...s, at_most: true }), /Removing the extra copies could free up to 2\.00 KB\.$/);
+  assert.match(finishedLine({ ...s, wasted_bytes: 0 }), /Removing the extra copies would free no space: the copies share it\.$/);
+  const a = { ...g(1024, ['a', 1], ['b', 2]) };
+  assert.equal(groupSpace(a), 'Removing the extras could free 1.00 KB.');
+  const upTo = { ...g(1024, ['c', 1], ['d', 2]), at_most: true };
+  assert.equal(groupSpace(upTo), 'Removing the extras could free up to 1.00 KB.');
+  const same = { ...g(1024, ['e', 1], ['f', 2]), wasted: 0 };
+  assert.equal(groupSpace(same), 'Removing the extras would free no space: the copies share it.');
+  const say = (...p) => spaceSentence([a, upTo, same], new Set(p.map((n) => `/h/x/${n}`)));
+  assert.equal(say('a'), 'The space is freed when the trash is emptied.');
+  assert.equal(say('a', 'c'), 'Up to that much space is freed when the trash is emptied.');
+  assert.equal(say('a', 'e'), 'Up to that much space is freed when the trash is emptied.');
+  assert.equal(say('e'), 'They share their space with the copies that stay, so no space is freed.');
 });
 
 test('the finished line says how much could be freed and what was left out', () => {

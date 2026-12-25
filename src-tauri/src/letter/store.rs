@@ -1,6 +1,6 @@
 //! What the letter keeps on disk, all in the state folder, private, written with the shared atomic save:
 //! `letters/<year>-<month>.json` (one per letter), `letters/seen.json` (which letters were opened, which were
-//! put away with "Not now", and which months were tried) and `letter-days.json` (the main drive's free space,
+//! put away with "Not now", and which months were tried) and `letter-free.json` (the main drive's free space,
 //! one reading a day, for a year). Everything tolerates damage: a file that cannot be read is skipped.
 
 use super::months::{id_of, parse_id, MONTH_NAMES};
@@ -12,7 +12,9 @@ use std::sync::Mutex;
 
 pub const DIR: &str = "letters";
 pub const SEEN_FILE: &str = "seen.json";
-pub const DAYS_FILE: &str = "letter-days.json";
+pub const DAYS_FILE: &str = "letter-free.json";
+/// The list of earlier versions, which counted what the file system keeps back as free too. Read once, never written.
+pub const OLD_DAYS_FILE: &str = "letter-days.json";
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 const KEEP_DAYS: i64 = 400;
 /// How many letters are kept (a letter is a few hundred bytes; ten years is plenty).
@@ -174,37 +176,46 @@ pub struct DaysFile {
     pub days: Vec<FreeDay>,
 }
 
-/// The main drive's free space, noted once a local day, from the first reading of the day.
+/// The main drive's free space (what the owner can use, as `df` counts), noted once a local day, from the first reading
+/// of the day.
 pub struct Ledger {
     path: PathBuf,
-    data: Mutex<DaysFile>,
+    /// The list, and whether it still is the one of an earlier version: brought over at the first new reading.
+    data: Mutex<(DaysFile, bool)>,
     last_day: AtomicI64,
 }
 
 impl Ledger {
-    pub fn open(path: PathBuf) -> Ledger {
-        let data: DaysFile = read_small(&path).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    pub fn open(state_dir: &Path) -> Ledger {
+        let path = state_dir.join(DAYS_FILE);
+        let read = |p: &Path| read_small(p).and_then(|b| serde_json::from_slice::<DaysFile>(&b).ok());
+        let (data, old) = read(&path).map_or_else(|| (read(&state_dir.join(OLD_DAYS_FILE)).unwrap_or_default(), true), |d| (d, false));
         let last = data.days.iter().map(|d| d.d).max().unwrap_or(i64::MIN);
-        Ledger { path, data: Mutex::new(data), last_day: AtomicI64::new(last) }
+        Ledger { path, data: Mutex::new((data, old)), last_day: AtomicI64::new(last) }
     }
 
     pub fn days(&self) -> Vec<FreeDay> {
-        self.data.lock().unwrap_or_else(|e| e.into_inner()).days.clone()
+        self.data.lock().unwrap_or_else(|e| e.into_inner()).0.days.clone()
     }
 
     /// Notes the reading of local day `day` unless that day has one. Returns the bytes to write when it added
-    /// one (the caller writes them on a worker: this is called from the sampler's tick).
-    pub fn note(&self, day: i64, free: u64) -> Option<Vec<u8>> {
+    /// one (the caller writes them on a worker: this is called from the sampler's tick). `kept_back` is what the file
+    /// system does not give out now.
+    pub fn note(&self, day: i64, free: u64, kept_back: u64) -> Option<Vec<u8>> {
         if day <= self.last_day.load(Ordering::SeqCst) {
             return None;
         }
         self.last_day.store(day, Ordering::SeqCst);
         let mut g = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        let (g, old) = &mut *g;
+        if std::mem::take(old) {
+            g.days.iter_mut().for_each(|d| d.free = d.free.saturating_sub(kept_back));
+        }
         g.days.push(FreeDay { d: day, free });
         g.days.sort_by_key(|d| d.d);
         g.days.dedup_by_key(|d| d.d);
         g.days.retain(|d| d.d >= day - KEEP_DAYS);
-        serde_json::to_vec(&*g).ok()
+        serde_json::to_vec(g).ok()
     }
 
     pub fn path(&self) -> &Path {

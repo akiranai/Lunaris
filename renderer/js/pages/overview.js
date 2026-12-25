@@ -8,20 +8,23 @@ import { dial } from '../lib/dial.js';
 import { hasLine, indexAt, fracOf, readout, agoText, EMPTY_TEXT } from '../lib/overviewgraph.js';
 import { pointAt } from '../lib/historygraph.js';
 import {
-  SPANS, yMax, yTicks, xLabels, liveRuns, spanRuns, runPaths, spanWindow, spanPeak, tempTone, tempChip, memChip, driveChip, healthFor,
+  SPANS, yMax, yTicks, xLabels, liveRuns, liveWindow, driveTempRows, volumeTemp, LIVE_BREAK_MS, spanRuns, runPaths, spanWindow, spanPeak, tempTone, tempChip, memChip, driveChip, healthFor,
   sortHottest, diskTag, pushRing, sparkPath, headline, pillText, lockedText, fanBar, splitUnit, gbPair, shortCpu, shortGpu,
 } from '../lib/overviewmodel.js';
 import { openUsing, closeUsing } from './overview-using.js';
 import { openReady } from './overview-ready.js';
 import { mountLetterCard } from './overview-letter.js';
 import { openBatteryDialog } from './overview-battery.js';
+import { tileModel } from '../lib/batterymodel.js';
 import { openUnlock, closeUnlock } from './unlock.js';
 import { everyWhileShown } from '../lib/visibility.js';
 import { bytes, percent, temp, watts, ghz, rate, count } from '../lib/format.js';
+import { freeBytes, usedPct } from '../lib/space.js';
 import { levelFor, logoState } from '../lib/motion.js';
 import { weekItems } from '../lib/weekcard.js';
 import { followsText, followsBare, followsFull } from '../lib/fanview.js';
 import { tileText } from '../lib/updatesmodel.js';
+import { adviceList, worthItems } from '../lib/advicelist.js';
 import { rollText } from '../lib/roll.js';
 
 const DASH = '—';
@@ -89,15 +92,7 @@ function temperatures(x) {
   x.gpus.forEach((g, i) => { if (g.temp_c != null) out.push([`gpu${i}`, shortGpu(g.name), g.temp_c]); });
   const one = x.mem.stick_temps_c.length === 1;
   x.mem.stick_temps_c.forEach((t, i) => { if (t != null) out.push([`mem${i}`, one ? 'Memory stick' : `Memory stick ${i + 1}`, t]); });
-  // Several mounts on one drive report the same drive: list it once.
-  const seen = new Set();
-  x.drives.forEach((d) => {
-    if (d.temp_c == null) return;
-    const name = shortDrive(d.model) || d.device;
-    if (seen.has(name)) return;
-    seen.add(name);
-    out.push([`drive:${name}`, name, d.temp_c]);
-  });
+  out.push(...driveTempRows(x.drives, shortDrive));
   return out;
 }
 
@@ -368,11 +363,11 @@ function build(el) {
   bat.card.hidden = true;
   const batBody = h('div', 'ov-bat-body');
   bat.card.append(batBody);
-  // A click (or Enter) opens the charge history of the wireless devices.
+  // A click (or Enter) opens the list of devices and their charge history.
   bat.card.classList.add('is-click');
   bat.card.tabIndex = 0;
   bat.card.setAttribute('role', 'button');
-  bat.card.title = 'Open the battery history: the last 30 days, days per charge and when it may run low';
+  bat.card.title = 'Open the device batteries: every device, its last 30 days, days per charge and when it may run low';
   bat.card.addEventListener('click', () => openBatteryDialog());
   bat.card.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openBatteryDialog(); } });
 
@@ -460,7 +455,7 @@ function build(el) {
     gpuDraw, hotStat, cpuDraw, temps, tempRows, tempMap: new Map(), volts, voltsCount, voltGrid, voltKey: '', locked, lockedText: lockedText1,
     fans, fansCount, fanGrid, fanKey: '', fanRows: [],
     span: '5m', spanTimer: null, day: null, spanToken: 0, scaleKey: '', xKey: '', hoverFrac: null,
-    sample: null, history: [], diskRing: [], netRing: [], worthItems: [], worthKey: null, limits: {}, health: [], healthAt: 0, weekAt: 0, selfRunning: false,
+    sample: null, history: [], diskRing: [], netRing: [], worthItems: [], limits: {}, health: [], healthAt: 0, weekAt: 0, silent: [], silentAt: 0, batNames: null, selfRunning: false,
   };
 
   pill.addEventListener('click', (e) => { e.preventDefault(); location.hash = '#advice'; });
@@ -498,14 +493,19 @@ function build(el) {
 
 // ---- the Activity chart ----
 
+// The right edge of the 5-minute chart: the present, never earlier than the newest reading.
+const liveNow = (u) => Math.max(Date.now(), u.history.at(-1)?.t_ms ?? 0);
+
 // The series of the span on screen: runs of [x, y], the peaks and the scale.
 function series(u) {
   if (u.span === '5m') {
-    const cpu = u.history.map((p) => p.cpu);
-    const gpu = u.history.map((p) => p.gpu ?? null);
+    const now = liveNow(u);
+    const shown = liveWindow(u.history, now);
+    const cpu = shown.map((p) => p.cpu);
+    const gpu = shown.map((p) => p.gpu ?? null);
     const max = yMax([...cpu, ...gpu]);
     const peak = (vals) => { const ok = vals.filter(Number.isFinite); return ok.length ? Math.max(...ok) : null; };
-    return { max, enough: hasLine(u.history.length), cpu: liveRuns(cpu, max), gpu: liveRuns(gpu, max), cpuPeak: peak(cpu), gpuPeak: peak(gpu), labels: xLabels('5m', 0, 300) };
+    return { max, enough: hasLine(shown.length), cpu: liveRuns(u.history, 'cpu', max, now), gpu: liveRuns(u.history, 'gpu', max, now), cpuPeak: peak(cpu), gpuPeak: peak(gpu), labels: xLabels('5m', 0, 300) };
   }
   const view = u.day;
   if (!view) return { max: 60, enough: false, cpu: [], gpu: [], cpuPeak: null, gpuPeak: null, labels: xLabels(u.span, 0, SPANS[u.span].secs) };
@@ -571,10 +571,11 @@ function drawChart(u) {
 function hoverInfo(u) {
   if (u.hoverFrac == null) return null;
   if (u.span === '5m') {
-    const len = u.history.length;
-    const i = hasLine(len) ? indexAt(len, u.hoverFrac) : -1;
-    const info = i < 0 ? null : readout(u.history, i);
-    return info && { ...info, frac: fracOf(len, i) };
+    const now = liveNow(u);
+    const shown = liveWindow(u.history, now);
+    const i = hasLine(shown.length) ? indexAt(shown, u.hoverFrac, now) : -1;
+    const info = i < 0 ? null : readout(shown, i);
+    return info && { ...info, frac: fracOf(shown[i].t_ms, now) };
   }
   const w = u.window;
   if (!u.day || !w || w.points.length < 2) return null;
@@ -790,23 +791,29 @@ function fitNear(u, measure = false) {
   }
 }
 
-// Accessories first (a desktop's own battery slot is empty); one device: % and a bar; several: a line each.
+// One battery: its level and a bar (none for a device that gives only a word). Several: a line each, what needs
+// attention first (see `tileModel`), and a quiet last line for the rest.
 function renderBattery(u, x) {
-  const acc = x.batteries.filter((b) => b.is_peripheral);
-  const list = acc.length ? acc : x.batteries.slice(0, 1);
-  setHidden(u.bat.card, list.length === 0);
-  u.tiles.classList.toggle('no-bat', list.length === 0);
-  if (!list.length) return;
-  const many = list.length > 1;
-  const shown = list.slice(0, 3);
-  const key = many ? `many|${shown.length}|${list.length > 3}` : 'one';
-  const charging = (b) => String(b.status ?? '').toLowerCase() === 'charging';
+  const names = JSON.stringify((x.batteries ?? []).map((b) => b.label));
+  if (names !== u.batNames) {
+    if (u.batNames != null) { u.silentAt = 0; readSilent(u); }
+    u.batNames = names;
+  }
+  const m = tileModel(x.batteries, u.silent);
+  const n = m.lines.length;
+  setHidden(u.bat.card, n === 0);
+  u.tiles.classList.toggle('no-bat', n === 0);
+  if (!n) return;
+  const many = n > 1;
+  const key = many ? `many|${n}` : 'one';
   if (key !== u.batKey) {
     u.batKey = key;
+    const last = h('div', 'ov-small ov-bat-last');
+    u.batLast = { last, name: h('span', 'ov-bat-name'), text: h('span', 'ov-bat-rest') };
+    last.append(u.batLast.name, u.batLast.text);
     if (many) {
-      u.batRows = shown.map(() => { const r = h('div', 'ov-bat-line'); const n = h('span', 'ov-bat-name'); const v = h('span', 'ov-bat-pct'); r.append(n, v); return { r, n, v }; });
-      u.batMore = list.length > 3 ? h('span', 'ov-small') : null;
-      u.batBody.replaceChildren(...u.batRows.map((x1) => x1.r), ...(u.batMore ? [u.batMore] : []));
+      u.batRows = m.lines.map(() => { const r = h('div', 'ov-bat-line'); const nm = h('span', 'ov-bat-name'); const v = h('span', 'ov-bat-pct'); r.append(nm, v); return { r, n: nm, v }; });
+      u.batBody.replaceChildren(...u.batRows.map((x1) => x1.r), last);
     } else {
       const top = h('div', 'ov-bat-top');
       const pct = h('span', 'ov-big');
@@ -816,24 +823,30 @@ function renderBattery(u, x) {
       const fill = h('i');
       meter.append(fill);
       u.batOne = { pct, name, meter, fill };
-      u.batBody.replaceChildren(top, meter);
+      u.batBody.replaceChildren(top, meter, last);
     }
   }
-  setText(u.bat.cap, many ? 'Device batteries' : list[0].is_peripheral ? 'Device battery' : 'Battery');
+  setText(u.bat.cap, m.cap);
+  setHidden(u.batLast.last, !m.last);
+  setText(u.batLast.name, m.last?.name ?? '');
+  setText(u.batLast.text, m.last?.text ?? '');
   if (many) {
-    shown.forEach((b, i) => {
-      setText(u.batRows[i].n, b.label ?? b.name ?? 'Battery');
-      setText(u.batRows[i].v, `${percent(b.percent)}${charging(b) ? ' · charging' : ''}`);
+    m.lines.forEach((l, i) => {
+      const r = u.batRows[i];
+      setText(r.n, l.name);
+      setText(r.v, l.text);
+      r.v.classList.toggle('is-low', l.low);
     });
-    if (u.batMore) setText(u.batMore, `and ${list.length - 3} more`);
   } else {
-    const b = list[0];
-    setText(u.batOne.pct, `${percent(b.percent)}${charging(b) ? ' · charging' : ''}`);
-    const name = b.model ?? b.label ?? b.name ?? '';
-    setText(u.batOne.name, name);
-    setTitle(u.batOne.name, b.label ?? name);
-    setWidth(u.batOne.fill, `${Math.max(0, Math.min(100, b.percent ?? 0))}%`);
-    u.batOne.meter.classList.toggle('is-low', (b.percent ?? 100) < 20);
+    const l = m.lines[0];
+    const { pct, name, meter, fill } = u.batOne;
+    setText(pct, l.text);
+    pct.classList.toggle('is-low', l.low && l.percent == null);
+    setText(name, l.name);
+    setTitle(name, l.title);
+    setHidden(meter, l.percent == null);
+    setWidth(fill, `${Math.max(0, Math.min(100, l.percent ?? 0))}%`);
+    meter.classList.toggle('is-low', l.low);
   }
 }
 
@@ -885,12 +898,12 @@ function render(u, x) {
 
   const d = mainDrive(x);
   if (d) {
-    const usedPct = d.total_bytes ? (d.used_bytes / d.total_bytes) * 100 : null;
+    const full = usedPct(d);
     const health = healthFor(d, u.health);
     setGauge(u.driveG, {
-      model: [shortDrive(d.model) || d.device, health?.kind && health.kind !== 'Other' ? health.kind : null].filter(Boolean).join(' · '),
-      chip: driveChip(d, health?.verdict), value: usedPct ?? 0, label: percent(usedPct), level: levelFor(usedPct, u.limits.disk),
-      stats: [['Free', bytes(d.total_bytes - d.used_bytes)], ['Temperature', temp(d.temp_c)]],
+      model: d.disks?.length > 1 ? `${d.disks.length} drives` : [shortDrive(d.model) || d.device, health?.kind && health.kind !== 'Other' ? health.kind : null].filter(Boolean).join(' · '),
+      chip: driveChip(d, health?.verdict), value: full ?? 0, label: percent(full), level: levelFor(full, u.limits.disk),
+      stats: [['Free', bytes(freeBytes(d))], ['Temperature', temp(volumeTemp(d, u.health))]],
       title: health?.reason ? `Health: ${health.reason}` : '',
     });
   } else {
@@ -930,12 +943,6 @@ function renderUpdates(u, v) {
 }
 
 function renderWorth(u) {
-  // The sidebar logo and the Advice count take the same list; they hear of it only when it changed.
-  const key = JSON.stringify(u.worthItems);
-  if (key !== u.worthKey) {
-    u.worthKey = key;
-    document.dispatchEvent(new CustomEvent('lunaris-worth', { detail: u.worthItems }));
-  }
   const n = u.worthItems.length;
   setHidden(u.pill, n === 0);
   setText(u.pillCount, pillText(n));
@@ -948,6 +955,9 @@ function renderWorth(u) {
 
 function pushHistory(u, x) {
   const g = mainGpu(x);
+  const last = u.history.at(-1);
+  // While the window was hidden no readings came here, but the backend kept taking them: fetch those.
+  if (last && x.t_ms - last.t_ms > LIVE_BREAK_MS) refillHistory(u, x.t_ms);
   u.history.push({ t_ms: x.t_ms, cpu: x.cpu.load_pct, gpu: g?.load_pct ?? null });
   if (u.history.length > HISTORY_LEN) u.history.shift();
   pushRing(u.diskRing, (x.io.read_bps ?? 0) + (x.io.write_bps ?? 0), SPARK_LEN);
@@ -955,12 +965,27 @@ function pushHistory(u, x) {
   if (u.span === '5m') drawChart(u);
 }
 
+async function refillHistory(u, before) {
+  const kept = await call('get_history').catch(() => null);
+  if (ui !== u || !Array.isArray(kept)) return;
+  u.history = [...kept.filter((p) => p.t_ms < before), ...u.history.filter((p) => p.t_ms >= before)].slice(-HISTORY_LEN);
+  if (u.span === '5m') drawChart(u);
+}
+
+// The wireless devices that do not say their level: read when the page opens and when a device joins or leaves the
+// batteries, each time once more at the next look (a headset may still be being asked), and every ten minutes.
+async function readSilent(u) {
+  const rows = await call('battery_unlisted').catch(() => null);
+  if (ui !== u || !Array.isArray(rows)) return;
+  u.silent = rows;
+  if (u.sample) renderBattery(u, u.sample);
+}
+
 // Everything the page reads besides the live samples; also "Reload readings".
 async function load(u) {
-  const [latest, history, worth, config, week, updates, health] = await Promise.all([
+  const [latest, history, config, week, updates, health] = await Promise.all([
     call('get_latest').catch(() => null),
     call('get_history').catch(() => []),
-    call('worth_a_look').catch(() => []),
     call('get_config').catch(() => null),
     call('week_summary').catch(() => null),
     call('updates_view').catch(() => null),
@@ -977,30 +1002,36 @@ async function load(u) {
   u.weekAt = Date.now();
   u.history = (Array.isArray(history) ? history : []).slice(-HISTORY_LEN);
   // The sparklines start from the last minute the backend kept; the history carries no disk or network rates.
-  u.worthItems = Array.isArray(worth) ? worth : [];
   if (latest) render(u, latest); else renderWorth(u);
+  adviceList(call).refresh().catch(() => {});
+  readSilent(u);
   if (u.span === '5m') drawChart(u); else fetchSpan(u);
 }
 
 export async function mount(el) {
   ui = build(el);
   const u = ui;
-  document.body.dataset.overview = '1'; // the logo's own poll rests while this page polls
+  // The same list as the sidebar's count and the Advice page.
+  stop.push(adviceList(call).subscribe((list) => {
+    u.worthItems = worthItems(list);
+    renderWorth(u);
+  }));
   drawChart(u);
   mountLetterCard(el.querySelector('.ov-letter-host'), () => ui === u);
   await load(u);
   if (ui !== u) return;
   // Stops while the window is hidden, and looks again as soon as it is shown.
   worthTimer = everyWhileShown(async () => {
-    const w = await call('worth_a_look').catch(() => null);
-    if (ui !== u || !Array.isArray(w)) return;
-    u.worthItems = w;
-    renderWorth(u);
+    if (ui !== u) return;
     // The weekly line changes by the hour at most: asked for every ten minutes (the backend keeps it that long).
     if (Date.now() - u.weekAt >= SLOW_EVERY_MS) {
       u.weekAt = Date.now();
       const ws = await call('week_summary').catch(() => null);
       if (ui === u) renderWeek(u, ws);
+    }
+    if (Date.now() - u.silentAt >= SLOW_EVERY_MS) {
+      u.silentAt = Date.now();
+      readSilent(u);
     }
     // The main drive's verdict: again when a self-test has just ended (nothing is read while none runs), and
     // otherwise every ten minutes.
@@ -1041,5 +1072,4 @@ export function unmount() {
   sideObs?.disconnect();
   sideObs = null;
   ui = null;
-  delete document.body.dataset.overview;
 }

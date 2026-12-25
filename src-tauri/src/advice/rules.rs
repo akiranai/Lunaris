@@ -1,9 +1,11 @@
 //! One pure function per rule of the spec's table (6.3). Each looks at one part
 //! of `Facts`, says nothing when that part is absent (`None`), and never acts.
 
-use super::{Card, Facts};
+use super::fanwatch::{HOT_C, WARM_FOR_S};
+use super::{Card, CardFan, Facts};
 use crate::apps::LastUsed;
 use crate::health::Verdict;
+use crate::size::bytes as size;
 
 pub const FULL_PCT: f64 = 85.0;
 /// A drive this full is "worse": a card hidden before shows again.
@@ -22,16 +24,8 @@ pub const SNAP_BYTES_OVER: u64 = 50_000_000_000;
 
 const DAY: i64 = 86_400;
 
-fn size(bytes: u64) -> String {
-    if bytes >= 1_000_000_000 {
-        format!("{:.1} GB", bytes as f64 / 1e9)
-    } else {
-        format!("{:.0} MB", bytes as f64 / 1e6)
-    }
-}
-
 fn card(kind: &'static str, text: String, why: &str, page: &'static str, page_arg: Option<&str>, button: &'static str) -> Card {
-    Card { kind, text, why: why.to_string(), page, page_arg: page_arg.map(str::to_string), button, copy: None, extra: None, can_hide_for_good: !super::hide::safety(kind), hide_days: (super::hide::not_now_s(kind) / super::hide::DAY_S) as u32, severity: 1, covers: Vec::new(), help: false }
+    Card { kind, text, why: why.to_string(), page, page_arg: page_arg.map(str::to_string), button, copy: None, extra: None, can_hide_for_good: !super::hide::safety(kind), hide_days: (super::hide::not_now_s(kind) / super::hide::DAY_S) as u32, severity: 1, covers: Vec::new(), help: false, fans: Vec::new() }
 }
 
 fn hours(h: f32) -> String {
@@ -52,8 +46,7 @@ pub fn drive_full(f: &Facts) -> Option<Card> {
     let drives = f.drives?;
     let mut full: Vec<(f64, String, String, u64)> = drives
         .iter()
-        .filter(|d| d.total_bytes > 0)
-        .map(|d| (d.used_bytes as f64 * 100.0 / d.total_bytes as f64, d.mount.to_string_lossy().into_owned(), crate::alerts::disk_name(&d.mount.to_string_lossy()), d.total_bytes.saturating_sub(d.used_bytes)))
+        .filter_map(|d| Some((d.used_pct()?, d.mount.to_string_lossy().into_owned(), crate::alerts::disk_name(&d.mount.to_string_lossy()), d.avail_bytes)))
         .filter(|(pct, ..)| *pct > FULL_PCT)
         .collect();
     full.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -76,18 +69,43 @@ pub fn cleanable(f: &Facts) -> Option<Card> {
     Some(card("cleanable", format!("Clean up can safely clear about {}.", size(total)), "These are caches and leftovers; the programs make them again if they need them.", "cleanup", None, "Open Clean up"))
 }
 
-/// A drive verdict is worse than healthy.
+/// A drive's own verdict is worse than healthy (what its file systems counted is `file_errors`).
 pub fn drive_verdict(f: &Facts) -> Option<Card> {
     let drives = f.verdicts?;
-    let mut worse: Vec<_> = drives.iter().filter(|d| matches!(d.verdict, Verdict::Watch | Verdict::Replace)).collect();
+    let mut worse: Vec<_> = drives.iter().filter(|d| matches!(d.own().0, Verdict::Watch | Verdict::Replace)).collect();
     if worse.is_empty() {
         return None;
     }
-    worse.sort_by_key(|d| std::cmp::Reverse(d.verdict.rank()));
-    let text = worse.iter().map(|d| format!("{}: {}. {}", d.model, d.verdict.words(), d.reason)).collect::<Vec<_>>().join(" ");
+    worse.sort_by_key(|d| std::cmp::Reverse(d.own().0.rank()));
+    let text = worse.iter().map(|d| format!("{}: {}. {}", d.model, d.own().0.words(), d.own().1)).collect::<Vec<_>>().join(" ");
     let mut c = card("drive_verdict", text, "Back up what matters to you; the Drives page has the details behind this.", "drives", None, "Open Drives");
-    c.severity = if worse.iter().any(|d| d.verdict == Verdict::Replace) { 2 } else { 1 };
+    c.severity = if worse.iter().any(|d| d.own().0 == Verdict::Replace) { 2 } else { 1 };
     c.covers = worse.iter().map(|d| d.id.clone()).collect();
+    Some(c)
+}
+
+/// The file systems on a drive counted errors the owner has not checked yet, or more than when they were checked. One
+/// command to copy, for the worst of them; Lunaris never runs it.
+pub fn file_errors(f: &Facts) -> Option<Card> {
+    use crate::health::fscount::Level;
+    let mut open: Vec<_> = f.verdicts?.iter().flat_map(|d| d.files.iter().filter(|c| c.level != Level::Quiet).map(move |c| (d, c))).collect();
+    open.sort_by_key(|(_, c)| std::cmp::Reverse((c.level, c.total())));
+    let risen = open.first()?.1.level == Level::Risen;
+    let covers = open.iter().map(|(d, _)| d.id.clone()).collect();
+    // A volume on several drives is on each of their cards, but is one thing to say.
+    let mut said: Vec<&str> = Vec::new();
+    open.retain(|(_, c)| c.parts.first().is_some_and(|(k, _)| !said.contains(&k.as_str()) && { said.push(k); true }));
+    let text = open.iter().map(|(d, c)| format!("{}: {} {}", d.model, c.line, c.note)).collect::<Vec<_>>().join(" ");
+    let command = open.iter().find_map(|(_, c)| c.command.clone());
+    let how = match command.as_deref() {
+        Some(c) if c.contains("btrfs") => "The command below checks every file on the drive. It only reads, changes nothing and may take a while. If it reports uncorrectable errors, the Logs page names the files. It counts damaged spots again, so the number can rise.",
+        Some(_) => "Unmount the drive in Storage first; the command below then checks it. It only reads, changes nothing and may take a while.",
+        None => "The Drives page says how it can be checked.",
+    };
+    let mut c = card("file_errors", text, &format!("Some files there may be damaged. {how} When you have looked into it, press \"I checked this drive\" on the Drives page."), "drives", None, "Open Drives");
+    c.copy = command;
+    c.severity = if risen { 2 } else { 1 };
+    c.covers = covers;
     Some(c)
 }
 
@@ -291,15 +309,32 @@ fn fan_names(labels: &[String]) -> String {
     }
 }
 
-/// A fan that was turning earlier this session now reads 0 (is missing from the readings) while the part it
-/// sits next to is over 70 °C. The tracker only reports one that stayed that way for a minute.
+/// A fan that was turning earlier this session now reads 0 in the heat. The tracker decides which fan that is said
+/// of: one named for the processor when that is hot, any other when the processor is very hot, at a heat it was seen
+/// turning at, or after a quarter of an hour in the warmth. Of several fans only what is true of each is said.
 pub fn fan_stopped(f: &Facts) -> Option<Card> {
     let stopped = &f.fans?.stopped;
     let first = stopped.first()?;
     let labels: Vec<String> = stopped.iter().map(|s| s.label.clone()).collect();
-    let part = &first.part;
-    let text = format!("{} reads 0 while {part}, which it probably sits next to, is at {:.0} °C.", fan_names(&labels), first.temp_c);
-    Some(card("fan_stopped", text, "A fan that has stopped can let a part overheat. Check that it is plugged in and turning. The pairing is a guess from the fan's name.", "overview", None, "Open the Overview"))
+    let (part, temp, names) = (&first.part, first.temp_c, fan_names(&labels));
+    let one = stopped.len() == 1;
+    let (reads, has, was, it) = if one { ("reads", "has", "it was", "it is") } else { ("read", "have", "they were", "they are") };
+    let check = format!("{} can let a part overheat. Check that {it} plugged in and turning.", if one { "A fan that has stopped" } else { "Fans that have stopped" });
+    let (text, why) = if stopped.iter().all(|s| s.long_rest && s.part == *part) {
+        let text = format!("{names} {has} stood still for {} minutes or more in all, with {part} above {HOT_C:.0} °C. Earlier {was} turning.", WARM_FOR_S / 60);
+        let rest = if one { "If this one should be turning, check that it is plugged in. Lunaris does not know which part it cools." } else { "If these should be turning, check that they are plugged in. Lunaris does not know which parts they cool." };
+        (text, if stopped.iter().any(|s| s.named) { check } else { format!("Some fans rest on purpose until it gets warmer. {rest}") })
+    } else if first.named && one && part == "the processor" {
+        (format!("{names} reads 0 while {part}, which it probably sits next to, is at {temp:.0} °C."), format!("{check} The pairing is a guess from the fan's name."))
+    } else if stopped.iter().any(|s| s.named || s.very_hot || s.long_rest) {
+        (format!("{names} {reads} 0 while {part} is at {temp:.0} °C. Earlier {was} turning."), format!("{check} Lunaris does not know which {} cool{}.", if one { "part this fan" } else { "parts these fans" }, if one { "s" } else { "" }))
+    } else {
+        (format!("{names} {reads} 0 while {part} is at {temp:.0} °C. Earlier {was} turning at that heat."), format!("{check} Some fans stand still on purpose."))
+    };
+    // Only a fan that may be one that rests: not the processor's, and none in a heat in which it would be told anyway.
+    let fans = stopped.iter().filter(|s| !s.named && !s.at_top).map(|s| CardFan { id: s.id.clone(), name: s.label.clone(), again: format!("{} stays at {:.0} °C or more for a minute", s.again.0, s.again.1.ceil()) }).collect();
+    let severity = if stopped.iter().any(|s| s.at_top) { 2 } else { 1 };
+    Some(Card { fans, severity, ..card("fan_stopped", text, &why, "overview", None, "Open the Overview") })
 }
 
 /// A fan has run near full speed for ten minutes while every part is cool.
@@ -308,6 +343,11 @@ pub fn fan_loud(f: &Facts) -> Option<Card> {
     loud.first()?;
     let text = format!("{} has run near full speed for ten minutes while everything is cool.", fan_names(loud));
     Some(card("fan_loud", text, "Nothing is wrong right now, but dust or a fan curve set very high can make a computer louder than it needs to be.", "overview", None, "Open the Overview"))
+}
+
+fn days(secs: i64) -> String {
+    let d = secs / DAY;
+    format!("{d} day{}", if d == 1 { "" } else { "s" })
 }
 
 /// Package updates have waited more than 14 days (counted from when Lunaris first saw them waiting, or
@@ -323,13 +363,13 @@ pub fn updates_waiting(f: &Facts, now_s: i64) -> Option<Card> {
     let n = u.count;
     let mut text = format!("{n} update{} {} waiting.", if n == 1 { "" } else { "s" }, if n == 1 { "is" } else { "are" });
     if let Some(w) = waited.filter(|w| *w > limit) {
-        text.push_str(&format!(" {} been waiting for about {} days.", if n == 1 { "It has" } else { "They have" }, w / DAY));
+        text.push_str(&format!(" {} been waiting for about {}.", if n == 1 { "It has" } else { "They have" }, days(w)));
     }
     if let Some(l) = since_update {
-        text.push_str(&format!(" The last system update was {} days ago.", l / DAY));
+        text.push_str(&format!(" The last system update was {} ago.", days(l)));
     }
     let mut c = card("updates_waiting", text, "Updates carry security fixes. Lunaris never installs anything; the Apps page lists them and shows the command to run yourself.", "apps", None, "Open Apps");
-    c.copy = Some(if u.community > 0 { crate::updates::COMMAND_COMMUNITY } else { crate::updates::COMMAND_REPO }.to_string());
+    c.copy = Some(u.command.clone());
     Some(c)
 }
 

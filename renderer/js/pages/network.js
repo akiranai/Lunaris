@@ -154,6 +154,8 @@ async function loadWeek(me) {
     d.style.height = `${x.downPct}%`;
     const u = h('i', 'net-b-up');
     u.style.height = `${x.upPct}%`;
+    // The bars have a smallest height of their own: nothing is drawn for nothing.
+    for (const [bar, pct] of [[d, x.downPct], [u, x.upPct]]) if (!pct) bar.style.visibility = 'hidden';
     pair.append(d, u);
     const name = DAY_NAMES[new Date(x.startS * 1000).getDay()];
     const label = h('span', 'net-day-name', i === b.length - 1 ? 'Today' : name);

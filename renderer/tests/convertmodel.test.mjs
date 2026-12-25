@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { STEPS, stepper, fraction, progressLine, confirmFor, commandList, ticks, blockers, allTicked, signature, pollMs, sizeLine } from '../js/lib/convert-model.js';
+import { INTRO, STEPS, stepper, fraction, progressLine, confirmFor, commandList, ticks, blockers, allTicked, signature, pollMs, sizeLine } from '../js/lib/convert-model.js';
 
 test('there are nine steps and the stepper marks done, now and to come', () => {
   assert.equal(STEPS.length, 9);
@@ -34,8 +34,9 @@ test('stopping and copying back ask first; nothing else does and nothing says er
 
 const plan = {
   fs: 'btrfs',
-  check: { what: 'look', text: "lsblk -o NAME,SIZE,FSTYPE,LABEL '/dev/sdb2'" },
-  expect: 'sdb2 931.3G ntfs Games',
+  check: { what: 'look', text: "lsblk -s -o NAME,SIZE,FSTYPE,LABEL,MODEL,SERIAL '/dev/sdb2'" },
+  expect: ['NAME    SIZE FSTYPE LABEL MODEL    SERIAL', 'sdb2  931.3G ntfs   Games', '└─sdb 931.5G              Test SSD SERIAL-ONE'],
+  expect_note: 'Compare the id. If anything is different, stop.',
   unmount: { what: 'unmount', text: "sudo umount '/dev/sdb2'" },
   make: { what: 'make', text: "sudo mkfs.btrfs -f -L 'Games' '/dev/sdb2'" },
   read_id: { what: 'read', text: "lsblk -f '/dev/sdb2'" },
@@ -49,6 +50,16 @@ test('the commands come in order with the dangerous one marked and numbered', ()
   assert.deepEqual(c.map((x) => !!x.danger), [false, false, true, false]);
   assert.equal(commandList(null).length, 0);
   assert.equal(commandList({ ...plan, unmount: null }).length, 3);
+});
+
+test('the first command carries the lines it should print and what to do when they differ', () => {
+  const c = commandList(plan);
+  assert.deepEqual(c[0].expect, plan.expect);
+  assert.equal(c[0].note, 'Compare the id. If anything is different, stop.');
+  assert.ok(c.slice(1).every((x) => !x.expect));
+  assert.deepEqual(commandList({ ...plan, expect: undefined, expect_note: undefined })[0].expect, []);
+  // Storage has a button that unmounts a drive when asked: only this guide never does.
+  assert.ok(![INTRO, ...c.map((x) => x.note)].some((t) => /Lunaris never[^.]*unmount/.test(t)));
 });
 
 test('ticks carry the ticket of the exact list, are all needed, and unreadable folders cannot be ticked', () => {

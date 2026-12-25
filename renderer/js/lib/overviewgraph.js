@@ -1,22 +1,25 @@
 // The pure parts of the Overview's "Last 5 minutes" graph: what its labels say,
 // where the pointer is in time, and the plain-words read-out. No DOM here.
 
-const SLOTS = 300; // five minutes of them
+const SPAN_MS = 300000; // the chart's width
+const REACH_MS = 6000; // how near a reading must be to the pointer (they come every 1 to 5 s)
 export const EMPTY_TEXT = 'Collecting the first readings…';
 
 /** Two readings make a line. */
 export const hasLine = (len) => len >= 2;
 
-/** Which reading the pointer is over (0 = oldest kept), or -1 where the graph is still blank. `frac` is 0..1 across the width. */
-export function indexAt(len, frac, slots = SLOTS) {
-  if (!len) return -1;
-  const slot = Math.round(Math.min(1, Math.max(0, frac)) * (slots - 1));
-  const i = slot - (slots - len);
-  return i >= 0 && i < len ? i : -1;
+/** Which reading the pointer is over, or -1 where there is none. `frac` is 0..1 across the width, which ends at `now`. */
+export function indexAt(history, frac, now) {
+  const t = now - (1 - Math.min(1, Math.max(0, frac))) * SPAN_MS;
+  let best = -1;
+  history.forEach((p, i) => {
+    if (best < 0 || Math.abs(p.t_ms - t) < Math.abs(history[best].t_ms - t)) best = i;
+  });
+  return best >= 0 && Math.abs(history[best].t_ms - t) <= REACH_MS ? best : -1;
 }
 
-/** The share of the width where reading `i` sits. */
-export const fracOf = (len, i, slots = SLOTS) => (slots - len + i) / (slots - 1);
+/** The share of the width where a reading taken at `t_ms` sits. */
+export const fracOf = (t_ms, now) => 1 - (now - t_ms) / SPAN_MS;
 
 /** "now", "12 seconds ago", "2 min 5 s ago", "1 h 5 min ago". */
 export function agoText(secs) {

@@ -76,6 +76,42 @@ fn times(n: u64) -> String {
     }
 }
 
+/// The most damaged files the card names.
+const DAMAGED_SHOWN: usize = 5;
+
+/// A long name keeps its start and its end (where the file's own name is).
+fn clip_middle(s: &str, n: usize) -> String {
+    let c: Vec<char> = s.chars().filter(|c| !c.is_control()).collect();
+    if c.len() <= n {
+        return c.into_iter().collect();
+    }
+    let head = n / 3;
+    format!("{}…{}", c[..head].iter().collect::<String>(), c[c.len() - (n - head - 1)..].iter().collect::<String>())
+}
+
+/// How many damaged files the log names, and the first few. "At least", because the kernel limits how often it writes.
+fn damaged_lines(files: &[super::DamagedFile]) -> Vec<String> {
+    let n = files.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let shown = if n > DAMAGED_SHOWN { " The newest five are listed here." } else { "" };
+    let mut lines = vec![format!("The log names at least {n} damaged {}.{shown} The system limits how often it writes such lines, so there can be more.", if n == 1 { "file" } else { "files" })];
+    for f in files.iter().take(DAMAGED_SHOWN) {
+        let mut l = format!("Damaged file: {}.", clip_middle(&f.name, 180));
+        match f.other_names {
+            0 => {}
+            1 => l.push_str(" The same file has one more name on the drive."),
+            k => l.push_str(&format!(" The same file has {k} more names on the drive.")),
+        }
+        if f.in_use == Some(false) {
+            l.push_str(" It was met in a part of the drive that is not in use now, such as an old snapshot.");
+        }
+        lines.push(l);
+    }
+    lines
+}
+
 fn usb_lines(u: &UsbFacts) -> Vec<String> {
     let mut lines = Vec::new();
     for p in &u.ports {
@@ -152,6 +188,7 @@ pub fn build_card(f: Option<&Family>, groups: &[crate::logs::GroupDetail], facts
         }
         lines.push(l);
     }
+    lines.extend(damaged_lines(&facts.damaged));
     for p in facts.programs.iter().chain(facts.crashed.iter().filter(|c| !facts.programs.contains(c))) {
         let crashed = facts.crashed.contains(p);
         lines.push(format!("Program: {}{}.", clip(p, 60), if crashed { " (it is in the crash list)" } else { "" }));

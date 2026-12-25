@@ -19,7 +19,7 @@ fn put(dir: &Path, name: &str, byte: u8, len: usize) -> PathBuf {
 }
 
 fn run(root: &Path, protected: &[PathBuf], l: &Limits) -> find::Found {
-    find(root, protected, l, &AtomicBool::new(false), &Progress::default())
+    find(root, protected, &Trashes::default(), l, &AtomicBool::new(false), &Progress::default())
 }
 
 fn names(g: &Group) -> Vec<String> {
@@ -145,6 +145,75 @@ fn protected_folders_are_skipped() {
     assert!(f.groups.is_empty(), "the one copy outside the protected folder has no twin");
 }
 
+// ---- the trash: a copy in it is on its way out, so it is neither looked at nor counted on ----
+
+#[test]
+fn a_copy_in_the_trash_is_not_a_copy() {
+    let t = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(t.path()).unwrap();
+    put(&home, "Documents/photo.raw", 1, 5000);
+    put(&home, ".local/share/Trash/files/photo.raw", 1, 5000);
+    let store = Arc::new(DupeStore::default());
+    store.start(&home, &home, vec![], limits()).unwrap();
+    store.wait_until_idle();
+    assert_eq!(store.results(&home).total_groups, 0, "the real file has no other copy to keep");
+    assert_eq!(store.status(&home).files_found, 1, "the trash is not even walked");
+    // Picking the trash itself is refused too: every file in it would look like a spare copy.
+    let err = store.start(&home.join(".local/share/Trash"), &home, vec![], limits()).unwrap_err();
+    assert!(err.contains("in the trash"), "{err}");
+    assert!(store.start(&home.join(".local/share/Trash/files"), &home, vec![], limits()).is_err());
+}
+
+#[test]
+fn a_copy_in_the_trash_can_never_be_the_one_that_stays() {
+    let t = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(t.path()).unwrap().join("home");
+    let real = put(&home, "Documents/photo.raw", 1, 5000);
+    put(&home, ".local/share/Trash/files/photo.raw", 1, 5000);
+    let store = DupeStore::default();
+    // Findings that hold a trashed copy anyway (it was moved there while the check ran, say).
+    store.install_for_test(run(&home, &[], &limits()));
+    let (env, state) = (Env::new(home.clone(), vec![], ""), tempfile::tempdir().unwrap());
+    let paths = crate::paths::Paths::under(state.path());
+    let one = vec![real.to_string_lossy().into_owned()];
+    let err = store.remove_preview(&one, &env, &NullTree).unwrap_err();
+    assert!(err.contains("in the trash"), "{err}");
+    // The trashed copy itself cannot be picked either.
+    let trashed = vec![home.join(".local/share/Trash/files/photo.raw").to_string_lossy().into_owned()];
+    assert!(store.remove_preview(&trashed, &env, &NullTree).unwrap_err().contains("already in the trash"));
+    // A request made before that is looked at again when it is confirmed.
+    store.state().pending = Some(remove::Pending::for_test("tok", vec![real.clone()]));
+    let done = store.remove_confirm("tok", &env, &NullTree, &MoveTrasher(home.join("moved")), &paths, 1_800_000_000).unwrap();
+    assert_eq!((done.moved, done.skipped.len()), (0, 1));
+    assert!(done.skipped[0].reason.contains("no other copy"), "{}", done.skipped[0].reason);
+    assert!(real.exists());
+}
+
+#[test]
+fn model_files_are_never_listed_as_duplicates() {
+    use crate::scan::models::{testing::model, MODEL_MIN};
+    let t = tempfile::tempdir().unwrap();
+    model(&t.path().join("a/base.gguf"), MODEL_MIN);
+    model(&t.path().join("b/base-copy.gguf"), MODEL_MIN);
+    model(&t.path().join("a/film.mkv"), 5000);
+    model(&t.path().join("b/film.mkv"), 5000);
+    let f = run(t.path(), &[], &limits());
+    assert_eq!(f.groups.iter().map(names).collect::<Vec<_>>(), [["film.mkv", "film.mkv"]]);
+}
+
+#[test]
+fn nothing_of_a_model_store_is_listed_as_a_duplicate() {
+    let t = tempfile::tempdir().unwrap();
+    let a = crate::scan::models::testing::store(&t.path().join("hub/models--a--b"));
+    let b = crate::scan::models::testing::store(&t.path().join("hub/models--a--c"));
+    fs::copy(a.join("blobs/0a1b"), t.path().join("copy.bin")).unwrap();
+    for root in [t.path().to_path_buf(), a.clone(), b.join("blobs"), t.path().join("hub")] {
+        assert!(run(&root, &[], &limits()).groups.is_empty(), "{root:?}");
+    }
+    fs::copy(a.join("blobs/0a1b"), t.path().join("copy-2.bin")).unwrap();
+    assert_eq!(names(&run(t.path(), &[], &limits()).groups[0]), ["copy-2.bin", "copy.bin"]);
+}
+
 #[test]
 fn cancel_stops_between_chunks_and_throws_the_findings_away() {
     let t = tempfile::tempdir().unwrap();
@@ -164,7 +233,7 @@ fn cancel_stops_between_chunks_and_throws_the_findings_away() {
     assert!(store.results(&home).groups.is_empty());
     // Cancelling before the work begins is the same.
     let c = AtomicBool::new(true);
-    assert!(find(t.path(), &[], &limits(), &c, &Progress::default()).cancelled);
+    assert!(find(t.path(), &[], &Trashes::default(), &limits(), &c, &Progress::default()).cancelled);
 }
 
 // ---- starting: the folder is checked whoever asks ----
@@ -460,10 +529,37 @@ fn synthetic(groups: usize, per: usize) -> find::Found {
         .map(|g| Group {
             size: 1_000_000 + g as u64,
             hash: format!("{g:064x}"),
-            copies: (0..per).map(|c| find::Copy { path: PathBuf::from(format!("/h/g{g}/c{c}")), size: 1_000_000 + g as u64, mtime_s: 1, atime_s: 1, dev: 1, ino: (g * per + c) as u64, nlink: 1 }).collect(),
+            copies: (0..per).map(|c| find::Copy { path: PathBuf::from(format!("/h/g{g}/c{c}")), size: 1_000_000 + g as u64, mtime_s: 1, atime_s: 1, dev: 1, ino: (g * per + c) as u64, nlink: 1, on_disk: None }).collect(),
         })
         .collect();
     find::Found { groups, ..Default::default() }
+}
+
+#[test]
+fn copies_that_are_the_same_blocks_free_nothing_and_what_is_not_known_is_a_ceiling() {
+    let group = |on: &[Option<(u64, bool)>]| {
+        let mut g = synthetic(1, on.len()).groups.remove(0);
+        g.copies.iter_mut().zip(on).for_each(|(c, o)| c.on_disk = o.map(|(place, alone)| blocks::OnDisk { place, alone }));
+        g
+    };
+    let told = |g: &Group| (g.wasted() / g.size, g.at_most());
+    assert_eq!(told(&group(&[Some((1, true)), Some((2, true)), Some((3, true))])), (2, false));
+    assert_eq!(told(&group(&[Some((1, false)), Some((1, false))])), (0, false), "one set of blocks: nothing to free");
+    assert_eq!(told(&group(&[Some((1, false)), Some((1, false)), Some((2, true))])), (1, true));
+    assert_eq!(told(&group(&[Some((1, true)), None])), (1, true));
+    assert_eq!(told(&group(&[None, None])), (1, true));
+    let mut g = group(&[Some((1, true)), Some((2, true))]);
+    g.copies[1].nlink = 2;
+    assert_eq!(told(&g), (1, true), "another name for it exists elsewhere");
+}
+
+#[test]
+fn each_copy_says_whether_its_drive_notes_when_it_is_opened() {
+    let store = DupeStore::default();
+    store.install_for_test(synthetic(1, 2));
+    let opens = crate::scan::OpenTimes::parse("1 0 8:0 / / rw,relatime - ext4 /dev/r rw\n2 1 8:1 / /h/g0/c1 rw,noatime - btrfs /dev/a rw\n");
+    let r = store.results_with(Path::new("/h"), &opens);
+    assert_eq!(r.groups[0].copies.iter().map(|c| c.opened_known).collect::<Vec<_>>(), [true, false]);
 }
 
 #[test]

@@ -7,7 +7,7 @@ import { bytes } from '../lib/format.js';
 import { confirm } from '../lib/dialog.js';
 import { everyWhileShown } from '../lib/visibility.js';
 import { previewLine } from '../lib/bigmodel.js';
-import { INTRO, groupTitle, copyView, keepNewest, keepOldest, toggleCopy, canTick, clampPicked, selectionSummary, progressLine, finishedLine, removeOutcome } from '../lib/dupemodel.js';
+import { INTRO, groupTitle, copyView, openedNote, keepNewest, keepOldest, toggleCopy, canTick, clampPicked, selectionSummary, progressLine, finishedLine, removeOutcome, groupSpace, spaceSentence } from '../lib/dupemodel.js';
 
 const POLL_MS = 500;
 
@@ -42,7 +42,9 @@ export function mountDupes(box, onChanged = () => {}) {
   sel.append(selText, trash);
   sel.hidden = true;
   const list = h('div', 'dup-groups');
-  box.replaceChildren(intro, bar, status, progress, sel, list);
+  const opens = h('p', 'muted big-note');
+  opens.hidden = true;
+  box.replaceChildren(intro, bar, status, progress, opens, sel, list);
 
   const running = () => me.status?.state === 'running';
 
@@ -68,7 +70,7 @@ export function mountDupes(box, onChanged = () => {}) {
       const card = h('section', 'panel dup-group');
       const head = h('div', 'dup-head');
       const title = h('div', 'dup-title');
-      title.append(h('b', null, groupTitle(g)), h('span', 'muted', `Removing the extras could free ${bytes(g.wasted)}.`));
+      title.append(h('b', null, groupTitle(g)), h('span', 'muted', groupSpace(g)));
       const keepNew = button('Keep the newest', 'btn btn-tiny');
       const keepOld = button('Keep the oldest', 'btn btn-tiny');
       const clear = button('Clear', 'btn btn-tiny');
@@ -117,6 +119,8 @@ export function mountDupes(box, onChanged = () => {}) {
     const done = s?.state === 'done';
     status.textContent = me.msg || (done ? finishedLine(s, me.groups.length, me.total) : s?.state === 'cancelled' ? s.note || '' : '');
     drawControls();
+    opens.textContent = done ? openedNote(me.groups) : '';
+    opens.hidden = !opens.textContent;
     if (!done) { list.replaceChildren(); sel.hidden = true; return; }
     drawGroups();
   }
@@ -179,7 +183,7 @@ export function mountDupes(box, onChanged = () => {}) {
       body.append(
         h('p', null, `${pv.files.length} ${pv.files.length === 1 ? 'file' : 'files'}, ${bytes(pv.total_bytes)}. One copy of each stays.`),
         ul,
-        h('p', 'muted', 'Lunaris looks at each file once more before it moves it, and leaves any that changed. They go to the trash, so you can still get them back. The space is freed when the trash is emptied.'),
+        h('p', 'muted', `Lunaris looks at each file once more before it moves it, and leaves any that changed. They go to the trash, so you can still get them back. ${spaceSentence(me.groups, me.picked)}`),
       );
       const yes = await confirm({ title: `Move ${pv.files.length} identical ${pv.files.length === 1 ? 'copy' : 'copies'} to the trash?`, bodyHtml: body, actionLabel: `Move ${pv.files.length} to trash`, danger: true });
       if (yes) {

@@ -34,15 +34,26 @@ pub struct Card {
     pub can_hide_for_good: bool,
     /// How long "Not now" hides it.
     pub hide_days: u32,
+    /// The fans of a "stopped" card that can be left alone for good, each one by itself.
+    pub fans: Vec<CardFan>,
     /// A guided fix exists for this card (the fix-it catalogue has an entry and every fact it needs is there).
     pub help: bool,
-    /// 1 usual, 2 worse than before: a hidden card that gets worse shows again at once.
-    #[serde(skip)]
+    /// 1 usual, 2 worse than before: a hidden card that gets worse shows again at once. The window reads it
+    /// to tell an alert at its "not good" level.
     pub severity: u8,
     /// Ids of the items the card already speaks of (drive mounts, drive ids), so older lines about
     /// the same thing are not shown twice.
     #[serde(skip)]
     pub covers: Vec<String>,
+}
+
+/// A fan's id and the name shown for it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CardFan {
+    pub id: String,
+    pub name: String,
+    /// When it is spoken of again although it may stand still: "the processor stays at 92 °C or more for a minute".
+    pub again: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -227,6 +238,7 @@ pub fn cards(f: &Facts, hidden: &hide::Hidden, now_s: i64) -> Vec<Card> {
         rules::drive_full(f),
         rules::cleanable(f),
         rules::drive_verdict(f),
+        rules::file_errors(f),
         rules::apps_unused(f, now_s),
         rules::log_errors(f),
         rules::slow_start(f),
@@ -280,7 +292,7 @@ fn look_card(l: &Look, f: &Facts, visible: &[Card]) -> Option<Card> {
             ("look_leftovers", "Clean up can clear these; you choose what goes.", 1)
         }
         "drive" => {
-            if l.id.strip_prefix("drive:").is_some_and(|id| said("drive_verdict", id)) {
+            if l.id.strip_prefix("drive:").is_some_and(|id| said("drive_verdict", id) || said("file_errors", id)) {
                 return None;
             }
             ("look_drive", "Back up what matters to you; the Drives page has the details.", 1)
@@ -293,7 +305,7 @@ fn look_card(l: &Look, f: &Facts, visible: &[Card]) -> Option<Card> {
         "drives" => ("drives", "Open Drives"),
         _ => ("overview", "Open the Overview"),
     };
-    Some(Card { kind, text: l.text.clone(), why: why.to_string(), page, page_arg: None, button, copy: None, extra: None, can_hide_for_good: !hide::safety(kind), hide_days: (hide::not_now_s(kind) / hide::DAY_S) as u32, severity, covers: Vec::new(), help: false })
+    Some(Card { kind, text: l.text.clone(), why: why.to_string(), page, page_arg: None, button, copy: None, extra: None, can_hide_for_good: !hide::safety(kind), hide_days: (hide::not_now_s(kind) / hide::DAY_S) as u32, severity, covers: Vec::new(), help: false, fans: Vec::new() })
 }
 
 /// Cached facts older than this are treated as missing.
@@ -356,12 +368,10 @@ impl Seen {
         let failed: Vec<String> = s.failed.iter().map(|u| u.name.clone()).collect();
         let user: Vec<String> = s.failed.iter().filter(|u| u.scope == "user").map(|u| u.name.clone()).collect();
         let mut g = lock(&self.inner);
-        g.log = Stamped::new(LogFact { repeated, failed }, now_s);
-        g.crashes = Stamped::new(
-            s.crashes.iter().map(|c| (c.program().to_string(), c.signal.clone())).collect(),
-            now_s,
-        );
-        g.failed_user = Stamped::new(user, now_s);
+        // What could not be looked at is not noted: an empty list here means "none" to everyone who reads it.
+        g.log = s.failed_unread.is_empty().then(|| Stamped::new(LogFact { repeated, failed }, now_s)).flatten();
+        g.crashes = s.crashes_known.then(|| Stamped::new(s.crashes.iter().map(|c| (c.program().to_string(), c.signal.clone())).collect(), now_s)).flatten();
+        g.failed_user = (!s.failed_unread.contains(&"user")).then(|| Stamped::new(user, now_s)).flatten();
     }
 
     /// What the pages left behind that the health report may use: start-up, the Logs day summary and its crashes.
@@ -628,12 +638,39 @@ pub fn gather(src: Sources, now_s: i64) -> Gathered {
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct HiddenView {
     pub kind: String,
-    pub label: &'static str,
+    pub label: String,
     pub until: i64,
 }
 
 pub fn hidden_list(hidden: &hide::Hidden, now_s: i64) -> Vec<HiddenView> {
-    hide::KINDS.iter().filter(|(k, _)| hidden.until.get(*k).is_some_and(|u| *u > now_s)).map(|(k, l)| HiddenView { kind: (*k).to_string(), label: l, until: hidden.until[*k] }).collect()
+    hide::KINDS.iter().filter(|(k, _)| hidden.until.get(*k).is_some_and(|u| *u > now_s)).map(|(k, l)| HiddenView { kind: (*k).to_string(), label: (*l).to_string(), until: hidden.until[*k] }).collect()
+}
+
+/// In the list of hidden suggestions a fan that may stand still has this and its id for a kind.
+const FAN_KIND: &str = "fan:";
+const FANS_KEPT: usize = 64;
+
+/// The fans that may stand still, as rows for the same list.
+pub fn quiet_fans(st: &crate::config::State) -> Vec<HiddenView> {
+    st.fans_left_alone.iter().map(|(id, name)| HiddenView { kind: format!("{FAN_KIND}{id}"), label: format!("The fan \"{name}\" standing still"), until: hide::FOR_GOOD }).collect()
+}
+
+/// "This fan may stand still": Lunaris no longer speaks of this one fan. Every other fan is still watched.
+pub fn leave_fan_alone(st: &mut crate::config::State, id: &str, name: Option<String>) -> Result<(), String> {
+    let name = name.ok_or("That fan is not known.")?;
+    if st.fans_left_alone.len() >= FANS_KEPT && !st.fans_left_alone.contains_key(id) {
+        return Err("Too many fans are hidden already. Bring one back in Settings first.".into());
+    }
+    st.fans_left_alone.insert(id.to_string(), crate::apps::clean_text(&name, 60));
+    Ok(())
+}
+
+/// Brings a hidden kind back, or (for a kind that names a fan) watches that fan again.
+pub fn show_again(shared: &crate::hub::Shared, kind: &str, now_s: i64) {
+    let Some(id) = kind.strip_prefix(FAN_KIND) else { return change_hidden(shared, |h, _| h.show_again(kind), now_s) };
+    if lock(&shared.state).fans_left_alone.remove(id).is_some() {
+        shared.persist_state();
+    }
 }
 
 /// Runs `f` on the saved hidden kinds (after dropping what expired), and saves them when anything changed.
@@ -690,6 +727,7 @@ pub(crate) fn gather_now(app: &tauri::AppHandle, shared: &crate::hub::Shared, no
         let st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         st.after_result.clone()
     };
+    let quiet = lock(&shared.state).fans_left_alone.clone();
     let src = Sources {
         sample: app.try_state::<Arc<crate::sampler::Sampler>>().and_then(|s| s.latest()),
         config: &cfg,
@@ -711,7 +749,7 @@ pub(crate) fn gather_now(app: &tauri::AppHandle, shared: &crate::hub::Shared, no
         exe: std::env::current_exe().ok(),
         home: shared.paths.home.clone(),
         format,
-        fans: app.try_state::<Arc<fanwatch::FanWatch>>().map(|w| w.fact(now_s)),
+        fans: app.try_state::<Arc<fanwatch::FanWatch>>().map(|w| w.fact(now_s).without(&quiet)),
         board_driver: board_driver_available(std::path::Path::new("/")),
         alert_alarm,
         looks,
@@ -751,11 +789,18 @@ pub fn current(app: &tauri::AppHandle) -> Vec<Card> {
 }
 
 /// Hides one kind. How bad the card is right now is recorded, so it comes back at once if it gets worse.
-pub fn hide_now(app: &tauri::AppHandle, kind: &str, for_good: bool) -> Result<(), String> {
+/// `fan` with `for_good`: that one fan may stand still from now on; the kind itself stays.
+pub fn hide_now(app: &tauri::AppHandle, kind: &str, for_good: bool, fan: Option<&str>) -> Result<(), String> {
     use std::sync::Arc;
     use tauri::Manager;
     let shared = app.try_state::<Arc<crate::hub::Shared>>().ok_or("Lunaris is not ready yet.")?;
     let now_s = crate::now_s();
+    if let Some(id) = fan.filter(|_| for_good && kind == "fan_stopped") {
+        let name = app.try_state::<Arc<fanwatch::FanWatch>>().and_then(|w| w.name_of(id));
+        leave_fan_alone(&mut lock(&shared.state), id, name)?;
+        shared.persist_state();
+        return Ok(());
+    }
     let gathered = gather_now(app, &shared, now_s);
     let level = cards(&gathered.facts(), &hide::Hidden::default(), now_s).iter().filter(|c| c.kind == kind).map(|c| c.severity).max().unwrap_or(1);
     change_hidden(&shared, |h, now| h.hide(kind, for_good, now, level), now_s)

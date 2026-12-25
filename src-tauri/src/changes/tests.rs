@@ -17,12 +17,12 @@ fn titles(n: &[Note]) -> Vec<String> {
 
 #[test]
 fn apps_that_appear_or_go_are_noted_and_a_crowd_is_one_line() {
-    let old = map(&[("pkg:a", "Alpha"), ("pkg:b", "Beta")]);
-    let new = map(&[("pkg:b", "Beta"), ("pkg:c", "Gamma")]);
-    assert_eq!(titles(&diff_apps(&old, &new, T0)), ["New app: Gamma", "App gone: Alpha"]);
-    assert!(diff_apps(&new, &new, T0).is_empty());
-    let many: BTreeMap<String, String> = (0..9).map(|i| (format!("pkg:{i}"), format!("App {i}"))).collect();
-    let n = diff_apps(&BTreeMap::new(), &many, T0);
+    let old = map(&[("flatpak:a", "Alpha"), ("flatpak:b", "Beta")]);
+    let new = map(&[("flatpak:b", "Beta"), ("flatpak:c", "Gamma")]);
+    assert_eq!(titles(&diff_apps(&old, &new, None, None, T0)), ["New app: Gamma", "App gone: Alpha"]);
+    assert!(diff_apps(&new, &new, None, None, T0).is_empty());
+    let many: BTreeMap<String, String> = (0..9).map(|i| (format!("flatpak:{i}"), format!("App {i}"))).collect();
+    let n = diff_apps(&BTreeMap::new(), &many, None, None, T0);
     assert_eq!(n.len(), 1);
     assert_eq!(n[0].ev.title, "9 new apps");
     assert_eq!(n[0].ev.detail, "App 0, App 1, App 2, App 3, App 4, App 5 and 3 more");
@@ -68,11 +68,49 @@ fn gaps_in_the_readings_are_off_periods_and_each_is_noted_once() {
     assert_eq!(n.len(), 1);
     assert_eq!(n[0].ev.t, T0 + 8 * 3600, "the event is the return");
     assert_eq!(n[0].ev.title, "Back on after 7 h 10 min");
-    assert!(n[0].ev.detail.contains("0:50 to 8:00") && n[0].ev.detail.contains("or Lunaris was closed"), "{}", n[0].ev.detail);
+    assert!(n[0].ev.detail.starts_with(&format!("Nothing was running on {} from about 0:50 to 8:00:", weekday(T0))) && n[0].ev.detail.contains("or Lunaris was closed"), "{}", n[0].ev.detail);
     assert_eq!(n[0].key, format!("off:{}", T0 + 3000));
     // short pauses (a slow tick) are not off periods
     let tight: Vec<Point> = (0..20).map(|i| pt(T0 + i * 900, None)).collect();
     assert!(off_periods(&tight).is_empty());
+}
+
+/// The weekday of an instant, worked out apart from the code under test (day 0, 1 January 1970, was a Thursday).
+fn weekday(t: i64) -> &'static str {
+    ["Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"][(t.div_euclid(86_400) % 7) as usize]
+}
+
+#[test]
+fn an_off_period_over_midnight_names_both_days_and_its_length_fits_the_times() {
+    // Tuesday 8 December 2026, 17:50 local time (one hour east of UTC), and back on Wednesday at 18:40.
+    let plus1 = |_: i64| 3600;
+    let tue = 1_796_748_600;
+    let said = |to: i64| {
+        let n = off_notes(&[pt(tue, None), pt(to, None)], &plus1);
+        (n[0].ev.title.clone(), n[0].ev.detail.clone())
+    };
+    let (title, detail) = said(tue + 24 * 3600 + 50 * 60);
+    assert_eq!(title, "Back on after 1 day 50 min");
+    assert_eq!(detail, "Nothing was running from about Tuesday 17:50 to Wednesday 18:40: the PC was off or asleep, or Lunaris was closed.");
+    assert_eq!(said(tue + 24 * 3600).0, "Back on after 1 day");
+    assert_eq!(said(tue + 39 * 3600 + 5 * 60).0, "Back on after 1 day 15 h 05 min");
+    assert_eq!(said(tue + 48 * 3600).0, "Back on after 2 days");
+    // Overnight, under a day: still two names.
+    let (title, detail) = said(tue + 9 * 3600);
+    assert!(title == "Back on after 9 h 00 min" && detail.contains("Tuesday 17:50 to Wednesday 2:50"), "{title} {detail}");
+    // So long that the names of the days alone could mean another week: the dates too.
+    let (title, detail) = said(tue + 9 * 86_400 - 3600);
+    assert!(title == "Back on after 9 days" && detail.contains("from about Tuesday 8 December 17:50 to Thursday 17 December 16:50"), "{title} {detail}");
+}
+
+#[test]
+fn off_periods_kept_by_an_older_version_get_their_days_and_nothing_else_changes() {
+    let old = |t: i64, title: &str, detail: &str, key: &str| note(t, K_POWER, title.into(), detail.into(), "history", key.into());
+    let mut d = Data { notes: vec![old(T0 + 89_400, "Back on after 1 day", "Nothing was running from about 17:50 to 18:40: the PC was off or asleep, or Lunaris was closed.", &format!("off:{T0}")), old(T0, "Example", "Left as it is.", "off:x")], ..Data::default() };
+    reword_off_notes(&mut d, &UTC);
+    assert_eq!((d.notes.len(), d.notes[0].ev.t, d.notes[0].key.as_str(), d.notes[0].ev.title.as_str()), (2, T0 + 89_400, format!("off:{T0}").as_str(), "Back on after 1 day 50 min"));
+    assert!(d.notes[0].ev.detail.contains(&format!("from about {} 0:00 to {} 0:50", weekday(T0), weekday(T0 + 86_400))), "{}", d.notes[0].ev.detail);
+    assert_eq!(d.notes[1].ev.detail, "Left as it is.");
 }
 
 #[test]
@@ -82,12 +120,12 @@ fn a_day_that_moves_five_gigabytes_of_free_space_is_a_drive_step() {
     let p: Vec<Point> = (0..24).map(|h| pt(T0 + h * 3600, Some(if h < 14 { 50.0 } else { 50.8 }))).collect();
     let n = drive_notes(&p, total, &UTC);
     assert_eq!(n.len(), 1);
-    assert_eq!(n[0].ev.title, "Free space on the main drive fell by about 8 GB");
+    assert_eq!(n[0].ev.title, "Free space on the main drive fell by about 7.45 GB");
     assert_eq!(n[0].ev.t, T0 + 14 * 3600);
     assert_eq!(n[0].ev.page, "storage");
     // freed space is told the other way round
     let q: Vec<Point> = (0..24).map(|h| pt(T0 + h * 3600, Some(if h < 10 { 60.0 } else { 58.0 }))).collect();
-    assert_eq!(drive_notes(&q, total, &UTC)[0].ev.title, "Free space on the main drive grew by about 20 GB");
+    assert_eq!(drive_notes(&q, total, &UTC)[0].ev.title, "Free space on the main drive grew by about 18.6 GB");
     // under 5 GB, too few hours, or no size: nothing
     let small: Vec<Point> = (0..24).map(|h| pt(T0 + h * 3600, Some(if h < 14 { 50.0 } else { 50.3 }))).collect();
     assert!(drive_notes(&small, total, &UTC).is_empty());
@@ -140,10 +178,24 @@ fn the_action_log_gives_alerts_and_what_lunaris_did_with_file_names_only() {
     assert_eq!(ev.len(), 3);
     assert_eq!((ev[0].kind.as_str(), ev[0].title.as_str(), ev[0].page.as_str()), ("alerts", "The processor is hot", "history"));
     assert_eq!(ev[1].title, "Moved to the trash: big-folder");
-    assert_eq!(ev[1].detail, "Freed 2.5 GB.");
+    assert_eq!(ev[1].detail, "2.33 GB moved. No space is freed until the trash is emptied.", "a line an older version wrote");
     assert_eq!(ev[2].title, "Cleaned failed: old.log");
     assert_eq!(ev[2].detail, "no permission");
     assert!(ev.iter().all(|x| !x.title.contains("someone") && !x.title.contains("/var")));
+}
+
+#[test]
+fn a_move_to_the_trash_frees_nothing_and_a_cleaning_says_what_its_line_says() {
+    let e = |action: &str, freed: u64, msg: &str| ActionEntry { time: T0 + 1, action: action.into(), target: "/home/someone/films".into(), freed_bytes: freed, ok: true, message: msg.into() };
+    let one = |x: ActionEntry| action_events(&[x], T0, T0 + DAY).remove(0);
+    let ev = one(e("trash", 0, &format!("Moved to the trash (a link). {}", crate::actionlog::moved_text(2_500_000_000))));
+    assert_eq!((ev.title.as_str(), ev.detail.as_str()), ("Moved to the trash: films", "2.33 GB moved. No space is freed until the trash is emptied."));
+    assert_eq!(one(e("trash", 0, "Moved to the trash")).detail, "");
+    let ev = one(e("leftover-trash", 5 << 20, "Moved to the trash"));
+    assert_eq!((ev.title.as_str(), ev.detail.as_str(), ev.page.as_str()), ("Moved to the trash: films", "5.00 MB moved. No space is freed until the trash is emptied.", "cleanup"));
+    assert_eq!(one(e("clean", 5 << 20, "Cleared.")).detail, "Freed 5.00 MB.");
+    assert_eq!(one(e("clean", 0, "Removed 5 MB. Your snapshots still hold it; the space comes back as they are deleted.")).detail, "Removed 5 MB. Your snapshots still hold it; the space comes back as they are deleted.");
+    assert_eq!(one(e("clean", 0, "Done. The size is approximate.")).detail, "");
 }
 
 #[test]
@@ -179,11 +231,11 @@ fn the_merge_is_newest_first_bounded_and_cut_to_the_window() {
 fn the_first_look_sets_a_baseline_and_later_looks_note_differences_once() {
     let dir = tempfile::tempdir().unwrap();
     let log = ChangeLog::open(dir.path().join(FILE), T0);
-    let first = Observed { apps: Some(map(&[("pkg:a", "Alpha")])), startup: Some(BTreeMap::new()), failed: Some(vec!["old.service".into()]), ..Default::default() };
+    let first = Observed { apps: Some(map(&[("flatpak:a", "Alpha")])), startup: Some(BTreeMap::new()), failed: Some(vec!["old.service".into()]), ..Default::default() };
     log.absorb(first, T0, &UTC);
     assert!(log.notes_between(0, i64::MAX).0.is_empty(), "nothing before the baseline");
     assert_eq!(log.notes_between(0, i64::MAX).1, T0);
-    let second = Observed { apps: Some(map(&[("pkg:a", "Alpha"), ("pkg:b", "Beta")])), startup: Some(BTreeMap::new()), failed: Some(vec!["old.service".into(), "new.service".into()]), ..Default::default() };
+    let second = Observed { apps: Some(map(&[("flatpak:a", "Alpha"), ("flatpak:b", "Beta")])), startup: Some(BTreeMap::new()), failed: Some(vec!["old.service".into(), "new.service".into()]), ..Default::default() };
     log.absorb(second.clone(), T0 + 1800, &UTC);
     let t: Vec<String> = log.notes_between(0, i64::MAX).0.into_iter().map(|e| e.title).collect();
     assert_eq!(t.len(), 2);
@@ -191,7 +243,7 @@ fn the_first_look_sets_a_baseline_and_later_looks_note_differences_once() {
     assert_eq!(log.notes_between(0, i64::MAX).0.len(), 2, "the same look again adds nothing");
     // a look that could not read something (None) keeps the old baseline instead of noting a flood
     log.absorb(Observed::default(), T0 + 5400, &UTC);
-    log.absorb(Observed { apps: Some(map(&[("pkg:a", "Alpha"), ("pkg:b", "Beta")])), ..Default::default() }, T0 + 7200, &UTC);
+    log.absorb(Observed { apps: Some(map(&[("flatpak:a", "Alpha"), ("flatpak:b", "Beta")])), ..Default::default() }, T0 + 7200, &UTC);
     assert_eq!(log.notes_between(0, i64::MAX).0.len(), 2);
 }
 
@@ -302,8 +354,8 @@ fn between_checked_lists_kept_notes_and_fails_when_a_source_fails() {
     let dir = tempfile::tempdir().unwrap();
     let paths = crate::paths::Paths::under(dir.path());
     let log = ChangeLog::open(dir.path().join("c.json"), T0);
-    log.absorb(Observed { apps: Some(map(&[("pkg:a", "Alpha")])), ..Default::default() }, T0, &UTC);
-    log.absorb(Observed { apps: Some(map(&[("pkg:a", "Alpha"), ("pkg:b", "Beta")])), ..Default::default() }, T0 + 100, &UTC);
+    log.absorb(Observed { apps: Some(map(&[("flatpak:a", "Alpha")])), ..Default::default() }, T0, &UTC);
+    log.absorb(Observed { apps: Some(map(&[("flatpak:a", "Alpha"), ("flatpak:b", "Beta")])), ..Default::default() }, T0 + 100, &UTC);
     let none = dir.path().join("no-pacman.log");
     let ev = timeline::between_checked(&paths, &none, &log, &[], T0 + 50, T0 + 200).expect("a missing package log is empty, not a failure");
     assert_eq!(ev.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), ["New app: Beta"]);
@@ -312,4 +364,110 @@ fn between_checked_lists_kept_notes_and_fails_when_a_source_fails() {
     let bad = dir.path().join("pacman-dir");
     std::fs::create_dir(&bad).unwrap();
     assert!(timeline::between_checked(&paths, &bad, &log, &[], T0, T0 + 200).is_none());
+}
+
+// ---- packages: "new" and "gone" rest on what is installed, not on what the app list shows ----
+
+fn set(names: &[&str]) -> std::collections::BTreeSet<String> {
+    names.iter().map(|s| s.to_string()).collect()
+}
+
+fn look(log: &ChangeLog, apps: &[(&str, &str)], installed: &[&str], t: i64) {
+    log.absorb(Observed { apps: Some(map(apps)), installed: Some(set(installed)), ..Default::default() }, t, &UTC);
+}
+
+fn app_titles(log: &ChangeLog) -> Vec<String> {
+    log.notes_between(0, i64::MAX).0.into_iter().filter(|e| e.kind == K_APPS).map(|e| e.title).collect()
+}
+
+#[test]
+fn a_package_that_only_leaves_or_enters_the_list_is_not_gone_or_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = ChangeLog::open(dir.path().join("c.json"), T0);
+    let all = ["docker", "stress-ng"];
+    look(&log, &[("pkg:docker", "docker")], &all, T0);
+    // docker starts (locked, so it leaves the biggest-packages list) and stress-ng takes its place.
+    look(&log, &[("pkg:stress-ng", "stress-ng")], &all, T0 + 1800);
+    look(&log, &[("pkg:docker", "docker")], &all, T0 + 3600);
+    assert!(app_titles(&log).is_empty(), "{:?}", app_titles(&log));
+    // Really removed and really installed are still told.
+    look(&log, &[("pkg:glow", "glow")], &["glow", "stress-ng"], T0 + 5400);
+    assert_eq!(app_titles(&log), ["New app: glow", "App gone: docker"]);
+}
+
+#[test]
+fn the_first_look_after_the_update_says_nothing_about_packages() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("c.json");
+    // A file as the installed version wrote it: no list of installed packages.
+    std::fs::write(&path, format!(r#"{{"notes":[],"started":{T0},"snap":{{"apps":{{"pkg:docker":"docker","flatpak:a.b.C":"C"}},"startup":null,"failed":null}}}}"#)).unwrap();
+    let log = ChangeLog::open(path, T0 + 100);
+    look(&log, &[("pkg:stress-ng", "stress-ng"), ("flatpak:a.b.D", "D")], &["docker", "stress-ng"], T0 + 100);
+    assert_eq!(app_titles(&log), ["New app: D", "App gone: C"], "only the rows that are not packages");
+}
+
+#[test]
+fn saved_package_lines_the_package_log_proves_wrong_are_dropped_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("c.json");
+    let pac = dir.path().join("pacman.log");
+    std::fs::write(&pac, "[2026-01-02T10:00:00+0000] [ALPM] installed docker (1-1)\n\
+        [2026-01-02T10:00:00+0000] [ALPM] installed glow (1-1)\n\
+        [2026-01-02T10:00:00+0000] [ALPM] installed back (1-1)\n\
+        [2026-05-30T10:00:00+0000] [ALPM] removed back (1-1)\n\
+        [2026-05-30T11:00:00+0000] [ALPM] installed back (1-1)\n\
+        [2026-05-31T10:00:00+0000] [ALPM] installed fresh (1-1)\n").unwrap();
+    let t = crate::updates::pacmanlog::parse_stamp("2026-06-01T10:00:00+0000").unwrap();
+    let old = ChangeLog::open(path.clone(), t);
+    let names = ["App gone: docker", "New app: glow", "App gone: back", "New app: fresh", "New app: Some Game", "App gone: removed-since", "3 apps gone"];
+    for n in names {
+        old.lock().put(note(t, K_APPS, n.into(), String::new(), "apps", String::new()));
+    }
+    old.flush();
+    let log = ChangeLog::open(path, t + 100);
+    let seen = |installed: &[&str], at| log.absorb(Observed { apps: Some(map(&[("game:1", "G")])), installed: Some(set(installed)), package_log: Some(pac.clone()), ..Default::default() }, at, &UTC);
+    seen(&["docker", "glow", "back", "fresh"], t + 100);
+    assert_eq!(app_titles(&log), ["App gone: back", "New app: fresh", "New app: Some Game", "App gone: removed-since", "3 apps gone"]);
+}
+
+#[test]
+fn a_saved_line_is_kept_when_something_that_is_not_a_package_has_that_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("c.json");
+    let pac = dir.path().join("pacman.log");
+    std::fs::write(&pac, "[2026-01-02T10:00:00+0000] [ALPM] installed glow (1-1)\n[2026-01-02T10:00:00+0000] [ALPM] installed spot (1-1)\n").unwrap();
+    let t = crate::updates::pacmanlog::parse_stamp("2026-06-01T10:00:00+0000").unwrap();
+    let old = ChangeLog::open(path.clone(), t);
+    old.lock().snap.apps = Some(map(&[("flatpak:a.b.Glow", "glow")]));
+    // One such row was there at the last look, the other is there now.
+    for n in ["App gone: glow", "New app: spot"] {
+        old.lock().put(note(t, K_APPS, n.into(), String::new(), "apps", String::new()));
+    }
+    old.flush();
+    let log = ChangeLog::open(path, t + 100);
+    log.absorb(Observed { apps: Some(map(&[("personal:spot.desktop", "spot")])), installed: Some(set(&["glow", "spot"])), package_log: Some(pac), ..Default::default() }, t + 100, &UTC);
+    let titles = app_titles(&log);
+    // The two saved lines, and the two this look itself notes (the rows really differ).
+    assert_eq!(titles, ["App gone: glow", "New app: spot", "New app: spot", "App gone: glow"]);
+}
+
+#[test]
+fn games_on_a_drive_that_is_not_there_are_neither_gone_nor_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = ChangeLog::open(dir.path().join("c.json"), T0);
+    let both = [("game:1", "Racer"), ("game:2", "Puzzle"), ("flatpak:a.b.C", "C")];
+    let part = [("game:1", "Racer"), ("personal:s.desktop", "Puzzle"), ("flatpak:a.b.C", "C")];
+    let away = |a: &[(&str, &str)], gone: &[&str], t: i64| log.absorb(Observed { apps: Some(map(a)), away: set(gone), ..Default::default() }, t, &UTC);
+    away(&both, &[], T0);
+    away(&part, &["game:", "personal:s.desktop"], T0 + 1800);
+    away(&both, &[], T0 + 3600);
+    assert!(app_titles(&log).is_empty(), "{:?}", app_titles(&log));
+    // Away at the very first look too.
+    let log = ChangeLog::open(dir.path().join("d.json"), T0);
+    let see = |a: &[(&str, &str)], gone: &[&str], t: i64| log.absorb(Observed { apps: Some(map(a)), away: set(gone), ..Default::default() }, t, &UTC);
+    see(&part, &["game:", "personal:s.desktop"], T0);
+    see(&both, &[], T0 + 1800);
+    assert!(app_titles(&log).is_empty(), "{:?}", app_titles(&log));
+    see(&both[..1], &[], T0 + 3600);
+    assert_eq!(app_titles(&log), ["App gone: C", "App gone: Puzzle"], "with everything there, a removal is told again");
 }

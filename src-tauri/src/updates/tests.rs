@@ -313,3 +313,224 @@ fn a_stuck_check_database_gets_the_plain_message_and_the_raw_error_goes_to_the_l
     let u = Updates::new(runner(1, "", "error: could not resolve host\n", 1, ""), d.path().join("x.log"), d.path().join("p"));
     assert_eq!(u.check_now(NOW).unwrap().error.as_deref(), Some("error: could not resolve host"));
 }
+
+// ---- Flatpak, the second helper, what was and was not looked at, and the list after an update ----
+
+const REMOTES: [&str; 3] = ["flatpak", "remotes", "--columns=name"];
+const APPS: [&str; 4] = ["flatpak", "list", "--app", "--columns=application,name"];
+const WAITING: [&str; 4] = ["flatpak", "remote-ls", "--updates", "--columns=application,version,origin"];
+const FOREIGN: [&str; 2] = ["/usr/bin/pacman", "-Qmq"];
+// A version may be empty, and one line per ref means the same name can come twice.
+const FLAT: &str = "org.example.Paint\t2.0\texample-shop\norg.example.Paint\t2.0\texample-shop\norg.example.Notes\t\texample-shop\norg.example.Platform\t\texample-shop\norg.example.Platform\t\texample-shop\n";
+
+fn flat_runner(status: i32, out: &str, err: &str) -> FakeRunner {
+    FakeRunner::new()
+        .reply(&["/usr/bin/checkupdates"], 2, b"", b"")
+        .reply(&["/usr/bin/env", "-Qua"], 1, b"", b"")
+        .reply(&REMOTES, 0, b"example-shop\n", b"")
+        .reply(&APPS, 0, b"org.example.Paint\tPaint\norg.example.Notes\tNotes\n", b"")
+        .reply(&WAITING, status, out.as_bytes(), err.as_bytes())
+}
+
+fn state_of(v: &View, kind: Kind) -> Option<State> {
+    v.kinds.iter().find(|k| k.kind == kind).map(|k| k.state)
+}
+
+fn flat_updates(d: &std::path::Path, r: FakeRunner) -> Updates {
+    let (log, paru) = fixture_paths(d, false);
+    Updates::new(Arc::new(r), log, paru).with_flatpak(vec![d.join("flatpak")])
+}
+
+#[test]
+fn flatpak_apps_are_named_and_the_rest_are_shared_parts() {
+    let d = tempfile::tempdir().unwrap();
+    let u = flat_updates(d.path(), flat_runner(0, FLAT, ""));
+    let v = u.check_now(NOW).unwrap();
+    let names: Vec<(&str, &str, Kind)> = v.updates.iter().map(|x| (x.name.as_str(), x.new.as_str(), x.kind)).collect();
+    assert_eq!(names, [("Paint", "2.0", Kind::Flatpak), ("Notes", "", Kind::Flatpak)]);
+    assert_eq!(v.shared_parts, 2);
+    assert_eq!(state_of(&v, Kind::Flatpak), Some(State::Fresh));
+    assert_eq!(v.command, "flatpak update", "only Flatpak waits");
+    assert_eq!(u.fact(NOW).unwrap().count, 4);
+    assert_eq!(command_for(true, None, true), "sudo pacman -Syu && flatpak update");
+    assert_eq!(command_for(true, Some("yay"), true), "yay && flatpak update");
+}
+
+#[test]
+fn a_flatpak_check_that_fails_is_could_not_be_checked_never_none() {
+    // A plain failure, and the tool's way of exiting 0 while saying it could not load a shop's list.
+    for r in [flat_runner(1, "", "error: Unable to load summary from remote example-shop\n"), flat_runner(0, "", "error: Unable to load summary from remote example-shop: No cached summary\n")] {
+        let d = tempfile::tempdir().unwrap();
+        let v = flat_updates(d.path(), r).check_now(NOW).unwrap();
+        assert_eq!(state_of(&v, Kind::Flatpak), Some(State::Failed));
+    }
+}
+
+#[test]
+fn flatpak_is_only_a_kind_when_it_is_installed_and_has_a_shop() {
+    let d = tempfile::tempdir().unwrap();
+    let none = FakeRunner::new().reply(&["/usr/bin/checkupdates"], 2, b"", b"");
+    let v = flat_updates(d.path(), none).check_now(NOW).unwrap();
+    assert_eq!(state_of(&v, Kind::Flatpak), None, "not installed");
+    let r = Arc::new(FakeRunner::new().reply(&["/usr/bin/checkupdates"], 2, b"", b"").reply(&REMOTES, 0, b"", b""));
+    let (log, paru) = fixture_paths(d.path(), false);
+    let v = Updates::new(r.clone(), log, paru).with_flatpak(vec![]).check_now(NOW).unwrap();
+    assert_eq!(state_of(&v, Kind::Flatpak), None, "no shop set up");
+    assert!(!r.calls().iter().any(|c| c.contains(&"remote-ls".to_string())), "and no shop is asked");
+}
+
+#[test]
+fn yay_is_used_when_paru_is_absent() {
+    let d = tempfile::tempdir().unwrap();
+    let log = d.path().join("x.log");
+    let yay = d.path().join("yay");
+    std::fs::write(&yay, "").unwrap();
+    let argv = yay.to_string_lossy().into_owned();
+    let r = Arc::new(FakeRunner::new().reply(&["/usr/bin/checkupdates"], 2, b"", b"").reply(&[&argv, "-Qua"], 0, AUR.as_bytes(), b""));
+    let u = Arc::new(Updates::new(r.clone(), log, d.path().join("paru")).with_yay(yay));
+    u.tick(NOW);
+    u.tick(NOW + 300);
+    u.wait_idle();
+    assert_eq!(r.calls().len(), 1, "the background check never runs the helper");
+    assert_eq!(state_of(&u.view(NOW + 300), Kind::Community), Some(State::Never));
+    let v = u.check_now(NOW + 400).unwrap();
+    assert_eq!((v.updates.len(), v.command.as_str(), v.helper.as_deref()), (6, "yay", Some("yay")));
+}
+
+#[test]
+fn what_was_not_looked_at_is_said_for_each_kind() {
+    let d = tempfile::tempdir().unwrap();
+    let (log, paru) = fixture_paths(d.path(), true);
+    let r = Arc::new(flat_runner(0, "", "").reply(&FOREIGN, 0, b"example-aur\n", b""));
+    let u = Arc::new(Updates::new(r, log, paru).with_flatpak(vec![]).with_foreign_probe());
+    u.tick(NOW);
+    u.tick(NOW + 300);
+    u.wait_idle();
+    let v = u.view(NOW + 400);
+    assert_eq!(v.kinds.iter().map(|k| (k.kind, k.state)).collect::<Vec<_>>(), [(Kind::Repo, State::Fresh), (Kind::Community, State::Never), (Kind::Flatpak, State::Fresh)]);
+    u.check_now(NOW + 500).unwrap();
+    let v = u.view(NOW + 500 + FRESH_S + 1);
+    assert!(v.kinds.iter().all(|k| k.state == State::Old), "{:?}", v.kinds);
+}
+
+#[test]
+fn community_packages_are_a_kind_only_when_the_pc_has_some() {
+    let d = tempfile::tempdir().unwrap();
+    let (log, paru) = fixture_paths(d.path(), true);
+    let none = FakeRunner::new().reply(&["/usr/bin/checkupdates"], 2, b"", b"").reply(&["/usr/bin/env", "-Qua"], 1, b"", b"").reply(&FOREIGN, 1, b"", b"");
+    let v = Updates::new(Arc::new(none), log.clone(), paru).with_foreign_probe().check_now(NOW).unwrap();
+    assert_eq!(state_of(&v, Kind::Community), None);
+    let no_helper = FakeRunner::new().reply(&["/usr/bin/checkupdates"], 2, b"", b"").reply(&FOREIGN, 0, b"example-aur\n", b"");
+    let v = Updates::new(Arc::new(no_helper), log, d.path().join("no-paru")).with_foreign_probe().check_now(NOW).unwrap();
+    assert_eq!(state_of(&v, Kind::Community), Some(State::NoTool), "packages, but nothing to check them with");
+}
+
+fn add_installed(db: &std::path::Path, name: &str, version: &str) {
+    std::fs::create_dir_all(db.join(format!("{name}-{version}"))).unwrap();
+}
+
+#[test]
+fn after_an_update_the_list_and_the_last_update_are_read_again() {
+    let d = tempfile::tempdir().unwrap();
+    let log = d.path().join("pacman.log");
+    std::fs::write(&log, "").unwrap();
+    let paru = PathBuf::from("/usr/bin/env");
+    let db = d.path().join("db");
+    for (n, v) in [("repo-one", "1-1"), ("repo-two", "1-1"), ("aur-one", "1:1.0-1"), ("aur-two", "r5.abc-1")] {
+        add_installed(&db, n, v);
+    }
+    let r = runner(0, "repo-one 1-1 -> 1-2\nrepo-two 1-1 -> 1-2\n", "", 0, "aur-one 1:1.0-1 -> 1:1.1-1\naur-two r5.abc-1 -> latest-commit\n");
+    let u = Updates::new(r.clone(), log.clone(), paru).with_pacman_db(db.clone());
+    assert_eq!(u.check_now(NOW).unwrap().updates.len(), 4);
+    assert_eq!(u.view(NOW + 1).updates.len(), 4, "nothing happened");
+    // The person updates two of them: the package database and the log change.
+    std::fs::remove_dir(db.join("repo-one-1-1")).unwrap();
+    add_installed(&db, "repo-one", "1-2");
+    std::fs::remove_dir(db.join("aur-one-1:1.0-1")).unwrap();
+    add_installed(&db, "aur-one", "1:1.1-1");
+    std::fs::write(&log, "[2027-01-15T08:00:00+0000] [PACMAN] Running 'pacman -Syu'\n[2027-01-15T08:00:00+0000] [PACMAN] starting full system upgrade\n[2027-01-15T08:00:01+0000] [ALPM] transaction started\n[2027-01-15T08:00:02+0000] [ALPM] upgraded repo-one (1-1 -> 1-2)\n[2027-01-15T08:00:03+0000] [ALPM] transaction completed\n").unwrap();
+    let t = pacmanlog::parse_stamp("2027-01-15T08:00:03+0000").unwrap();
+    let v = u.view(t + 60);
+    assert_eq!(v.updates.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["repo-two", "aur-two"]);
+    assert_eq!((v.days_since, v.last_update_s), (Some(0), Some(t)));
+    assert_eq!(u.fact(t + 60).unwrap().count, 2);
+    assert_eq!(r.calls().len(), 2, "no command was run for this");
+}
+
+#[test]
+fn a_flatpak_result_is_dropped_when_flatpak_changed_since() {
+    let d = tempfile::tempdir().unwrap();
+    let u = flat_updates(d.path(), flat_runner(0, FLAT, ""));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    u.check_now(now - 100).unwrap();
+    std::fs::create_dir_all(d.path().join("flatpak")).unwrap();
+    std::fs::write(d.path().join("flatpak/.changed"), "").unwrap();
+    let v = u.view(now);
+    assert_eq!((v.updates.len(), v.shared_parts, state_of(&v, Kind::Flatpak)), (0, 0, Some(State::Changed)));
+}
+
+#[test]
+fn a_flatpak_answer_counts_even_when_the_system_check_never_worked() {
+    let d = tempfile::tempdir().unwrap();
+    let r = flat_runner(0, FLAT, "").reply(&["/usr/bin/checkupdates"], 1, b"", b"error: offline\n");
+    let u = flat_updates(d.path(), r);
+    let v = u.check_now(NOW).unwrap();
+    assert_eq!(v.checked_at, None);
+    assert_eq!(u.fact(NOW).map(|f| f.count), Some(4));
+}
+
+fn alpm(words: &str) -> String {
+    format!("[2027-01-15T08:00:01+0000] [ALPM] transaction started\n[2027-01-15T08:00:02+0000] [ALPM] {words}\n[2027-01-15T08:00:03+0000] [ALPM] transaction completed\n")
+}
+
+#[test]
+fn a_downgrade_after_the_check_marks_that_kind_as_changed() {
+    // (the package, the kind the downgrade makes uncertain)
+    for (pkg, kind) in [("repo-one", Kind::Repo), ("not-on-the-list", Kind::Repo), ("aur-one", Kind::Community)] {
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("pacman.log");
+        std::fs::write(&log, "").unwrap();
+        let db = d.path().join("db");
+        add_installed(&db, "repo-one", "2-1");
+        add_installed(&db, "aur-one", "1-1");
+        let r = Arc::new(FakeRunner::new().reply(&["/usr/bin/checkupdates"], 0, b"repo-one 2-1 -> 3-1\n", b"").reply(&["/usr/bin/env", "-Qua"], 1, b"", b"").reply(&FOREIGN, 0, b"aur-one\n", b""));
+        let u = Updates::new(r, log.clone(), PathBuf::from("/usr/bin/env")).with_pacman_db(db.clone()).with_foreign_probe();
+        let t = pacmanlog::parse_stamp("2027-01-15T08:00:03+0000").unwrap();
+        u.check_now(t - 600).unwrap();
+        std::fs::write(&log, alpm(&format!("downgraded {pkg} (2-1 -> 1-9)"))).unwrap();
+        let v = u.view(t + 60);
+        assert_eq!(state_of(&v, kind), Some(State::Changed), "{pkg}");
+        let other = if kind == Kind::Repo { Kind::Community } else { Kind::Repo };
+        assert_eq!(state_of(&v, other), Some(State::Fresh), "{pkg}");
+        // A check made after it is good again.
+        assert_eq!(state_of(&u.check_now(t + 120).unwrap(), kind), Some(State::Fresh));
+    }
+}
+
+#[test]
+fn a_package_waits_from_the_first_time_it_was_seen_and_turns_do_not_add_up() {
+    let d = tempfile::tempdir().unwrap();
+    let (log, paru) = fixture_paths(d.path(), false);
+    let sw = Arc::new(Switch(Mutex::new((0, "one 1 -> 2\n".into(), String::new()))));
+    let u = Updates::new(sw.clone(), log, paru);
+    let check = |list: &str, t: i64| {
+        *sw.0.lock().unwrap() = (0, list.into(), String::new());
+        u.check_now(t).unwrap();
+        u.fact(t).unwrap().waiting_since
+    };
+    assert_eq!(check("one 1 -> 2\n", 1000), Some(1000));
+    assert_eq!(check("one 1 -> 3\ntwo 1 -> 2\n", 2000), Some(1000), "a newer version of a waiting package is still that wait");
+    assert_eq!(check("two 1 -> 2\n", 3000), Some(2000), "the oldest that still waits");
+    assert_eq!(check("three 1 -> 2\n", 4000), Some(4000), "taking turns is not one long wait");
+}
+
+#[test]
+fn held_back_packages_are_told_because_the_tools_leave_them_out() {
+    let d = tempfile::tempdir().unwrap();
+    let (log, paru) = fixture_paths(d.path(), false);
+    let db = d.path().join("db");
+    add_installed(&db, "mesa", "1-1");
+    let r = FakeRunner::new().reply(&["/usr/bin/checkupdates"], 2, b"", b"").reply(&FOREIGN, 1, b"", b"").reply(&["/usr/bin/pacman-conf", "IgnorePkg"], 0, b"mesa\nnot-here\nlinux*\n", b"").reply(&["/usr/bin/pacman-conf", "IgnoreGroup"], 0, b"example\n", b"");
+    let v = Updates::new(Arc::new(r), log, paru).with_foreign_probe().with_pacman_db(db).check_now(NOW).unwrap();
+    assert_eq!(v.held, ["mesa", "linux*", "group example"]);
+}

@@ -15,7 +15,7 @@ export const STEPS = [
   { n: 9, label: 'Finish' },
 ];
 
-export const INTRO = 'Windows formats (NTFS, exFAT, FAT32) lose file permissions and are slow for Linux games. This guide moves a drive’s files into a holding folder on another drive, checks the copy byte by byte, shows you the commands to make the drive a Linux format yourself, then moves the files back and checks again. Lunaris never formats, erases or unmounts anything, and never deletes your files. Try it first on a USB stick.';
+export const INTRO = 'Windows formats (NTFS, exFAT, FAT32) lose file permissions and are slow for Linux games. This guide moves a drive’s files into a holding folder on another drive, checks the copy byte by byte, shows you the commands to make the drive a Linux format yourself, then moves the files back and checks again. This guide never formats, erases or unmounts anything itself, and never deletes your files. Try it first on a USB stick.';
 
 /** The nine steps with where the job is: done, now, or still to come. */
 export function stepper(step, ended = false) {
@@ -65,8 +65,8 @@ export function confirmFor(id, v) {
 export function commandList(plan) {
   if (!plan) return [];
   const rows = [
-    { key: 'check', title: 'Look at the drive first', cmd: plan.check, note: plan.expect ? `It should show about: ${plan.expect}${plan.device ? ` (the system calls it ${plan.device} right now; shown for reading only)` : ''}` : '' },
-    { key: 'unmount', title: 'Unmount it', cmd: plan.unmount, note: 'Lunaris never unmounts a drive itself.' },
+    { key: 'check', title: 'Look at the drive first', cmd: plan.check, expect: plan.expect ?? [], note: plan.expect_note || '' },
+    { key: 'unmount', title: 'Unmount it', cmd: plan.unmount, note: 'This guide never does that for you. It prints nothing when it worked; “not mounted” is fine too. At any other answer, stop.' },
     { key: 'make', title: `Erase it and make ${plan.fs}`, cmd: plan.make, note: plan.label_note || '', danger: true },
     { key: 'read_id', title: 'Look at the result', cmd: plan.read_id, note: 'Then press the button below so Lunaris can see the new drive.' },
   ];

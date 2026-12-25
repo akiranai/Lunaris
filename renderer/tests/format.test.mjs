@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { bytes, percent, temp, watts, ghz, rate, duration, count } from '../js/lib/format.js';
 
 test('bytes', () => {
@@ -31,4 +32,10 @@ test('count, temp, percent, watts, rate', () => {
   assert.equal(watts(0.061), '0.06 W');
   assert.equal(rate(12_582_912), '12 MB/s');
   assert.equal(rate(0), '0 B/s');
+});
+
+test('sizes: the table the backend keeps to as well (src-tauri/src/size.rs)', () => {
+  const table = JSON.parse(readFileSync(new URL('../../src-tauri/tests/fixtures/sizes.json', import.meta.url), 'utf8'));
+  assert.ok(table.length > 30);
+  for (const [n, want] of table) assert.equal(bytes(n), want, String(n));
 });

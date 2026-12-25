@@ -76,6 +76,12 @@ pub struct Inventory {
     /// False when some package records could not be read fully: "required by" cannot be trusted, so
     /// every package-backed row is locked.
     pub trust_removal: bool,
+    /// The name of every installed package (only some have a row), for "What changed?".
+    #[serde(skip)]
+    pub installed: Arc<BTreeSet<String>>,
+    /// Ids (or their beginnings) that cannot be listed just now because a folder is on a drive that is not there.
+    #[serde(skip)]
+    pub away: BTreeSet<String>,
 }
 
 pub const RECORDS_UNREADABLE: &str = "Package records could not be read fully";
@@ -370,6 +376,22 @@ fn build_rows(env: &Env, runner: &dyn Runner, running: &[PathBuf], now_s: i64, b
         });
     }
 
+    // ---- what cannot be listed just now (a drive that is not mounted)
+    let mut away = BTreeSet::new();
+    if steam::library_missing(&env.steam_roots) {
+        away.insert("game:".to_string());
+        // Their shortcuts stand in the list as personal launchers meanwhile.
+        away.extend(user.iter().filter(|e| e.steam_game.as_deref().is_some_and(|g| !game_ids.contains(g))).map(|e| format!("personal:{}", file_name(&e.file))));
+    }
+    if env.flatpak_dirs.iter().any(|d| dangling(d)) {
+        away.insert("flatpak:".to_string());
+    }
+    if dangling(&env.user_apps) {
+        away.insert("personal:".to_string());
+    }
+    let linked = std::fs::read_dir(&env.user_apps).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| dangling(p));
+    away.extend(linked.map(|p| format!("personal:{}", file_name(&p))));
+
     // ---- the owner's own launcher entries
     for e in user.iter().filter(|e| !e.steam_game.as_deref().is_some_and(|g| game_ids.contains(g))) {
         let programs: Vec<PathBuf> = e.program.iter().cloned().collect();
@@ -399,7 +421,7 @@ fn build_rows(env: &Env, runner: &dyn Runner, running: &[PathBuf], now_s: i64, b
         }
     }
     apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
-    Inventory { apps, read_at: now_s, notes, trust_removal: trust }
+    Inventory { apps, read_at: now_s, notes, trust_removal: trust, installed: Arc::new(db.pkgs.keys().cloned().collect()), away }
 }
 
 /// One line in the action log (a failed write is not an error for the caller: the action is done or refused either way).
@@ -425,6 +447,11 @@ pub(crate) fn clean_text(s: &str, max: usize) -> String {
         let cut: String = one.chars().take(max.saturating_sub(1)).collect();
         format!("{cut}…")
     }
+}
+
+/// A link whose other end is not there.
+fn dangling(p: &Path) -> bool {
+    p.is_symlink() && !p.exists()
 }
 
 fn file_name(p: &Path) -> String {
@@ -474,14 +501,24 @@ impl AppsCache {
 
 /// The real places, and what is running right now (one light walk of /proc).
 pub fn live(shared: &crate::hub::Shared) -> (Env, Vec<PathBuf>) {
-    let scan = crate::procs::light_scan(Path::new("/proc"), std::process::id());
-    let running: Vec<PathBuf> = scan.programs.iter().map(|p| p.path.clone()).collect();
-    let desktop: Vec<PathBuf> = scan.programs.iter().filter(|p| p.desktop).map(|p| p.path.clone()).collect();
     let (seen, installed_at) = {
         let st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         (st.app_last_seen.clone(), st.installed_at)
     };
-    let mut env = Env::real(&shared.paths, seen, installed_at, desktop);
+    live_with(&shared.paths, seen, installed_at)
+}
+
+/// The same for a caller that only needs the package rules, not when an app was last seen. (Tests use made-up records.)
+#[cfg(not(test))]
+pub(crate) fn live_packages(paths: &Paths) -> (Env, Vec<PathBuf>) {
+    live_with(paths, BTreeMap::new(), 0)
+}
+
+fn live_with(paths: &Paths, seen: BTreeMap<String, i64>, installed_at: i64) -> (Env, Vec<PathBuf>) {
+    let scan = crate::procs::light_scan(Path::new("/proc"), std::process::id());
+    let running: Vec<PathBuf> = scan.programs.iter().map(|p| p.path.clone()).collect();
+    let desktop: Vec<PathBuf> = scan.programs.iter().filter(|p| p.desktop).map(|p| p.path.clone()).collect();
+    let mut env = Env::real(paths, seen, installed_at, desktop);
     env.running_flatpaks = scan.flatpaks.into_iter().collect();
     (env, running)
 }

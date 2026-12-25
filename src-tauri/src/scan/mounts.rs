@@ -12,8 +12,16 @@ pub struct Mount {
 /// Filesystems that are real storage (everything else is a pseudo or memory fs).
 const REAL: [&str; 8] = ["btrfs", "ext4", "xfs", "f2fs", "vfat", "ntfs", "ntfs3", "exfat"];
 
+/// Kinds that hold no files of the owner's.
+const MADE_UP: [&str; 24] = [
+    "proc", "sysfs", "devtmpfs", "devpts", "securityfs", "cgroup", "cgroup2", "pstore", "efivarfs", "bpf", "configfs", "debugfs", "tracefs", "mqueue", "hugetlbfs", "fusectl", "binfmt_misc",
+    "rpc_pipefs", "nsfs", "selinuxfs", "nfsd", "fuse.portal", "fuse.gvfsd-fuse", "fuse.lxcfs",
+];
+/// Kinds that may wait for another computer (or, `autofs`, for a drive that is not there yet).
+const FAR: [&str; 18] = ["nfs", "nfs4", "cifs", "smb3", "smbfs", "ncpfs", "afs", "coda", "ceph", "9p", "virtiofs", "lustre", "beegfs", "orangefs", "ocfs2", "gfs2", "vboxsf", "autofs"];
+
 /// `/proc/mounts` writes space, tab, newline and backslash as `\040 \011 \012 \134`.
-fn unescape(s: &str) -> String {
+pub(super) fn unescape(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -49,6 +57,29 @@ pub fn known_mounts(mounts: &[Mount]) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// Where a drive's trash may be: the mounts to look at, and the ones not to touch. `text` is `/proc/mounts`.
+/// Every kind counts that is not known to be made up by the system, so a kind Lunaris has never heard of is looked at.
+pub fn trash_tops(text: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    // For each mount point: not at all (None), far away (true), or to look at (false). The last one is on top.
+    let mut at: Vec<(PathBuf, Option<bool>)> = Vec::new();
+    for (m, line) in parse_mounts(text).into_iter().zip(text.lines().filter(|l| l.split_whitespace().count() > 2)) {
+        let kind = m.fstype.as_str();
+        let read_only = line.split_whitespace().nth(3).is_some_and(|o| o.split(',').any(|w| w == "ro"));
+        let of_system = kind == "autofs" && ["/proc", "/sys", "/dev"].iter().any(|d| m.point.starts_with(d));
+        let far = FAR.contains(&kind) || (kind.starts_with("fuse") && kind != "fuseblk") || m.point.to_string_lossy().contains('\u{FFFD}');
+        let what = if MADE_UP.contains(&kind) || of_system || (far && read_only) { None } else { Some(far) };
+        match at.iter_mut().find(|(p, _)| *p == m.point) {
+            Some(old) => old.1 = what,
+            None => at.push((m.point, what)),
+        }
+    }
+    // What lies behind a drive that may not answer is as far away.
+    let behind: Vec<PathBuf> = at.iter().filter(|(p, what)| *what == Some(true) && p != Path::new("/")).map(|(p, _)| p.clone()).collect();
+    let (far, look): (Vec<_>, Vec<_>) = at.into_iter().filter(|(_, what)| what.is_some()).partition(|(p, what)| *what == Some(true) || behind.iter().any(|b| p.starts_with(b)));
+    let points = |v: Vec<(PathBuf, Option<bool>)>| v.into_iter().map(|(p, _)| p).collect();
+    (points(look), points(far))
 }
 
 /// Every mount point strictly inside `chosen` whose source differs from the
@@ -97,6 +128,38 @@ tmpfs /mnt/big\\040drive/scratch tmpfs rw 0 0
         let k = known_mounts(&parse_mounts(TEXT));
         let want: Vec<PathBuf> = ["/", "/boot", "/home", "/var/log", "/mnt/big drive", "/mnt/big drive/inner"].iter().map(PathBuf::from).collect();
         assert_eq!(k, want);
+    }
+
+    #[test]
+    fn a_trash_is_looked_for_on_every_mount_but_the_made_up_and_the_far_away_ones() {
+        let t = "\
+/dev/a / btrfs rw 0 0
+proc /proc proc rw 0 0
+systemd-1 /proc/sys/fs/binfmt_misc autofs rw 0 0
+cgroup2 /sys/fs/cgroup cgroup2 rw 0 0
+devtmpfs /dev devtmpfs rw 0 0
+gvfsd-fuse /run/user/1000/gvfs fuse.gvfsd-fuse rw 0 0
+portal /run/user/1000/doc fuse.portal rw 0 0
+/dev/b /mnt/win fuseblk rw 0 0
+/dev/c /mnt/ext3 ext3 rw 0 0
+/dev/d /mnt/bc bcachefs rw 0 0
+tank /tank zfs rw 0 0
+newfs /mnt/new some-new-fs rw 0 0
+nas:/x /mnt/nas\\040box nfs4 rw 0 0
+/dev/e /mnt/nas\\040box/usb ext4 rw 0 0
+//srv/y /mnt/smb cifs rw 0 0
+srv:/z /mnt/ssh fuse.sshfs rw 0 0
+srv:/r /mnt/read-only nfs ro 0 0
+Tool.AppImage /tmp/.mount_Tool fuse.Tool.AppImage ro,nosuid 0 0
+systemd-1 /mnt/lazy autofs rw 0 0
+systemd-1 /mnt/woken autofs rw 0 0
+/dev/f /mnt/woken ext4 rw 0 0
+";
+        let (look, far) = trash_tops(t);
+        let v = |l: &[&str]| l.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(look, v(&["/", "/mnt/win", "/mnt/ext3", "/mnt/bc", "/tank", "/mnt/new", "/mnt/woken"]));
+        // The stick is reached through the network drive, so looking at it could wait for ever too.
+        assert_eq!(far, v(&["/mnt/nas box", "/mnt/nas box/usb", "/mnt/smb", "/mnt/ssh", "/mnt/lazy"]));
     }
 
     #[test]

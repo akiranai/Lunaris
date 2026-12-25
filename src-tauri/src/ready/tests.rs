@@ -51,7 +51,7 @@ fn at_most_three_programs_per_kind_and_each_finding_has_plain_text_and_a_known_p
         assert!(!x.text.contains("psi") && !x.text.to_lowercase().contains("cgroup"), "no jargon: {x:?}");
     }
     assert_eq!(out.iter().find(|x| x.kind == "busy_program").unwrap().text, "P0 is using 30% of the processor.");
-    assert_eq!(out.iter().find(|x| x.kind == "big_program").unwrap().text, "M0 is holding 9.0 GB of memory.");
+    assert_eq!(out.iter().find(|x| x.kind == "big_program").unwrap().text, "M0 is holding 8.38 GB of memory.");
     assert_eq!(lines(&out).len(), out.len());
 }
 
@@ -123,7 +123,7 @@ fn collect_takes_the_pressure_the_drive_and_the_heat_from_the_sample() {
     let mut s = crate::sample::Collector::new(crate::sample::testutil::fixture("sysroot-minimal"), vec![]).collect(1);
     s.mem.pressure_level = Level::Real;
     s.cpu.temp_c = Some(81.0);
-    s.drives = vec![crate::sample::disks::Drive { mount: "/".into(), device: "d".into(), fs: "ext4".into(), total_bytes: 1000, used_bytes: 950, model: None, temp_c: Some(40.0), disk: None }];
+    s.drives = vec![crate::sample::disks::Drive { mount: "/".into(), device: "d".into(), fs: "ext4".into(), total_bytes: 1000, used_bytes: 950, avail_bytes: 50, model: None, temp_c: Some(40.0), disk: None, disks: vec![] }];
     let snap = collect(&Known { sample: Some(&s), drive_limit_pct: Some(90.0), jobs: vec![Job::HomeScan] }, d.path(), 1000, &|| {});
     assert_eq!(snap.pressure, Some(Level::Real));
     assert_eq!(snap.hottest, Some(("processor".into(), 81.0)));

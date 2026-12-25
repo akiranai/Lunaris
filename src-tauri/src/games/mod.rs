@@ -127,17 +127,40 @@ fn cut(s: &str) -> String {
     clean.trim().chars().take(NAME_CHARS).collect()
 }
 
-/// Whether a window is a game: fullscreen (1 or 2) and either a Steam or Proton game, gamescope, or something the Apps
+/// What a shortcut's game is called while its window has no title.
+pub(crate) const UNNAMED: &str = "Unnamed game";
+
+/// Launchers, by the name their window carries. A launcher is never a game: it holds nothing back and has no hours.
+const LAUNCHERS: [&str; 15] = ["battle-net", "battle-net-login", "ea", "ea-app", "ea-desktop", "ubisoft-connect", "uplay", "epic-games-launcher", "epic-games-store", "gog-galaxy", "rockstar-games-launcher", "rockstar-games-social-club", "riot-client", "hoyoplay", "amazon-games"];
+
+fn is_launcher(name: &str) -> bool {
+    LAUNCHERS.contains(&summary::title_base(name).as_str())
+}
+
+/// The window class of a game started through a shortcut: its number is shared by all that is started through it.
+fn shortcut_class(id: &str) -> Option<&str> {
+    let class = id.split('#').next().unwrap_or(id);
+    class.strip_prefix("steam_app_").filter(|n| summary::is_shortcut_number(n)).map(|_| class)
+}
+
+/// Whether a window is a game: fullscreen (1 or 2), not a launcher, and either a Steam or Proton game, gamescope, or something the Apps
 /// page already lists as a game (by its name in the class or the title).
 pub fn recognise(w: &Window, known: &[KnownGame]) -> Option<Game> {
     if w.fullscreen != 1 && w.fullscreen != 2 {
         return None;
     }
     let class = w.class.trim();
+    if is_launcher(&w.title) {
+        return None;
+    }
     let shown = |fallback: &str| {
         let t = cut(&w.title);
         if t.is_empty() { cut(fallback) } else { t }
     };
+    // A shortcut's games are told apart by their process, which stays while the title changes.
+    if shortcut_class(class).is_some() {
+        return Some(Game { id: format!("{class}#{}", w.pid.unwrap_or(0)), name: shown(UNNAMED), pid: w.pid });
+    }
     if class.starts_with("steam_app_") || class == "steam_proton" || class == "gamescope" {
         return Some(Game { id: class.to_string(), name: shown(class), pid: w.pid });
     }
@@ -146,7 +169,7 @@ pub fn recognise(w: &Window, known: &[KnownGame]) -> Option<Game> {
     // its title IS the game's name. A title that merely mentions the name (a video, a web page) is not enough.
     known
         .iter()
-        .filter(|k| k.name.chars().count() >= 4)
+        .filter(|k| k.name.chars().count() >= 4 && !is_launcher(&k.name))
         .find(|k| t == k.name.trim().to_lowercase() || k.programs.iter().any(|p| p.chars().count() >= 4 && c.contains(&p.to_lowercase())))
         .map(|k| Game { id: format!("name:{}", k.name.to_lowercase()), name: cut(&k.name), pid: w.pid })
 }
@@ -233,6 +256,25 @@ struct Open {
     mem_peak_kb: Option<u64>,
     vram_free_min_mb: Option<u64>,
     start_check: Option<Vec<String>>,
+    /// What one look at the game's process found its program to be.
+    program: appid::Program,
+}
+
+impl Open {
+    /// The key and name this session is recorded under. Without a title the program names it; without either it
+    /// stands alone, so that two games nobody can name never become one.
+    fn key_and_name(&self) -> (String, String) {
+        let name = match &self.program {
+            appid::Program::Name(p) if self.game.name == UNNAMED => cut(p.strip_prefix("wine-").unwrap_or(p)),
+            _ => self.game.name.clone(),
+        };
+        let key = match &self.app_id {
+            Some(a) => format!("steam:{a}"),
+            None if name == UNNAMED => format!("title:unnamed-{}", self.start_s),
+            None => summary::game_key(&self.game.id, &name),
+        };
+        (key, name)
+    }
 }
 
 /// The pure session logic, on an injected clock.
@@ -246,6 +288,11 @@ impl Tracker {
         self.open.is_some()
     }
 
+    /// When the open session began: tells a new session from the one before.
+    fn open_since(&self) -> Option<i64> {
+        self.open.as_ref().map(|o| o.start_s)
+    }
+
     fn open_id(&self) -> Option<String> {
         self.open.as_ref().map(|o| o.game.id.clone())
     }
@@ -253,9 +300,10 @@ impl Tracker {
     fn close(&mut self) -> Option<Record> {
         let o = self.open.take()?;
         let duration = o.last_seen_s - o.start_s;
+        let (key, name) = o.key_and_name();
         (duration >= MIN_S).then(|| Record {
-            key: o.app_id.map_or_else(|| summary::game_key(&o.game.id, &o.game.name), |a| format!("steam:{a}")),
-            name: o.game.name,
+            key,
+            name,
             start_s: o.start_s,
             duration_s: duration,
             cpu_peak: o.cpu.peak,
@@ -276,13 +324,25 @@ impl Tracker {
     pub fn observe(&mut self, now_s: i64, game: Option<Game>) -> Option<Record> {
         match game {
             Some(g) => {
-                if let Some(o) = self.open.as_mut().filter(|o| o.game.id == g.id) {
+                // A shortcut's game that restarted itself (a new process, the same name) is still the same game.
+                let named = |old: &Game| old.name != UNNAMED && g.name != UNNAMED;
+                let same_name = |old: &Game| summary::title_base(&old.name) == summary::title_base(&g.name);
+                let restarted = |old: &Game| shortcut_class(&g.id).is_some() && shortcut_class(&old.id) == shortcut_class(&g.id) && named(old) && same_name(old);
+                // With no process number a shortcut's games share one id: two different names are two games.
+                let other = |old: &Game| shortcut_class(&g.id).is_some() && g.pid.is_none() && named(old) && !same_name(old);
+                if let Some(o) = self.open.as_mut().filter(|o| (o.game.id == g.id && !other(&o.game)) || restarted(&o.game)) {
+                    // The first real title that appears is the game's name from then on.
+                    if o.game.name == UNNAMED {
+                        o.game.name = g.name.clone();
+                    }
+                    o.game.id = g.id.clone();
+                    o.game.pid = g.pid;
                     o.last_seen_s = now_s;
                     return None;
                 }
                 // Another game straight after: the earlier session ends where it was last seen.
                 let finished = self.close();
-                self.open = Some(Open { game: g, app_id: None, start_s: now_s, last_seen_s: now_s, cpu: Sum::default(), gpu: Sum::default(), mem_peak_kb: None, vram_free_min_mb: None, start_check: None });
+                self.open = Some(Open { game: g, app_id: None, start_s: now_s, last_seen_s: now_s, cpu: Sum::default(), gpu: Sum::default(), mem_peak_kb: None, vram_free_min_mb: None, start_check: None, program: appid::Program::Unknown });
                 finished
             }
             None if self.open.as_ref().is_some_and(|o| now_s - o.last_seen_s >= GAP_S) => self.close(),
@@ -307,7 +367,19 @@ impl Tracker {
     /// The key and name the open session `id` will be recorded under (the Steam app id once it is known).
     fn final_key(&self, id: &str) -> Option<(String, String)> {
         let o = self.open.as_ref().filter(|o| o.game.id == id)?;
-        Some((o.app_id.as_ref().map_or_else(|| summary::game_key(&o.game.id, &o.game.name), |a| format!("steam:{a}")), o.game.name.clone()))
+        Some(o.key_and_name())
+    }
+
+    /// Keeps what the program of the open session `id` was found to be.
+    pub fn set_program(&mut self, id: &str, program: &appid::Program) {
+        if let Some(o) = self.open.as_mut().filter(|o| o.game.id == id) {
+            o.program = program.clone();
+        }
+    }
+
+    /// The open session's start, key and program: a title that appears later moves the key.
+    fn keyed(&self) -> Option<(i64, String, appid::Program)> {
+        self.open.as_ref().map(|o| (o.start_s, o.key_and_name().0, o.program.clone()))
     }
 
     /// Keeps the app id read for the open session of `id` (ignored when that session is gone).
@@ -614,7 +686,9 @@ impl Games {
         }
         // `seen`: None = the look failed (counts as "not seen"); Some = every window and the workspaces on show.
         let keep = self.tracker.lock().unwrap_or_else(|e| e.into_inner()).open_id();
-        let picked = seen.and_then(|(clients, shown)| {
+        let picked = seen.and_then(|(mut clients, shown)| {
+            // A launcher window under another title ("Friends", settings) is known by its program.
+            clients.retain(|c| !(matches!(c.window.fullscreen, 1 | 2) && shown.contains(&c.workspace) && c.window.pid.is_some_and(|p| appid::is_launcher(&self.proc_dir(), p, appid::my_uid()))));
             let any_fullscreen = clients.iter().any(|c| matches!(c.window.fullscreen, 1 | 2) && shown.contains(&c.workspace));
             let names = if any_fullscreen { (self.names)() } else { Vec::new() };
             pick_game_pid(&clients, &shown, &names, keep.as_deref())
@@ -622,11 +696,18 @@ impl Games {
         let game = picked.map(|p| p.0);
         let (finished, open, opened) = {
             let mut t = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
-            let before = t.open_id();
+            let before = t.open_since();
+            let was = t.keyed();
             let f = t.observe(now_s, game);
-            let after = t.open_id();
+            // The same session under a new key: its program is learned there too.
+            if let (Some((s, old, _)), Some((s2, key, program)), Some(o)) = (was, t.keyed(), &self.overlay) {
+                if s == s2 && old != key {
+                    o.learn(&key, &program, now_s);
+                }
+            }
+            let after = t.open_since().and_then(|s| (Some(s) != before).then(|| t.open_id()).flatten());
             // A session that began with this look (a first one, or another game straight after).
-            (f, t.is_open(), after.filter(|a| before.as_ref() != Some(a)))
+            (f, t.is_open(), after)
         };
         if let Some(r) = finished {
             // The one-line summary (kept for a year): added and written outside every lock but the one that holds the list.
@@ -684,6 +765,7 @@ impl Games {
                     if let Some(app) = seen.app_id {
                         t.set_app_id(id, app);
                     }
+                    t.set_program(id, &seen.program);
                     t.final_key(id)
                 };
                 if let (Some(o), Some((key, _name))) = (&self.overlay, fin) {

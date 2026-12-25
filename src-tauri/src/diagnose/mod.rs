@@ -75,8 +75,20 @@ pub struct FindingFacts {
     pub gpu_driver: Option<String>,
     /// For a kernel report: the driver and the function its first line (or its `RIP:` line) names.
     pub kernel_origin: Vec<KernelOrigin>,
+    /// The damaged files the lines name, each once.
+    pub damaged: Vec<DamagedFile>,
     /// Facts that could not be read, in plain words.
     pub missing: Vec<String>,
+}
+
+/// A file the kernel called damaged, by the best of its names.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DamagedFile {
+    pub name: String,
+    /// How many other names the same file has on the drive.
+    pub other_names: usize,
+    /// Whether a part of the drive that is mounted now holds it (a snapshot is not); `None` when that is not known.
+    pub in_use: Option<bool>,
 }
 
 /// Where a kernel report says it happened: a driver (module) name and a function name, each a plain word.

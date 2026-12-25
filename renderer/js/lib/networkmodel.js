@@ -1,8 +1,9 @@
 // The Network page's numbers turned into plain words. Pure: no page, no timers.
 import { bytes } from './format.js';
+import { clock, dayOf, whenText } from './changesmodel.js';
 
 export const otherLabel = 'Other programs (not yours)';
-export const NOT_COVERED = 'This page counts only what your own programs send and receive over TCP, the kind of connection browsers, downloads and most apps use. It does not see traffic that is not TCP, which includes many games and video calls, and it cannot see programs run by other users of this computer.';
+export const NOT_COVERED = 'The list of programs counts only what your own programs send and receive over TCP, so many games, video calls and other users’ programs are missing from it. The week counts everything that goes through your network adapters.';
 export const NO_SS_HELP = 'The tool this page uses to look at connections (ss) is part of the iproute2 package. Nothing else on Lunaris is affected.';
 const OTHER_HINT = 'Connections the system does not tie to one of your programs, for example another user’s.';
 
@@ -22,7 +23,7 @@ export function rowViews(rows) {
       sent: bytes(r.sent),
       connections: plural(r.connections, 'connection', 'connections'),
       share,
-      barWidth: Math.max(2, share),
+      barWidth: r.received + r.sent > 0 ? Math.max(2, share) : 0,
       remotes: [...(r.remotes ?? [])],
     };
   });
@@ -36,16 +37,17 @@ export function totalsLine(rows) {
   return `Since you opened this page: ${bytes(recv)} received, ${bytes(sent)} sent.`;
 }
 
-export function sinceText(sinceS) {
+export function sinceText(sinceS, nowS = Date.now() / 1000) {
   if (!sinceS) return '';
-  const d = new Date(sinceS * 1000);
-  return `Counting since ${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`;
+  return `Counting since ${dayOf(sinceS) === dayOf(nowS) ? clock(sinceS) : whenText(sinceS)}`;
 }
 
 /** The week's bars. A day with no readings is "No readings", never a quiet day; a day with few is marked partial. */
 export function weekBars(days) {
   const list = days ?? [];
-  const top = Math.max(0, ...list.map((d) => d.down_bytes));
+  const top = Math.max(0, ...list.flatMap((d) => [d.down_bytes, d.up_bytes]));
+  // 0 means no bar at all; anything that moved keeps at least a sliver.
+  const pct = (noData, v) => (noData || !(v > 0) ? 0 : Math.max(1, Math.round((v / top) * 100)));
   return list.map((d) => {
     const noData = !(d.covered_s > 0);
     const partial = !noData && d.covered_s < d.elapsed_s * 0.9;
@@ -57,8 +59,8 @@ export function weekBars(days) {
       note: noData ? 'No readings' : partial ? `Readings for about ${hours} h of this day` : '',
       down: bytes(d.down_bytes),
       up: bytes(d.up_bytes),
-      downPct: noData || top <= 0 ? 0 : Math.round((d.down_bytes / top) * 100),
-      upPct: noData || top <= 0 ? 0 : Math.round((d.up_bytes / top) * 100),
+      downPct: pct(noData, d.down_bytes),
+      upPct: pct(noData, d.up_bytes),
     };
   });
 }

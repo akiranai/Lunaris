@@ -7,7 +7,12 @@
 //! kept text to the path the owner chose there (the window never sends a path or any text). Everything private goes through
 //! `scrub` before the owner sees it.
 
+mod files;
+mod names;
+mod private;
 pub mod scrub;
+mod spoken;
+mod tidy;
 
 use crate::actionlog::{self, ActionEntry};
 use crate::advice::{BootFact, LogFact};
@@ -16,6 +21,7 @@ use crate::history::summary::WeekSummary;
 use crate::history::{Metric, Point};
 use crate::paths::Paths;
 use crate::sample::Sample;
+use crate::size::bytes as size;
 use scrub::{scrub, ScrubCtx};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -81,11 +87,6 @@ pub fn date_text(t: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-fn gb(bytes: f64) -> String {
-    let g = bytes / 1e9;
-    if g >= 1000.0 { format!("{:.1} TB", g / 1000.0) } else { format!("{g:.1} GB") }
-}
-
 fn kb_gb(kb: u64) -> String {
     format!("{:.1} GB", kb as f64 / 1_048_576.0)
 }
@@ -105,9 +106,9 @@ fn span(secs: u64) -> String {
 }
 
 /// A name from outside (a drive, a service, a program, a package) as one plain line: control characters
-/// (a line break in a file name, say) become spaces, so a name cannot add lines of its own to the report.
+/// (a line break in a file name, say) become spaces, so a name cannot add lines of its own to the report. Colours go.
 fn flat(s: &str) -> String {
-    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+    scrub::one_line(s).0
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -129,7 +130,7 @@ fn week_lines(w: &WeekSummary, out: &mut Vec<String>) {
         out.push(format!("Busiest hour: the processor averaged {:.0}% load in the hour starting {} UTC.", b.load, hhmm(b.start_s, true)));
     }
     if let Some(p) = w.free_change_pct {
-        let how = if p.abs() < 0.1 { "about the same".to_string() } else { format!("{} {}", w.free_change_bytes.map_or(format!("{:.1} points of the drive", p.abs()), |b| gb(b.unsigned_abs() as f64)), if p > 0.0 { "more" } else { "less" }) };
+        let how = if p.abs() < 0.1 { "about the same".to_string() } else { format!("{} {}", w.free_change_bytes.map_or(format!("{:.1} points of the drive", p.abs()), |b| size(b.unsigned_abs())), if p > 0.0 { "more" } else { "less" }) };
         out.push(format!("Free space on the main drive: {how} than at the start of the week."));
     }
     out.push(format!("Alerts: {}{}.", w.alerts, if w.alerts_capped { " or more" } else { "" }));
@@ -150,20 +151,46 @@ fn updates_lines(u: Option<&crate::updates::View>, out: &mut Vec<String>) {
         out.push(format!("Updates: {NOT_MEASURED}."));
         return;
     };
-    match (v.checked_at, &v.error) {
+    // Flatpak or community rows may have answered when the system check never did.
+    let answered = v.checked_at.or(v.community_at).or_else(|| v.kinds.iter().find_map(|k| k.at));
+    match (answered, &v.error) {
         (None, Some(why)) => out.push(format!("Updates could not be checked: {}.", flat(why))),
         (None, None) => out.push(format!("Updates: {NOT_MEASURED}.")),
         (Some(at), err) => {
-            let n = v.updates.len();
-            out.push(if n == 0 { format!("No updates are waiting (checked {}).", date_text(at)) } else { format!("{} waiting (checked {}).", plural(n, "update", "updates"), date_text(at)) });
+            let n = v.updates.len() + v.shared_parts;
+            use crate::updates::{Kind, State};
+            let unchecked: Vec<&str> = v.kinds.iter().filter(|k| k.state != State::Fresh).map(|k| match k.kind {
+                Kind::Repo => "system packages",
+                Kind::Community => "community packages",
+                Kind::Flatpak => "Flatpak apps",
+            }).collect();
+            out.push(match n {
+                0 if unchecked.is_empty() && v.held.is_empty() => format!("No updates are waiting (checked {}).", date_text(at)),
+                0 => format!("No updates were found in what was checked ({}).", date_text(at)),
+                _ => format!("{} waiting (checked {}).", plural(n, "update", "updates"), date_text(at)),
+            });
+            if !unchecked.is_empty() {
+                out.push(format!("Not checked: {}.", unchecked.join(", ")));
+            }
+            if !v.held.is_empty() {
+                out.push(format!("Held back in pacman's settings, so not checked: {}.", flat(&v.held.join(", "))));
+            }
+            if v.shared_parts > 0 {
+                out.push(format!("- Shared parts for apps: {}", v.shared_parts));
+            }
             for x in v.updates.iter().take(UPDATES_LISTED) {
-                out.push(format!("- {} {} -> {}{}", flat(&x.name), flat(&x.old), flat(&x.new), if x.kind == crate::updates::Kind::Community { " (community package)" } else { "" }));
+                out.push(match x.kind {
+                    Kind::Flatpak => format!("- {} {} (Flatpak app)", flat(&x.name), flat(&x.new)).replace("  ", " "),
+                    k => format!("- {} {} -> {}{}", flat(&x.name), flat(&x.old), flat(&x.new), if k == Kind::Community { " (community package)" } else { "" }),
+                });
             }
-            if n > UPDATES_LISTED {
-                out.push(format!("- and {} more", n - UPDATES_LISTED));
+            if v.updates.len() > UPDATES_LISTED {
+                out.push(format!("- and {} more", v.updates.len() - UPDATES_LISTED));
             }
-            if let Some(why) = err {
-                out.push(format!("The latest check did not work ({}), so this is the older list.", flat(why)));
+            match err {
+                Some(why) if v.checked_at.is_some() => out.push(format!("The latest check did not work ({}), so this is the older list.", flat(why))),
+                Some(why) => out.push(format!("System packages could not be checked: {}.", flat(why))),
+                None => {}
             }
         }
     }
@@ -217,10 +244,11 @@ pub fn build(i: &ReportInput, ctx: &ScrubCtx) -> String {
         if !d.reason.is_empty() {
             o.push(format!("  {}", flat(&d.reason)));
         }
+        o.extend(d.files.iter().filter(|f| !f.line.is_empty()).map(|f| format!("  {}", f.plain_line())));
     }
     if let Some(s) = &i.sample {
         for d in s.drives.iter().filter(|d| d.mount == Path::new("/")) {
-            o.push(format!("Main drive space: {} free of {}", gb(d.total_bytes.saturating_sub(d.used_bytes) as f64), gb(d.total_bytes as f64)));
+            o.push(format!("Main drive space: {} free of {}", size(d.avail_bytes), size(d.total_bytes)));
         }
     }
 

@@ -8,7 +8,7 @@ const NOW: i64 = 1_800_000_000;
 const GB: u64 = 1_000_000_000;
 
 fn drive(mount: &str, total: u64, used: u64) -> Drive {
-    Drive { mount: mount.into(), device: "d".into(), fs: "ext4".into(), total_bytes: total, used_bytes: used, model: None, temp_c: None, disk: None }
+    Drive { mount: mount.into(), device: "d".into(), fs: "ext4".into(), total_bytes: total, used_bytes: used, avail_bytes: total - used, model: None, temp_c: None, disk: None, disks: vec![] }
 }
 
 #[test]
@@ -17,7 +17,7 @@ fn a_drive_over_85_percent_fires_with_free_space_and_the_clean_up_total() {
     let f = Facts { drives: Some(&d), cleanable: Some(3 * GB), ..Default::default() };
     let c = drive_full(&f).unwrap();
     assert_eq!((c.kind, c.page), ("drive_full", "cleanup"));
-    assert!(c.text.contains("Main drive is 86% full") && c.text.contains("Clean up could free about 3.0 GB"), "{}", c.text);
+    assert!(c.text.contains("Main drive is 86% full") && c.text.contains("Clean up could free about 2.79 GB"), "{}", c.text);
 }
 
 #[test]
@@ -30,7 +30,7 @@ fn a_drive_at_85_percent_or_with_no_reading_is_silent() {
 #[test]
 fn cleanable_needs_more_than_5_gb() {
     let at = |n| cleanable(&Facts { cleanable: Some(n), ..Default::default() });
-    assert!(at(5 * GB + 1).unwrap().text.contains("5.0 GB"));
+    assert!(at(5 * GB + 1).unwrap().text.contains("4.66 GB"));
     assert!(at(5 * GB).is_none());
     assert!(cleanable(&Facts::default()).is_none());
 }
@@ -47,6 +47,62 @@ fn a_verdict_worse_than_healthy_fires_with_the_reason() {
     assert!(drive_verdict(&Facts::default()).is_none());
 }
 
+/// A drive whose file system counted `total` failed checks, as the reader hands it over.
+fn counted(id: &str, own: Verdict, total: u64, base: Option<(u64, bool)>) -> DriveHealth {
+    use crate::health::fscount::{settle, FsCount, Remembered};
+    let key = format!("key-{id}");
+    let f = FsCount { parts: vec![(key.clone(), total)], checks: total, members: 1, command: Some("sudo btrfs scrub start -Br /".into()), ..Default::default() };
+    let mut v = [DriveHealth { id: id.into(), model: format!("Example SSD {id}"), verdict: own, reason: "no warnings, no errors".into(), files: vec![f], ..Default::default() }];
+    settle(&mut v, &base.map(|(base, checked)| (key, Remembered { base, checked, seen: base })).into_iter().collect());
+    v[0].clone()
+}
+
+#[test]
+fn failed_file_checks_give_a_card_with_one_command_until_the_drive_was_checked() {
+    let at = |d: &[DriveHealth]| file_errors(&Facts { verdicts: Some(d), ..Default::default() });
+    let c = at(&[counted("a", Verdict::Healthy, 158, None)]).unwrap();
+    assert_eq!((c.kind, c.page, c.severity, c.can_hide_for_good), ("file_errors", "drives", 1, false));
+    assert!(c.text.contains("Example SSD a") && c.text.contains("158 times"), "{}", c.text);
+    assert_eq!(c.copy.as_deref(), Some("sudo btrfs scrub start -Br /"));
+    // What it does and what comes after, in words.
+    for want in ["only reads", "take a while", "uncorrectable", "Logs page names the files", "I checked this drive"] {
+        assert!(c.why.contains(want), "{want}: {}", c.why);
+    }
+    assert_eq!(c.covers, vec!["a".to_string()]);
+    // Risen: worse, and no claim that the damage is new.
+    let c = at(&[counted("a", Verdict::Healthy, 168, Some((158, true)))]).unwrap();
+    assert_eq!(c.severity, 2);
+    assert!(c.text.contains("went up by 10") && c.text.contains("met again") && c.text.contains("new ones"), "{}", c.text);
+    // Checked at this count, nothing counted, nothing read: silent.
+    assert!(at(&[counted("a", Verdict::Healthy, 158, Some((158, true)))]).is_none());
+    assert!(at(&[counted("a", Verdict::Healthy, 0, None)]).is_none());
+    assert!(file_errors(&Facts::default()).is_none());
+    // The drive's own health keeps its own card, with its own words.
+    let both = [counted("a", Verdict::Healthy, 158, None), DriveHealth { reason: "5 bad sectors found".into(), ..counted("b", Verdict::Watch, 0, None) }];
+    let own = drive_verdict(&Facts { verdicts: Some(&both), ..Default::default() }).unwrap();
+    assert_eq!(own.covers, vec!["b".to_string()]);
+    assert!(!own.text.contains("damaged data"), "{}", own.text);
+    assert!(drive_verdict(&Facts { verdicts: Some(&both[..1]), ..Default::default() }).is_none());
+}
+
+#[test]
+fn a_volume_on_two_drives_and_two_volumes_make_one_card_with_the_worst_command() {
+    let mut a = counted("a", Verdict::Healthy, 3, None);
+    let b = DriveHealth { id: "b".into(), model: "Example SSD b".into(), ..a.clone() };
+    let mut other = counted("c", Verdict::Healthy, 9, Some((1, true)));
+    other.files[0].command = Some("sudo btrfs scrub start -Br /mnt/data".into());
+    a.id = "a".into();
+    let c = file_errors(&Facts { verdicts: Some(&[a, b, other]), ..Default::default() }).unwrap();
+    assert_eq!(c.text.matches("3 times").count(), 1, "one volume, said once: {}", c.text);
+    assert_eq!((c.severity, c.copy.as_deref()), (2, Some("sudo btrfs scrub start -Br /mnt/data")));
+    assert_eq!(c.covers.len(), 3);
+    // Only an ext4 of the running system: no command, and the words do not speak of one.
+    let mut e = counted("e", Verdict::Healthy, 2, None);
+    e.files[0].command = None;
+    let c = file_errors(&Facts { verdicts: Some(&[e]), ..Default::default() }).unwrap();
+    assert!(c.copy.is_none() && !c.why.contains("command"), "{}", c.why);
+}
+
 fn app(size: Option<u64>, last_used: LastUsed, known_since: i64, locked: bool) -> App {
     App { id: "pkg:example-editor".into(), name: "Example Editor".into(), entries: vec![], origin: Origin::System, package: None, flatpak_id: None, flatpak_install: None, size, last_used, known_since, basis: "seen".into(), locked: locked.then(|| "needed".to_string()), programs: vec![] }
 }
@@ -60,7 +116,7 @@ fn unused(apps: Vec<App>) -> Option<Card> {
 fn an_unused_big_app_with_enough_knowledge_fires_with_the_filter() {
     let old = NOW - 100 * DAY;
     let c = unused(vec![app(Some(2 * GB), LastUsed::At(old), old - DAY, false), app(Some(GB), LastUsed::NotSeenSince(old), old, false)]).unwrap();
-    assert!(c.text.starts_with("2 apps over 500 MB have not been used in 3 months, 3.0 GB"), "{}", c.text);
+    assert!(c.text.starts_with("2 apps over 500 MB have not been used in 3 months, 2.79 GB"), "{}", c.text);
     assert_eq!((c.page, c.page_arg.as_deref()), ("apps", Some("unused")));
 }
 
@@ -239,14 +295,49 @@ use crate::advice::fanwatch::{FanFact, StoppedFan};
 
 #[test]
 fn a_stopped_fan_card_names_the_fan_the_part_and_the_heat_and_is_a_safety_kind() {
-    let fact = FanFact { stopped: vec![StoppedFan { label: "CPU Fan".into(), part: "the processor".into(), temp_c: 78.4 }], loud: vec![] };
+    let fact = FanFact { stopped: vec![StoppedFan { id: "board/fan2".into(), label: "CPU Fan".into(), part: "the processor".into(), temp_c: 78.4, named: true, very_hot: false, at_top: false, long_rest: false, again: ("the processor", 92.0) }], loud: vec![] };
     let c = fan_stopped(&Facts { fans: Some(&fact), ..Default::default() }).unwrap();
     assert_eq!((c.kind, c.page), ("fan_stopped", "overview"));
     assert!(c.text.contains("\"CPU Fan\" reads 0") && c.text.contains("the processor") && c.text.contains("78 °C"), "{}", c.text);
     assert!(c.why.contains("guess"));
     assert!(!c.can_hide_for_good && c.hide_days == 1, "a safety kind hides for a day only");
-    let two = FanFact { stopped: vec![fact.stopped[0].clone(), StoppedFan { label: "Fan 2".into(), part: "Example SSD".into(), temp_c: 72.0 }], loud: vec![] };
-    assert!(fan_stopped(&Facts { fans: Some(&two), ..Default::default() }).unwrap().text.contains("and 1 more"));
+    let two = FanFact { stopped: vec![fact.stopped[0].clone(), StoppedFan { id: "board/fan3".into(), label: "Fan 3".into(), part: "Example Card".into(), temp_c: 72.0, named: false, very_hot: false, at_top: false, long_rest: false, again: ("the processor", 92.0) }], loud: vec![] };
+    assert_eq!(fan_stopped(&Facts { fans: Some(&two), ..Default::default() }).unwrap().text, "The fan \"CPU Fan\" and 1 more read 0 while the processor is at 78 °C. Earlier they were turning.");
+    assert!(c.fans.is_empty(), "the processor's own fan is never one that may stand still");
+    let buttons = |stopped: &[&StoppedFan]| fan_stopped(&Facts { fans: Some(&FanFact { stopped: stopped.iter().map(|s| (*s).clone()).collect(), loud: vec![] }), ..Default::default() }).unwrap();
+    let (three, six) = (two.stopped[1].clone(), StoppedFan { id: "board/fan6".into(), label: "Fan 6".into(), ..two.stopped[1].clone() });
+    assert_eq!(buttons(&[&fact.stopped[0], &three, &six]).fans.iter().map(|f| (f.id.as_str(), f.name.as_str())).collect::<Vec<_>>(), [("board/fan3", "Fan 3"), ("board/fan6", "Fan 6")]);
+    // Very hot: nothing is known about the fan but that it was turning, and at the top it is no time to hide it.
+    let hot = StoppedFan { part: "the processor".into(), temp_c: 88.2, very_hot: true, ..three.clone() };
+    let c = buttons(&[&hot]);
+    assert_eq!((c.text.as_str(), c.fans.len(), c.severity), ("The fan \"Fan 3\" reads 0 while the processor is at 88 °C. Earlier it was turning.", 1, 1));
+    let c = buttons(&[&StoppedFan { temp_c: 95.0, at_top: true, ..hot.clone() }]);
+    assert_eq!((c.fans.len(), c.severity), (0, 2));
+    let c = buttons(&[&hot, &six]);
+    assert_eq!(c.text, "The fan \"Fan 3\" and 1 more read 0 while the processor is at 88 °C. Earlier they were turning.");
+    // The button says when a fan left alone is spoken of again: at the heat this processor's sensor gives.
+    let early = StoppedFan { again: ("the processor", 86.8), ..three.clone() };
+    assert_eq!(buttons(&[&three, &early]).fans.iter().map(|f| f.again.as_str()).collect::<Vec<_>>(), ["the processor stays at 92 °C or more for a minute", "the processor stays at 87 °C or more for a minute"]);
+    // A fan without a telling name: what is known is that it ran at this heat before, not what it sits next to.
+    let other = FanFact { stopped: vec![two.stopped[1].clone()], loud: vec![] };
+    let c = fan_stopped(&Facts { fans: Some(&other), ..Default::default() }).unwrap();
+    assert_eq!(c.text, "The fan \"Fan 3\" reads 0 while Example Card is at 72 °C. Earlier it was turning at that heat.");
+    // A quarter of an hour in the warmth is all that is known: said as that, with the button.
+    let long = |s: &StoppedFan| StoppedFan { part: "the processor".into(), long_rest: true, ..s.clone() };
+    let c = buttons(&[&long(&three)]);
+    assert_eq!(c.text, "The fan \"Fan 3\" has stood still for 15 minutes or more in all, with the processor above 70 °C. Earlier it was turning.");
+    assert_eq!(c.why, "Some fans rest on purpose until it gets warmer. If this one should be turning, check that it is plugged in. Lunaris does not know which part it cools.");
+    assert_eq!((c.fans.len(), c.severity), (1, 1));
+    let c = buttons(&[&long(&three), &long(&six)]);
+    assert_eq!(c.text, "The fan \"Fan 3\" and 1 more have stood still for 15 minutes or more in all, with the processor above 70 °C. Earlier they were turning.");
+    // Two fans, and not the same is known of both: only what is true of both is said.
+    let warm = StoppedFan { part: "the processor".into(), ..three.clone() };
+    assert!(buttons(&[&warm, &long(&six)]).text.ends_with(" read 0 while the processor is at 72 °C. Earlier they were turning."));
+    // With the processor's sensor gone, nothing is guessed about the card and the processor's fan.
+    assert!(!buttons(&[&StoppedFan { part: "Example Card".into(), ..fact.stopped[0].clone() }]).text.contains("next to"));
+    // The processor's own fan does not rest on purpose, and has no button.
+    let c = buttons(&[&long(&fact.stopped[0])]);
+    assert!(c.text.contains("15 minutes") && !c.why.contains("on purpose") && c.fans.is_empty(), "{}", c.why);
 }
 
 #[test]
@@ -269,7 +360,7 @@ fn the_fan_rules_are_silent_without_a_tracker_or_without_anything_to_say() {
 // ---- updates waiting (version 4) ----
 
 fn upd(count: usize, community: usize, waiting_since: Option<i64>, last_update_s: Option<i64>) -> crate::updates::UpdateFact {
-    crate::updates::UpdateFact { count, community, waiting_since, last_update_s }
+    crate::updates::UpdateFact { count, community, waiting_since, last_update_s, command: if community > 0 { "paru" } else { "sudo pacman -Syu" }.into() }
 }
 
 fn updates_card(u: &crate::updates::UpdateFact) -> Option<Card> {

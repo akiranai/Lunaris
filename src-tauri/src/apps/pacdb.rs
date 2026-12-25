@@ -167,6 +167,12 @@ impl Db {
         seen
     }
 
+    /// The files a package put on the computer, with their full paths. Empty when the list cannot be read.
+    pub fn files_of(&self, name: &str) -> Vec<PathBuf> {
+        let Some(bytes) = self.pkgs.get(name).and_then(|p| std::fs::read(self.root.join(&p.dir).join("files")).ok()) else { return Vec::new() };
+        String::from_utf8_lossy(&bytes).lines().skip_while(|l| *l != "%FILES%").skip(1).take_while(|l| !l.is_empty()).map(|l| Path::new("/").join(l)).collect()
+    }
+
     /// Which package owns each of the wanted files (paths as `/usr/share/applications/x.desktop`).
     /// Reads the `files` list of every package once, side by side. If two packages claim a file the
     /// one with the smaller name is taken, so the answer never depends on the order of reading.

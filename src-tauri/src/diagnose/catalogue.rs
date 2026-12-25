@@ -57,13 +57,39 @@ const fn one(sources: &'static [&'static str], pattern: &'static str) -> Rule {
 
 use Verdict::{Attention as A, Harmless as H, Look as L};
 
+// "No space left on device" is the system's answer for a full drive and for a dozen limits that have nothing to do
+// with one. A path counts only when it is the one absolute path in the line, so a copy from /tmp to a full drive
+// stays about the drive. The path can come before the words or after them, and a program's own log prefix can hold a
+// slash too (`1224/101530`, `base/files/file_util.cc`): that is no absolute path.
+macro_rules! full_before {
+    ($places:literal) => {
+        any(concat!(r"^(?:(?:[^/]|[\w.~>-]/)*[^/\w.~>-])?/(?:", $places, r")(?:/[^\s'\x22:]*)?(?:[^/\w.-][^/]*)?[Nn]o space left on device"))
+    };
+}
+macro_rules! full_after {
+    ($places:literal) => {
+        any(concat!(r"^(?:[^/]|[\w.~>-]/)*[Nn]o space left on device[^/]*[^/\w.~>-]/(?:", $places, r")(?:/[^\s'\x22:]*)?(?:[^/\w.-][^/]*)?$"))
+    };
+}
+
 pub const FAMILIES: &[Family] = &[
     Family {
         id: "fs_error",
         title: "Damaged files on a drive",
         rules: &[
-            k(r"^BTRFS (?:error|warning|critical) \(device [^)]+\): .{0,80}(?:csum failed|transid verify failed|corrupt|bdev \S+ errs: wr <n>)"),
+            k(r"^BTRFS (?:error|warning|critical) \(device [^)]+\): .{0,80}(?:csum failed|transid verify failed|checksum verify failed|level verify failed|bad tree block|corrupt|bdev \S+ errs: wr <n>)"),
+            k(r"^BTRFS (?:error|warning) \(device [^)]+\): (?:scrub: )?(?:unable to fixup \([a-z]+\) error|checksum error|csum error|i/o error) at logical <n>"),
+            k(r"^BTRFS (?:error|warning) \(device [^)]+\): (?:scrub: )?(?:super block at physical <n> devid <n>|tree block <n> mirror <n>) has bad "),
+            // `BTRFS: error (device …) in <function>:<line>: errno=-5 IO failure`: the drive could not be written to.
+            k(r"^BTRFS:? error \(device [^)]+\):? .{0,120}errno=-<n>"),
+            k(r"^BTRFS error \(device [^)]+\): Transaction (?:<n> )?aborted \("),
+            k(r"^BTRFS critical \(device [^)]+\): "),
+            k(r"^BTRFS [a-z]+ \(device [^)]+\): forced readonly"),
             k(r"^EXT<n>-fs error \("),
+            k(r"^EXT<n>-fs \([^)]+\): .{0,60}Detected aborted journal"),
+            k(r"^EXT<n>-fs \([^)]+\): warning: mounting fs with errors"),
+            k(r"^Aborting journal on device \S+"),
+            k(r"^JBD<n>: Detected IO errors (?:-?<n> )?while flushing file data on"),
             k(r"^[A-Za-z]+<n>-fs \([^)]+\): Remounting filesystem read-only"),
             k(r"^XFS \([^)]+\): .{0,60}[Cc]orruption detected"),
         ],
@@ -80,10 +106,31 @@ pub const FAMILIES: &[Family] = &[
         steps: steps_fs_error,
     },
     Family {
+        id: "disk_unreadable",
+        title: "Part of a drive can no longer be read or written",
+        rules: &[
+            k(r"^(?:(?:blk_update_request|print_req_error): )?critical medium error, dev (?:sd|nvme|mmcblk|vd[a-z]|dm-<n>|md<n>)"),
+            k(r"^sd \S+ \[sd[a-z]+\] (?:tag#<n> )?(?:Sense Key : Medium Error|Add\. Sense: Unrecovered read error)"),
+            k(r"^nvme\S+: .{0,60}@ LBA <n>, <n> blocks, (?:Unrecovered Read Error|Write Fault)"),
+        ],
+        verdict: A,
+        floor: A,
+        ceiling: A,
+        data_loss: true,
+        raise_when_repeated: false,
+        startup_only: false,
+        needs: &[Need::Drive],
+        what: "The drive itself says that a part of it failed: it could not read back, or could not write, what belongs there, even after trying again. This is one of the clearest signs that a drive is wearing out or damaged.",
+        impact: "What was stored in that part may be lost, and more parts can follow without warning. Back up what matters now, before anything else.",
+        harmless_reason: None,
+        steps: steps_disk_io,
+    },
+    Family {
         id: "disk_io",
         title: "A drive could not be read or written",
         rules: &[
             k(r"^(?:blk_update_request: )?I/O error, dev (?:sd|nvme|mmcblk|vd[a-z]|dm-<n>|md<n>)"),
+            k(r"^(?:(?:blk_update_request|print_req_error): )?critical target error, dev (?:sd|nvme|mmcblk|vd[a-z]|dm-<n>|md<n>)"),
             k(r"^Buffer I/O error on dev (?:sd|nvme|mmcblk|vd[a-z]|dm-<n>|md<n>)"),
             k(r"^nvme nvme<n>: (?:I/O .{0,60}timeout|.{0,30}aborting|controller is down|Abort status)"),
             k(r"^ata<n>(?:\.<n>)?: failed command: "),
@@ -104,7 +151,15 @@ pub const FAMILIES: &[Family] = &[
     Family {
         id: "disk_full",
         title: "A drive ran out of room",
-        rules: &[any(r"^.{0,200}No space left on device")],
+        rules: &[
+            any(r"^.{0,200}[Nn]o space left on device"),
+            k(r"^BTRFS:? error \(device [^)]+\):? .{0,120}errno=-<n> No space left"),
+            k(r"^BTRFS(?: error \(device [^)]+\))?: Transaction (?:<n> )?aborted \(-ENOSPC\)"),
+            k(r"^EXT<n>-fs \([^)]+\): Delayed block allocation failed .{0,120} with error ENOSPC"),
+            // pacman looks at the room on each partition before it installs anything.
+            any(r"^.{0,200}\bPartition /\S* too full: <n> blocks needed"),
+            any(r"^.{0,200}\bnot enough free disk space\b"),
+        ],
         verdict: A,
         floor: A,
         ceiling: A,
@@ -116,6 +171,22 @@ pub const FAMILIES: &[Family] = &[
         impact: "Saves fail, so work that was not saved can be lost, and an update can stop half-way and leave things broken. Make room soon.",
         harmless_reason: None,
         steps: steps_disk_full,
+    },
+    Family {
+        id: "quota_full",
+        title: "A space limit was reached",
+        rules: &[any(r"^.{0,200}[Dd]isk quota exceeded"), k(r"^BTRFS:? error \(device [^)]+\):? .{0,120}errno=-<n> Quota exceeded")],
+        verdict: A,
+        floor: A,
+        ceiling: A,
+        data_loss: true,
+        raise_when_repeated: false,
+        startup_only: false,
+        needs: &[],
+        what: "A program tried to save something, but the space that this person or this folder is allowed to use was used up. There can still be room on the drive itself.",
+        impact: "Saves fail there, so work that was not saved can be lost. Make room in that place, or have the limit raised.",
+        harmless_reason: None,
+        steps: steps_quota_full,
     },
     Family {
         id: "hw_error_uncorrected",
@@ -136,6 +207,22 @@ pub const FAMILIES: &[Family] = &[
         impact: "Damaged data can reach memory or a drive, which can corrupt files or crash programs. If it comes back, back up what matters and have the hardware checked.",
         harmless_reason: None,
         steps: steps_hw_error,
+    },
+    Family {
+        id: "boot_full",
+        title: "The place for the start-up files ran out of room",
+        rules: &[full_before!("boot|efi"), full_after!("boot|efi"), any(r"^.{0,200}\bPartition /(?:boot|efi)\S* too full: <n> blocks needed")],
+        verdict: A,
+        floor: A,
+        ceiling: A,
+        data_loss: false,
+        raise_when_repeated: false,
+        startup_only: false,
+        needs: &[],
+        what: "Something the computer needs to start could not be saved in /boot or /efi, because there was no room left. That place is often a small part of the drive of its own, so the rest of the drive can still have plenty of room.",
+        impact: "An update can have stopped half-way, and the computer may not start next time. Make room there before you restart it.",
+        harmless_reason: None,
+        steps: steps_boot_full,
     },
     Family {
         id: "thermal_critical",
@@ -291,6 +378,75 @@ pub const FAMILIES: &[Family] = &[
         steps: steps_usb_unstable,
     },
     Family {
+        id: "usb_bandwidth",
+        title: "A USB connection was too busy for one more device",
+        rules: &[any(r"^.{0,200}STREAMON\b.{0,40}No space left on device"), k(r"^usb \S+: cannot submit urb <n>, error -<n>: not enough bandwidth"), k(r"^(?:usb|xhci_hcd) \S+: Not enough bandwidth for (?:new device state|altsetting)")],
+        verdict: L,
+        floor: L,
+        ceiling: L,
+        data_loss: false,
+        raise_when_repeated: false,
+        startup_only: false,
+        needs: &[],
+        what: "A camera or a sound device asked for more of the USB connection than was left, because other devices share it. The \"space\" in the message is room on that connection: no drive is full.",
+        impact: "The picture or the sound does not start. Your files are not affected.",
+        harmless_reason: None,
+        steps: steps_usb_bandwidth,
+    },
+    Family {
+        id: "fs_repaired",
+        title: "A damaged spot on a drive was repaired",
+        rules: &[k(r"^BTRFS (?:error|warning) \(device [^)]+\): (?:scrub: )?fixed up error at logical <n>")],
+        verdict: L,
+        floor: L,
+        ceiling: L,
+        data_loss: false,
+        raise_when_repeated: false,
+        startup_only: false,
+        needs: &[Need::Drive],
+        what: "A check of a drive found a spot where the data was no longer what had been written, and put it right from a second, good copy.",
+        impact: "It was repaired and nothing was lost. If it keeps happening, the drive or its cable may be starting to fail: look at the drive's health on the Drives page.",
+        harmless_reason: None,
+        steps: steps_open_drives,
+    },
+    Family {
+        id: "drive_refused",
+        title: "A drive turned down a request",
+        rules: &[k(r"^(?:(?:blk_update_request|print_req_error): )?critical target error, dev (?:sd|nvme|mmcblk|vd[a-z]|dm-<n>|md<n>)")],
+        verdict: L,
+        floor: L,
+        ceiling: L,
+        data_loss: false,
+        raise_when_repeated: false,
+        startup_only: false,
+        needs: &[Need::Drive],
+        what: "The computer asked a drive to finish writing what it still held in its own memory, or to clear space that is no longer used, and the drive answered that it cannot do that. USB sticks and some drive cases do this often.",
+        impact: "Usually nothing is lost: no file was being read or written by that request. To be safe, unmount such a drive before you unplug it. If it is a drive inside the computer, look at its health on the Drives page.",
+        harmless_reason: None,
+        steps: steps_drive_refused,
+    },
+    Family {
+        id: "not_safely_removed",
+        title: "A drive was not safely removed",
+        rules: &[
+            k(r"^(?:ex)?FAT-fs \([^)]+\): Volume was not properly unmounted"),
+            k(r"^ntfs<n>(?:\([^)]+\))?: .{0,40}[Vv]olume is dirty"),
+            k(r"^ntfs: \(device [^)]+\): .{0,60}Volume is dirty"),
+            k(r"^EXT<n>-fs \([^)]+\): warning: mounting unchecked fs"),
+        ],
+        verdict: L,
+        floor: L,
+        ceiling: L,
+        data_loss: false,
+        raise_when_repeated: false,
+        startup_only: false,
+        needs: &[Need::Drive],
+        what: "The last time this drive was used, it was unplugged or the computer went off before the system had finished with it. The drive keeps a mark of that until it is checked. Windows can leave the same mark when its fast start-up is on.",
+        impact: "Usually nothing is lost. A file that was being saved at that moment can be incomplete, and some drives open for reading only, or not at all, until they are checked.",
+        harmless_reason: None,
+        steps: steps_not_safely_removed,
+    },
+    Family {
         id: "crash",
         title: "A program crashed",
         rules: &[
@@ -309,6 +465,46 @@ pub const FAMILIES: &[Family] = &[
         impact: "Whatever it had not saved is gone. If the same program crashes again and again, a broken setting, an add-on or a bad update is the usual cause.",
         harmless_reason: None,
         steps: steps_crash,
+    },
+    Family {
+        id: "temp_full",
+        title: "A temporary folder ran out of room",
+        rules: &[full_before!("tmp|dev/shm|run/user"), full_after!("tmp|dev/shm|run/user")],
+        verdict: A,
+        floor: L,
+        ceiling: A,
+        data_loss: false,
+        raise_when_repeated: false,
+        startup_only: false,
+        needs: &[],
+        what: "A program tried to save something in /tmp, /dev/shm or /run/user and there was no room left. On most systems these folders are kept in memory and have a limit of their own, so this does not mean that a drive is full.",
+        impact: "What the program was doing stopped half-way. Large files left there also take up memory.",
+        harmless_reason: None,
+        steps: steps_temp_full,
+    },
+    Family {
+        id: "watch_limit",
+        title: "Too many files are being watched for changes",
+        rules: &[
+            any(r"^(?:[^/]*[\s(:])?inotify(?:_\w+)?(?:[\s():,].{0,200})?[Nn]o space left on device"),
+            any(r"^.{0,200}\b(?i:failed to|unable to|cannot|could not|couldn't) (?:add|create|set up|start|establish)(?: an?| the| new| file| directory| control inotify| fsnotify)* watch(?:es|er|ers)?\b.{0,200}(?:[Nn]o space left on device|too many watches)"),
+            any(r"^.{0,200}\b(?i:failed to|unable to|cannot|could not|couldn't) watch .{0,200}[Nn]o space left on device"),
+            any(r"^.{0,200} to (?:directory )?watch: No space left on device"),
+            any(r"^.{0,200}\.path: Failed to enter waiting state: No space left on device"),
+            any(r"^.{0,200}(?:number of file watchers|inotify watch limit) reached"),
+            any(r"^.{0,200}ENOSPC: no space left on device, watch "),
+        ],
+        verdict: L,
+        floor: L,
+        ceiling: L,
+        data_loss: false,
+        raise_when_repeated: false,
+        startup_only: false,
+        needs: &[],
+        what: "A program can ask the system to tell it when a file changes. There is a limit to how many files can be watched at the same time, and it was reached. The \"space\" in the message is that limit: no drive is full.",
+        impact: "The program does not notice some changes to files until it is started again. The files themselves are not affected.",
+        harmless_reason: None,
+        steps: steps_watch_limit,
     },
     Family {
         id: "hung_task",
@@ -534,10 +730,20 @@ fn compiled() -> &'static Vec<Vec<Regex>> {
     C.get_or_init(|| FAMILIES.iter().map(|f| f.rules.iter().map(|r| Regex::new(r.pattern).expect("fixed catalogue pattern")).collect()).collect())
 }
 
+/// Lines with "No space left on device" that are about a limit of the system (locks, shared memory, namespaces, the
+/// graphics driver, network tables) and not about room on a drive. What they are is not known well enough to say.
+const NOT_A_DRIVE: &str = r"^(?:[^/]*[\s(:])?(?:sem(?:get|op|_open|aphores?)|shm\w+|shared memory|msg(?:get|snd)|epoll\w*|io_uring\w*|perf_event_open|openpty|forkpty|unshare|namespac(?:es?|ing)|libbpf|BPF|RTNETLINK|VIDIOC_\w+|snd_pcm\w*|[Cc]reate (?:cgroup|control group|/\S+ control group)|[Ii]nsert module|(?:modprobe|insmod): (?:ERROR: )?could not insert|intel_do_flush_locked|batchbuffer|DRM_IOCTL\w*|(?:GPU|video|graphics) memory|[Aa]tomic (?:commit|test|modeset))\b|^(?:[^/]*[^/\w.~-])?/sys/";
+
 /// Lines a family must not take even though a rule matches: (family id, regex on the normalised message).
 /// Numbers are placeholders by then, so a zero count cannot be told from a real one; such lines are left out.
 const NOT: &[(&str, &str)] = &[
-    ("disk_full", r"inotify_add_watch|inotify watch|watch descriptor|watch limit"),
+    // Btrfs out of room is `disk_full`; clearing free space (discard) that did not work has lost nothing. What a drive
+    // turns down is only its failure when it was asked to read, or to write data; the rest is `drive_refused`.
+    ("fs_error", r"errno=-<n> (?:No space left|Quota exceeded)|aborted \(-ENOSPC\)|discard failed "),
+    ("disk_io", r"critical target error, dev \S+ sector <n> op <hex>:\((?:(?:FLUSH|DISCARD|WRITE_ZEROES|SECURE_ERASE|WRITE_SAME)\)|WRITE\) flags <hex> phys_seg 0 )"),
+    ("disk_full", NOT_A_DRIVE),
+    // The kernel keeps keys in a store of its own, with a limit of its own.
+    ("quota_full", r"(?:^|[\s(:])(?:add_key|request_key|keyctl\w*)\b|\b(?i:create|join|add|link)(?: (?:an?|the|new))*(?: (?:child|session|user|process|thread) key(?: ?ring)?| key ?ring)\b"),
     ("service_failed", r"status=<n>/SUCCESS"),
     ("snapshot_notice", r"\b[Nn]o errors?\b"),
 ];
@@ -547,10 +753,18 @@ fn excluded() -> &'static Vec<(&'static str, Regex)> {
     C.get_or_init(|| NOT.iter().map(|(id, p)| (*id, Regex::new(p).expect("fixed catalogue pattern"))).collect())
 }
 
-/// The first family (in severity order) with a rule that matches this source and normalised message.
+/// Families that say what "No space left on device" was about when it was not simply a full drive.
+const NOT_JUST_FULL: &[&str] = &["boot_full", "temp_full", "usb_bandwidth", "watch_limit"];
+
+/// The first family (in severity order) with a rule that matches this source and normalised message. A more exact
+/// family for the same words comes before `disk_full`.
 pub fn family_of(source: &str, norm: &str) -> Option<&'static Family> {
-    let res = compiled();
-    FAMILIES.iter().zip(res).find(|(f, regexes)| f.rules.iter().zip(regexes.iter()).any(|(rule, re)| source_ok(rule, source) && re.is_match(norm)) && !excluded().iter().any(|(id, re)| *id == f.id && re.is_match(norm))).map(|(f, _)| f)
+    // These two only load drivers: what had no room was the memory for one.
+    let loader = source_ok(&one(&["modprobe", "insmod"], ""), source);
+    let hit = |f: &Family, regexes: &[Regex]| f.rules.iter().zip(regexes.iter()).any(|(rule, re)| source_ok(rule, source) && re.is_match(norm)) && !excluded().iter().any(|(id, re)| *id == f.id && re.is_match(norm)) && !(loader && f.id == "disk_full");
+    let mut hits = FAMILIES.iter().zip(compiled()).filter(|(f, regexes)| hit(f, regexes)).map(|(f, _)| f);
+    let first = hits.next()?;
+    if first.id == "disk_full" { hits.find(|f| NOT_JUST_FULL.contains(&f.id)).or(Some(first)) } else { Some(first) }
 }
 
 // ---- steps ----
@@ -564,11 +778,13 @@ fn steps_none(_: &FindingFacts) -> Vec<Step> {
     Vec::new()
 }
 
-fn steps_fs_error(_: &FindingFacts) -> Vec<Step> {
-    vec![
-        by_hand("Back up what matters now: copy your important files to another drive, before doing anything else."),
-        page(Page::Drives, None, "Open Drives to see the drive's health"),
-    ]
+fn steps_fs_error(f: &FindingFacts) -> Vec<Step> {
+    let mut steps = vec![by_hand("Back up what matters now: copy your important files to another drive, before doing anything else.")];
+    if !f.damaged.is_empty() {
+        steps.push(by_hand("A damaged file that belongs to a program can be replaced: reinstall that program. A file of your own needs a good copy from a backup."));
+    }
+    steps.push(page(Page::Drives, None, "Open Drives to see the drive's health"));
+    steps
 }
 
 fn steps_disk_io(f: &FindingFacts) -> Vec<Step> {
@@ -584,8 +800,52 @@ fn steps_disk_io(f: &FindingFacts) -> Vec<Step> {
     steps
 }
 
+fn steps_open_drives(_: &FindingFacts) -> Vec<Step> {
+    vec![page(Page::Drives, None, "Open Drives to see the drive's health")]
+}
+
+fn steps_drive_refused(f: &FindingFacts) -> Vec<Step> {
+    let mut steps = vec![page(Page::Storage, None, "Unmount it in Storage before you unplug it")];
+    steps.extend(steps_open_drives(f));
+    steps
+}
+
+fn steps_not_safely_removed(_: &FindingFacts) -> Vec<Step> {
+    vec![
+        by_hand("Open the drive and look at the files you saved to it last: do they open?"),
+        by_hand("To clear the mark, have the drive checked. For a drive used with Windows: in Windows, right-click it, then Properties, Tools, Check."),
+        page(Page::Storage, None, "Next time, unmount it in Storage before you unplug it"),
+    ]
+}
+
 fn steps_disk_full(_: &FindingFacts) -> Vec<Step> {
     vec![page(Page::Storage, None, "See what takes the room in Storage"), act(Action::OpenCleaner, "Open Clean up (it already ticks what is safe)")]
+}
+
+fn steps_quota_full(_: &FindingFacts) -> Vec<Step> {
+    vec![by_hand("Delete what you do not need in that place, and empty the trash: what is in the trash counts too."), page(Page::Storage, None, "See what takes the room in Storage")]
+}
+
+fn steps_boot_full(_: &FindingFacts) -> Vec<Step> {
+    vec![
+        copy("df -h /boot /efi", "See how full that place is in a terminal"),
+        by_hand("Remove a kernel you no longer use, or old snapshots that are offered at start-up. Then run the update again, before you restart the computer."),
+    ]
+}
+
+fn steps_temp_full(_: &FindingFacts) -> Vec<Step> {
+    vec![copy("df -h /tmp /dev/shm /run/user/*", "See how full these folders are in a terminal"), by_hand("Close programs that work with large files and try again. When these folders are kept in memory, a restart empties them.")]
+}
+
+fn steps_usb_bandwidth(_: &FindingFacts) -> Vec<Step> {
+    vec![by_hand("Plug the camera or the sound device into another USB socket, directly on the computer and not on a hub."), by_hand("If that does not help, choose a smaller picture size, or unplug another camera or sound device.")]
+}
+
+fn steps_watch_limit(_: &FindingFacts) -> Vec<Step> {
+    vec![
+        by_hand("Close programs that watch many files, such as code editors, sync programs and file indexers. Then start the program that wrote this again."),
+        copy("cat /proc/sys/fs/inotify/max_user_watches", "See the limit in a terminal"),
+    ]
 }
 
 fn steps_hw_error(_: &FindingFacts) -> Vec<Step> {

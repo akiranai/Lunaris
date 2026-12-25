@@ -11,16 +11,21 @@ const baseSample = {
   ],
   mem: { total_kb: 31983196, used_kb: 21198684, swap_total_kb: 31982588, swap_used_kb: 1744860, stick_temps_c: [45.75, 44.5], pressure: { some_avg10: 0.4, some_avg60: 1.2, full_avg10: 0, full_avg60: 0.1 }, pressure_level: 'none', swap_kind: 'zram' },
   drives: [
-    { mount: '/', device: '/dev/mapper/root', fs: 'btrfs', total_bytes: 1995984392192, used_bytes: 1324028862464, model: 'Samsung SSD 970 PRO 2TB', temp_c: 41.85, disk: 'nvme0n1' },
-    { mount: '/boot', device: '/dev/nvme0n1p1', fs: 'vfat', total_bytes: 4387045376, used_bytes: 572424192, model: 'Samsung SSD 970 PRO 2TB', temp_c: 41.85, disk: 'nvme0n1' },
-    { mount: '/mnt/games', device: '/dev/nvme1n1p1', fs: 'ext4', total_bytes: 1000204886016, used_bytes: 612000000000, model: 'Samsung SSD 970 1TB', temp_c: 38.5, disk: 'nvme1n1' },
+    { mount: '/', device: '/dev/mapper/root', fs: 'btrfs', total_bytes: 1995984392192, used_bytes: 1324028862464, avail_bytes: 667500000000, model: 'Samsung SSD 970 PRO 2TB', temp_c: 41.85, disk: 'nvme0n1', disks: ['nvme0n1'] },
+    { mount: '/boot', device: '/dev/nvme0n1p1', fs: 'vfat', total_bytes: 4387045376, used_bytes: 572424192, avail_bytes: 3814621184, model: 'Samsung SSD 970 PRO 2TB', temp_c: 41.85, disk: 'nvme0n1', disks: ['nvme0n1'] },
+    { mount: '/mnt/games', device: '/dev/nvme1n1p1', fs: 'ext4', total_bytes: 1000204886016, used_bytes: 612000000000, avail_bytes: 337300000000, model: 'Samsung SSD 970 1TB', temp_c: 38.5, disk: 'nvme1n1', disks: ['nvme1n1'] },
   ],
   unmounted: [
     { device: 'sda', model: 'Samsung SSD 850', size_bytes: 1000204886016 },
   ],
   io: { read_bps: 903055, write_bps: 18722267 },
   net: { rx_bps: 26952, tx_bps: 23768 },
-  batteries: [{ name: 'hidpp_battery_0', percent: 67, status: 'Discharging', is_peripheral: true, model: "MX Master 3S", maker: "Logitech", label: "Logitech MX Master 3S" }],
+  batteries: [
+    { kind: 'headphones', percent: 74, level_word: null, status: 'Charging', is_peripheral: true, model: 'Example Earbuds', maker: null, label: 'Example Earbuds' },
+    { kind: 'gamepad', percent: null, level_word: 'Normal', status: 'Discharging', is_peripheral: true, model: 'Example Game Pad', maker: null, label: 'Example Game Pad' },
+    { kind: 'headset', percent: 18, level_word: null, status: 'Discharging', is_peripheral: true, model: 'Example Headset', maker: null, label: 'Example Headset' },
+    { kind: 'mouse', percent: 67, level_word: null, status: 'Discharging', is_peripheral: true, model: 'MX Master 3S', maker: 'Logitech', label: 'Logitech MX Master 3S' },
+  ],
   locked: [
     { id: 'cpu_watts', reason: 'Processor power use can only be read by an administrator on this computer.' },
     { id: 'fans', reason: 'This computer does not report fan speeds.' },
@@ -29,6 +34,15 @@ const baseSample = {
   fans: [],
   volts: [],
   uptime_secs: 12480,
+};
+
+// `?batteries=mouse`, `?batteries=gamepad,headset`: only those; `?batteries=none`: none; `?laptop`: the computer has one too.
+const mockBatteries = () => {
+  const q = new URLSearchParams(location.search);
+  const only = q.get('batteries');
+  const list = baseSample.batteries.filter((b) => !only || only.split(',').includes(b.kind));
+  if (q.has('laptop')) list.unshift({ kind: 'computer', percent: 91, level_word: null, status: 'Charging', is_peripheral: false, model: null, maker: null, label: 'Battery' });
+  return structuredClone(list);
 };
 
 let tick = 0;
@@ -46,9 +60,8 @@ function mockSample() {
   const mq = new URLSearchParams(location.search);
   if (mq.get('pressure')) s.mem.pressure_level = mq.get('pressure');
   if (mq.get('swap') === 'disk') { s.mem.swap_kind = 'disk'; s.mem.swap_used_kb = 12_000_000; }
-  // `?batteries=3` shows three accessories; `?sensors=1` starts with the fan and voltage sensors unlocked.
-  const extra = Number(new URLSearchParams(location.search).get('batteries')) || 1;
-  for (let n = 1; n < extra; n++) s.batteries.push({ name: `hidpp_battery_${n}`, percent: 80 - n * 25, status: n === 1 ? 'Charging' : 'Discharging', is_peripheral: true, model: 'K65', maker: 'Corsair', label: `Corsair K65 RGB ${n}` });
+  s.batteries = mockBatteries();
+  // `?sensors=1` starts with the fan and voltage sensors unlocked.
   if (mockUnlocked || new URLSearchParams(location.search).has('sensors')) {
     s.fans = mockFans.map((f) => {
       const rpm = Math.round(f.rpm + wave(30, 3));
@@ -129,7 +142,21 @@ const mockEntries = (k) => {
   }));
 };
 let mockIgnored = [];
-handlers.logs_summary = () => ({
+// `?logs=unread`: the services and the crashes could not be looked at; `?logs=none`: nothing went wrong;
+// `?logs=cut`: the previous session had more failures than are read.
+const LOGS_MODE = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('logs') : null;
+const mockPast = (how, hoursAgo, n, again) => ({ how, last_us: (Date.now() - hoursAgo * 3600e3) * 1000, count: n, again });
+const mockLogsNone = () => ({ crashes: [], crashes_known: LOGS_MODE !== 'unread', failed: [], failed_unread: LOGS_MODE === 'unread' ? ['system', 'user'] : [], groups: [], ignored: 0, truncated: false, readable: true, note: null, past_cut: LOGS_MODE === 'cut' });
+const mockLogsPrevious = () => ({
+  ...mockLogsNone(),
+  crashes: [{ id: '3-3', time_s: Math.floor(Date.now() / 1000) - 30 * 3600, exe: '/usr/bin/example-viewer', signal: 'SIGSEGV' }],
+  failed: [
+    { name: 'user@1234.service', scope: 'system', description: 'User Manager for UID 1234', past: mockPast('slow', 25, 1, false) },
+    { name: 'example-sync.service', scope: 'system', description: 'Example sync job', past: mockPast('start', 29, 1, false) },
+    { name: 'example-portal.service', scope: 'user', description: 'Example portal', past: mockPast('error', 33, 3, true) },
+  ],
+});
+handlers.logs_summary = (a) => LOGS_MODE && LOGS_MODE !== 'cut' ? mockLogsNone() : a?.range === 'previous_boot' ? mockLogsPrevious() : ({
   crashes: [
     { id: '1-1', time_s: Math.floor(Date.now() / 1000) - 5400, exe: '/usr/bin/example-daemon', signal: 'SIGABRT' },
     { id: '2-2', time_s: Math.floor(Date.now() / 1000) - 86400, exe: '/usr/bin/python3.14', signal: 'SIGSEGV' },
@@ -139,6 +166,7 @@ handlers.logs_summary = () => ({
     { name: 'example-launcher.service', scope: 'user', description: 'Example launcher entries' },
   ],
   groups: mockGroups().filter((g) => !mockIgnored.includes(g.key)),
+  crashes_known: true, failed_unread: [], ignored: mockIgnored.length,
   truncated: false, readable: true, note: null,
 });
 handlers.logs_raw = (a) => {
@@ -453,6 +481,7 @@ let mockHome = [
   D('.ollama', 9 * GB, 40, 14, [], { protected: true }),
   D('Games', 6 * GB, 1200, 8, [F('game-data.pak', 4.1 * GB, 500), F('old-save-backup.zip', 700 * MB, 800)], { view: false }),
   D('Pictures', 3 * GB, 4800, 2, []),
+  D('Art', 7 * GB, 60, 5, [F('portrait-style.safetensors', 6.5 * GB, 5), F('sketches.zip', 500 * MB, 700)]),
   F('notes.txt', 12 * 1024, 1),
 ];
 let mockScan = { root: '', scanning: false, started: 0, mode: 'home', stopped: false, drive: false, waiting: false };
@@ -480,6 +509,7 @@ handlers.scan_status = () => {
   const f = frac();
   return { scanning: mockScan.scanning, files: Math.round(f * 412608), bytes: Math.round(f * 372 * GB), mode: mockScan.mode, waiting_for_password: false, notice: null, stopped: mockScan.stopped, root: mockScan.root };
 };
+const mockModels = (k) => (k.kids ? k.kids.some(mockModels) : k.kind === 'File' && k.size >= 1e8 && /\.(safetensors|gguf|ggml|ckpt|pt|pth|onnx)$/i.test(k.name));
 handlers.storage_list = ({ path, max }) => {
   const node = findMock(path);
   if (!node) throw new Error('That folder has not been scanned yet.');
@@ -487,7 +517,7 @@ handlers.storage_list = ({ path, max }) => {
   const kids = (node.kids || []).map((k) => ({ ...k, size: k.size * (k.kind === 'Dir' ? f : 1) })).sort((a, b) => b.size - a.size);
   const mk = (k) => ({
     name: k.name, path: `${path}/${k.name}`, kind: k.kind, size: Math.round(k.size), files: Math.round(k.files * f), mtime_s: nowS() - (k.days ?? 1) * DAY,
-    protected: !!k.protected, holds_protected: !!k.holds_protected, unreadable: false, snapshot_stub: !!k.stub, bucket_count: 0, view_only: false,
+    protected: !!k.protected, holds_protected: !!k.holds_protected, models: mockModels(k), unreadable: false, snapshot_stub: !!k.stub, bucket_count: 0, view_only: false,
   });
   let entries = kids.map(mk);
   if (entries.length > max) {
@@ -497,19 +527,21 @@ handlers.storage_list = ({ path, max }) => {
   }
   return { path, total: Math.round(mockTotal(kids)), scanning: mockScan.scanning, entries };
 };
+// `?opens=off`: a drive that does not note when files are opened; `?opens=some`: only the Documents folder is on one.
+const mockOpens = (folder) => { const q = new URLSearchParams(location.search).get('opens'); return !(q === 'off' || (q === 'some' && folder.includes('/Documents'))); };
 function mockFiles(nodes, base, out) {
   for (const k of nodes) {
-    if (k.protected) continue;
-    if (k.kind === 'File') out.push({ name: k.name, folder: base === HOME ? '~' : `~${base.slice(HOME.length)}`, path: `${base}/${k.name}`, size: Math.round(k.size), mtime_s: nowS() - (k.days ?? 1) * DAY, atime_s: nowS() - (k.days ?? 1) * DAY });
+    if (k.protected || (k.kind === 'File' && mockModels(k))) continue;
+    if (k.kind === 'File') out.push({ name: k.name, folder: base === HOME ? '~' : `~${base.slice(HOME.length)}`, path: `${base}/${k.name}`, size: Math.round(k.size), mtime_s: nowS() - (k.days ?? 1) * DAY, atime_s: nowS() - (k.days ?? 1) * DAY, opened_known: mockOpens(base) });
     else mockFiles(k.kids || [], `${base}/${k.name}`, out);
   }
   return out;
 }
 handlers.big_files = () => {
-  if (!mockScan.root) return { ready: false, scanning: false, note: 'Scan your home folder first (Folders tab), then the biggest files are listed here.', largest: [], stale: [] };
-  if (mockScan.scanning) return { ready: false, scanning: true, note: 'The scan is still running. The lists appear when it is done.', largest: [], stale: [] };
+  if (!mockScan.root) return { ready: false, scanning: false, note: 'Scan your home folder first (Folders tab), then the biggest files are listed here.', largest: [], stale: [], opened_known: mockOpens(HOME) };
+  if (mockScan.scanning) return { ready: false, scanning: true, note: 'The scan is still running. The lists appear when it is done.', largest: [], stale: [], opened_known: mockOpens(HOME) };
   const all = mockFiles(mockHome, HOME, []).sort((a, b) => b.size - a.size);
-  return { ready: true, scanning: false, note: null, largest: all.slice(0, 50), stale: all.filter((f) => f.atime_s < nowS() - 365 * DAY).slice(0, 200) };
+  return { ready: true, scanning: false, note: null, largest: all.slice(0, 50), stale: all.filter((f) => f.atime_s < nowS() - 365 * DAY).slice(0, 200), opened_known: mockOpens(HOME) };
 };
 let mockTokens = {};
 handlers.trash_preview = ({ path }) => {
@@ -518,6 +550,7 @@ handlers.trash_preview = ({ path }) => {
   if (!node) throw new Error('That item is not in the current scan, so Lunaris will not move it.');
   if (node.protected) throw new Error('This folder is protected, so Lunaris will not move it.');
   if (node.holds_protected) throw new Error('This folder contains a protected folder, so Lunaris will not move it.');
+  if (mockModels(node)) throw new Error('This folder holds AI model files, so Lunaris will not move it.');
   const token = `t${Date.now()}`;
   mockTokens[token] = path;
   return { token, path, size: Math.round(node.size), files: node.files };
@@ -602,6 +635,7 @@ let mockConfig = {
   sky_follows_time: !(typeof location !== 'undefined' && new URLSearchParams(location.search).get('follow') === 'off'),
   // `?bgmotion=off`: the sky holds still while another window has the focus.
   sky_background_motion: !(typeof location !== 'undefined' && new URLSearchParams(location.search).get('bgmotion') === 'off'),
+  ask_headsets: true,
   // `mini.html?mini=moon` opens the mini window on the moon.
   mini_view: (typeof location !== 'undefined' && new URLSearchParams(location.search).get('mini')) || 'dials',
 };
@@ -614,7 +648,7 @@ handlers.set_config = ({ config }) => {
   mockConfig = structuredClone(config);
   return structuredClone(mockConfig);
 };
-handlers.get_settings_info = () => ({ builtin_protected: ['/home/me/.cache/huggingface', '/home/me/.cache/whisper', '/home/me/.cache/torch', '/home/me/.ollama', '/home/me/.cache/lm-studio', '/home/me/.lmstudio'], version: '0.1.0', settings_trouble: null });
+handlers.get_settings_info = () => ({ builtin_protected: ['/home/me/.cache/huggingface', '/home/me/.cache/whisper', '/home/me/.cache/torch', '/home/me/.ollama', '/home/me/.cache/lm-studio', '/home/me/.lmstudio'], version: '0.1.0', settings_trouble: null, headset_tool: !(typeof location !== 'undefined' && new URLSearchParams(location.search).get('headsettool') === 'off') });
 handlers.settings_are_fine = () => {};
 handlers.is_window_visible = () => true;
 handlers.report_preview = () => ({
@@ -680,15 +714,15 @@ function mockGames() {
   if (q === 'many') {
     for (let i = 0; i < 14; i++) rows.push({ id: `game:shader:${5000 + i}`, label: `Game number ${5000 + i}`, explain: `${sh} The game is no longer installed.`, tier: 'leftover', size: (0.1 + i * 0.01) * CLEAN_GB, details: [], disabled_reason: null, ticked_by_default: true });
   }
-  return rows.map((r) => ({ upper_bound: false, at_least: false, commands: [`${r.id.startsWith('game:proton') ? 'Move to the trash' : 'Remove for good'}: ~/.local/share/Steam/steamapps/${r.id.startsWith('game:proton') ? 'compatdata' : 'shadercache'}/${r.id.split(':')[2]}`], prompts: 0, ...r }));
+  return rows.map((r) => ({ upper_bound: false, at_least: false, to_trash: r.id.startsWith('game:proton'), commands: [`${r.id.startsWith('game:proton') ? 'Move to the trash' : 'Remove for good'}: ~/.local/share/Steam/steamapps/${r.id.startsWith('game:proton') ? 'compatdata' : 'shadercache'}/${r.id.split(':')[2]}`], prompts: 0, ...r }));
 }
 const mockClean = () => [
   { id: 'pkg-cache', label: 'Old package versions', explain: 'Older copies of programs that stay on disk after updates. The two newest versions of each installed program are kept, so you can still go back.', tier: 'leftover', size: 3.9 * CLEAN_GB, upper_bound: false, details: [{ name: 'Older versions of installed programs (214 files)', size: 3.2 * CLEAN_GB }, { name: 'Programs that are no longer installed (31 files)', size: 0.7 * CLEAN_GB }], commands: ['/usr/bin/pkexec /usr/bin/paccache -rk2', '/usr/bin/pkexec /usr/bin/paccache -ruk0'], prompts: 2, disabled_reason: null, ticked_by_default: true },
-  { id: 'orphans', label: 'Packages nothing needs any more', explain: 'Programs and libraries that were installed only to support something you have since removed. You can untick single packages.', tier: 'leftover', size: 1.3 * CLEAN_GB, upper_bound: false, details: [{ name: 'lib32-example-runtime', size: 0.9 * CLEAN_GB }, { name: 'example-docs', size: 0.3 * CLEAN_GB }, { name: 'old-helper-tool', size: 0.1 * CLEAN_GB }], commands: ['/usr/bin/pkexec /usr/bin/pacman -Rn --noconfirm -- lib32-example-runtime example-docs old-helper-tool'], prompts: 1, disabled_reason: null, ticked_by_default: true },
+  { id: 'orphans', label: 'Packages nothing needs any more', explain: 'No other installed program needs these any more. You may still use some of them yourself, such as developer tools, so look through the list first and tick only what you do not need.', tier: 'choice', size: 1.3 * CLEAN_GB, upper_bound: false, details: [{ name: 'lib32-example-runtime', size: 0.9 * CLEAN_GB }, { name: 'example-docs', size: 0.3 * CLEAN_GB }, { name: 'old-helper-tool', size: 0.1 * CLEAN_GB }], kept: [{ name: 'example-firmware', reason: 'The system needs this to start and run' }, { name: 'example-compiler', reason: 'Close it first' }], commands: ['/usr/bin/pkexec /usr/bin/pacman -R --noconfirm -- lib32-example-runtime example-docs old-helper-tool'], prompts: 1, disabled_reason: null, ticked_by_default: false },
   { id: 'aur-builds', label: 'Build leftovers from community packages', explain: 'Source code and build folders that the package helpers paru and yay keep after installing community-made programs. They are downloaded again when needed.', tier: 'leftover', size: 2.4 * CLEAN_GB, upper_bound: false, details: [{ name: '.cache/paru/clone/example-bin', size: 1.6 * CLEAN_GB }, { name: '.cache/yay/example-git', size: 0.8 * CLEAN_GB }], commands: [], prompts: 0, disabled_reason: null, ticked_by_default: true },
   { id: 'journal', label: 'System logs older than 4 weeks', explain: 'The size shown is the whole system log; only the part older than four weeks is removed.', tier: 'leftover', size: 0.4 * CLEAN_GB, upper_bound: true, details: [], commands: ['/usr/bin/pkexec /usr/bin/journalctl --vacuum-time=4weeks'], prompts: 1, disabled_reason: null, ticked_by_default: true },
   { id: 'thumbnails', label: 'Image preview thumbnails', explain: 'Small previews of your pictures made by the file manager. They are made again when you open a folder.', tier: 'leftover', size: 0.2 * CLEAN_GB, upper_bound: false, details: [{ name: '.cache/thumbnails/large', size: 0.15 * CLEAN_GB }, { name: '.cache/thumbnails/normal', size: 0.05 * CLEAN_GB }], commands: [], prompts: 0, disabled_reason: null, ticked_by_default: true },
-  { id: 'trash', label: 'Trash', explain: 'Everything you moved to the trash, on every drive. Emptying it removes those files for good.', tier: 'leftover', size: 0.8 * CLEAN_GB, upper_bound: false, at_least: true, details: [{ name: 'old-video.mkv', size: 0.8 * CLEAN_GB }], commands: ['gio trash --empty'], prompts: 0, disabled_reason: null, ticked_by_default: true },
+  { id: 'trash', label: 'Trash', explain: 'The last place things can be brought back from, including what Lunaris moved there. Emptying it removes everything in it for good, on every drive.', tier: 'choice', size: 0.8 * CLEAN_GB, upper_bound: false, at_least: true, details: [{ name: 'old-video.mkv', size: 0.8 * CLEAN_GB }], commands: ['gio trash --empty'], prompts: 0, disabled_reason: null, ticked_by_default: false },
   { id: 'pip', label: 'Python package downloads (pip)', explain: 'Packages pip downloaded earlier. They are downloaded again next time.', tier: 'optional', size: 0.5 * CLEAN_GB, upper_bound: false, details: [{ name: '.cache/pip/http', size: 0.5 * CLEAN_GB }], commands: [], prompts: 0, disabled_reason: null, ticked_by_default: false },
   { id: 'firefox', label: 'Firefox cache', explain: 'Saved copies of web pages and pictures. Sites load a little slower at first afterwards.', tier: 'optional', size: 0.6 * CLEAN_GB, upper_bound: false, details: [], commands: [], prompts: 0, disabled_reason: 'Close Firefox first.', ticked_by_default: false },
   { id: 'gpu-shaders', label: 'Game graphics cache', explain: 'Prepared graphics code for games. Games may stutter briefly while it is rebuilt.', tier: 'optional', size: 0.3 * CLEAN_GB, upper_bound: false, details: [], commands: [], prompts: 0, disabled_reason: null, ticked_by_default: false },
@@ -697,17 +731,25 @@ const mockClean = () => [
   { id: 'protected:ollama', label: '~/.ollama', explain: 'Kept safe: Lunaris never removes this.', tier: 'protected', size: null, upper_bound: false, details: [], commands: [], prompts: 0, disabled_reason: null, ticked_by_default: false },
 ];
 let cleanSeq = 0;
-handlers.clean_preview = () => ({ token: `mock-clean-${++cleanSeq}`, items: mockClean() });
+// The packages are in the snapshots of the system; `?clean=closed`: every password window is closed.
+const mockHeld = (it) => (it.id === 'orphans' ? 'may' : 'no');
+handlers.clean_preview = () => ({ token: `mock-clean-${++cleanSeq}`, items: mockClean().map((i) => ({ ...i, held: mockHeld(i) })) });
+// `?clean=expired`: the first request comes too late, so the list is measured again.
+let cleanLate = new URLSearchParams(location.search).get('clean') === 'expired';
 handlers.clean_describe = ({ selections }) => selections.map((s) => {
+  if (cleanLate) { cleanLate = false; throw 'That list is no longer current, so nothing was cleaned.'; }
   const it = mockClean().find((i) => i.id === s.id);
   let commands = it.commands;
-  if (s.id === 'orphans') commands = [`/usr/bin/pkexec /usr/bin/pacman -Rn --noconfirm -- ${it.details.map((d) => d.name).filter((n) => !s.exclude.includes(n)).join(' ')}`];
+  if (s.id === 'orphans') commands = [`/usr/bin/pkexec /usr/bin/pacman -R --noconfirm -- ${it.details.map((d) => d.name).filter((n) => !s.exclude.includes(n)).join(' ')}`];
   return { id: s.id, commands, prompts: commands.filter((c) => c.startsWith('/usr/bin/pkexec')).length };
 });
 handlers.clean_execute = ({ selections }) => selections.map((s) => {
   const it = mockClean().find((i) => i.id === s.id);
-  if (s.id === 'journal') return { id: s.id, ok: false, skipped: true, freed: 0, message: 'The password window was closed, so this was skipped.' };
-  return { id: s.id, ok: true, skipped: false, freed: it.upper_bound ? 0 : it.size, message: 'Done.' };
+  const base = { id: s.id, ok: true, skipped: false, freed: 0, held: 'no', trashed: 0, message: 'Done.' };
+  if (s.id === 'journal' || new URLSearchParams(location.search).get('clean') === 'closed') return { ...base, ok: false, skipped: true, message: 'The password window was closed, so this was skipped.' };
+  if (it.to_trash) return { ...base, trashed: it.size, message: `${Math.round(it.size / 1024 ** 2)} MB moved. No space is freed until the trash is emptied.` };
+  if (mockHeld(it) === 'may') return { ...base, freed: it.size, held: 'may', message: 'Your snapshots may still hold it; if so, the space comes back as they are deleted. The size is approximate.' };
+  return { ...base, freed: it.upper_bound ? 0 : it.size };
 });
 
 // ---- Drives (version 2, task 1): made-up readings in the shape of the real ones ----
@@ -733,10 +775,37 @@ const mockSelfState = (id, base) => {
 };
 if (mockSelfQuery() === 'running') mockSelf.running.a1b2c3d4e5 = { since: Date.now(), long: true, fixed: 35 };
 if (mockSelfQuery() === 'failed') mockSelf.last.f6a7b8c9d0 = 'error_read';
+// `?counts=watch | risen | checked | pair | moves | plain`: what the file systems on the main drive counted (the words come from the backend,
+// `health/fscount.rs`). `moves` is `watch` whose number has changed at the first press; `plain` has no disk service, only the counters.
+const mockCounts = { mode: typeof location !== 'undefined' ? new URLSearchParams(location.search).get('counts') : null };
+const mockCountFiles = () => {
+  const line = "This drive's file system has found damaged data 158 times since its counter started.";
+  const f = { parts: [['0123456789', 158]], checks: 158, io: 0, noted: 0, members: 1, command: 'sudo btrfs scrub start -Br /' };
+  return {
+    watch: [{ ...f, level: 'watch', line, note: 'The count never goes down by itself, so this can be from long ago. A check of the whole drive tells whether there are still damaged files.' }],
+    risen: [{ ...f, parts: [['0123456789', 168]], checks: 168, level: 'risen', line: line.replace('158', '168'), note: 'It went up by 10 since you last checked this drive. Damaged spots were met again, or new ones appeared; a check tells which. The count never goes down by itself.' }],
+    checked: [{ ...f, level: 'quiet', line, note: 'The count never goes down by itself. You checked this drive at this count; Lunaris speaks up again if it rises.' }],
+    pair: [{ ...f, parts: [['0123456789', 0], ['1234567890', 5]], checks: 3, io: 2, members: 2, command: "sudo btrfs scrub start -Br '/mnt/two drives'", level: 'watch', line: "The file system on the group of 2 drives this one belongs to has found damaged data 3 times and failed to read or write 2 times since its counter started. Lunaris cannot tell which drive it was.", note: 'The count never goes down by itself, so this can be from long ago. A check of the whole drive tells whether there are still damaged files. A loose cable, a drive unplugged while in use or a failing drive can cause this.' }],
+  }[{ moves: 'watch', plain: 'watch' }[mockCounts.mode] ?? mockCounts.mode] ?? [];
+};
+const mockCountDrive = (d) => {
+  const files = mockCountFiles();
+  const own = 'the drive itself reports nothing wrong, 6 % of its rated life used';
+  const says = { watch: ['watch', `its file system has found damaged data; ${own}`], risen: ['attention', `its file system has found damaged data again; ${own}`], checked: ['healthy', own], pair: ['watch', `its file system has found damaged data and failed to read or write; ${own}`] }[mockCounts.mode === 'moves' ? 'watch' : mockCounts.mode];
+  return says ? { ...d, verdict: says[0], reason: says[1], files } : { ...d, files };
+};
+handlers.drive_checked = () => {
+  const moved = mockCounts.mode === 'moves';
+  mockCounts.mode = moved ? 'risen' : 'checked';
+  return !moved;
+};
 handlers.drives_health = () => {
   const now = Math.floor(Date.now() / 1000);
   const self = (id, base = 'success') => mockSelfState(id, base);
   const failed = self('f6a7b8c9d0').failed;
+  if (mockCounts.mode === 'plain') {
+    return { state: 'unavailable', age_s: null, drives: [{ id: '0123456789', model: 'Example Disk', device: '/dev/sda', kind: 'Other', plain: true, verdict: 'watch', reason: 'its file system has found damaged data; Lunaris has no health reading for this drive', files: mockCountFiles(), selftest: null }] };
+  }
   return {
     state: 'ok',
     age_s: null,
@@ -744,7 +813,7 @@ handlers.drives_health = () => {
       { id: 'a1b2c3d4e5', model: 'Samsung SSD 970 1TB', device: '/dev/nvme1n1', kind: 'NVMe', verdict: 'healthy', reason: 'no warnings, no errors, 14 % of its rated life used', wear_pct: 14, written_bytes: 135809201664000, power_on_hours: 9120, power_cycles: 2917, unsafe_shutdowns: 240, media_errors: 0, bad_sectors: null, spare_pct: 100, spare_threshold_pct: 10, temp_c: 38.5, over_warning_temp_minutes: 2, updated_s: now - 240, selftest: self('a1b2c3d4e5') },
       { id: 'f6a7b8c9d0', model: 'Samsung SSD 850 EVO 1TB', device: '/dev/sda', kind: 'SATA', verdict: 'watch', reason: failed ? '5 bad sectors found; its last self-test failed (some data could not be read)' : '5 bad sectors found', wear_pct: null, written_bytes: null, power_on_hours: 29931, power_cycles: 3802, unsafe_shutdowns: null, media_errors: null, bad_sectors: 5, spare_pct: null, spare_threshold_pct: null, temp_c: 34.9, over_warning_temp_minutes: null, updated_s: now - 600, selftest: self('f6a7b8c9d0') },
       // A drive that cannot run a self-test: no buttons.
-      { id: '0123456789', model: 'Samsung SSD 970 PRO 2TB', device: '/dev/nvme0n1', kind: 'NVMe', verdict: 'healthy', reason: 'no warnings, no errors, 6 % of its rated life used', wear_pct: 6, written_bytes: 111619107840000, power_on_hours: 5186, power_cycles: 1780, unsafe_shutdowns: 180, media_errors: 0, bad_sectors: null, spare_pct: 100, spare_threshold_pct: 10, temp_c: 41.9, over_warning_temp_minutes: 0, updated_s: now - 90, selftest: new URLSearchParams(location.search).has('selftest') ? self('0123456789') : null },
+      mockCountDrive({ id: '0123456789', model: 'Samsung SSD 970 PRO 2TB', device: '/dev/nvme0n1', kind: 'NVMe', verdict: 'healthy', reason: 'no warnings, no errors, 6 % of its rated life used', wear_pct: 6, written_bytes: 111619107840000, power_on_hours: 5186, power_cycles: 1780, unsafe_shutdowns: 180, media_errors: 0, bad_sectors: null, spare_pct: 100, spare_threshold_pct: 10, temp_c: 41.9, over_warning_temp_minutes: 0, updated_s: now - 90, selftest: new URLSearchParams(location.search).has('selftest') ? self('0123456789') : null }),
     ],
   };
 };
@@ -773,43 +842,62 @@ const mockUpdList = [
 const mockUpdView = () => {
   const now = Math.floor(Date.now() / 1000);
   const q = mockUpd();
-  const base = { checked_at: now - 1500, updates: [], error: null, community_at: null, community_note: null, days_since: 6, last_update_s: now - 6 * 86400, command: 'sudo pacman -Syu', paru: true };
+  const kinds = [{ kind: 'repo', at: now - 1500, state: 'fresh' }, { kind: 'community', at: now - 7200, state: 'fresh' }, { kind: 'flatpak', at: now - 1500, state: 'fresh' }];
+  const base = { checked_at: now - 1500, updates: [], error: null, community_at: now - 7200, community_note: null, days_since: 6, last_update_s: now - 6 * 86400, command: 'sudo pacman -Syu', paru: true, helper: 'paru', shared_parts: 0, kinds };
   if (q === 'none') return base;
-  if (q === 'error') return { ...base, checked_at: null, days_since: null, last_update_s: null, error: 'error: failed to synchronize all databases (could not resolve host)' };
+  // `gap`: nothing waits, but community packages were never asked about and Flatpak's shops did not answer.
+  if (q === 'gap') return { ...base, community_at: null, kinds: [kinds[0], { kind: 'community', at: null, state: 'never' }, { kind: 'flatpak', at: null, state: 'failed' }] };
+  if (q === 'error') return { ...base, checked_at: null, community_at: null, days_since: null, last_update_s: null, kinds: [{ kind: 'repo', at: null, state: 'failed' }], error: 'error: failed to synchronize all databases (could not resolve host)' };
   const repo = mockUpdList.map(([name, old, nw]) => ({ name, old, new: nw, kind: 'repo' }));
+  if (q === 'old') return { ...base, updates: repo, community_at: null, days_since: 19, last_update_s: now - 19 * 86400, kinds: [kinds[0], { kind: 'community', at: null, state: 'never' }] };
   const aur = [{ name: '1password', old: '8.12.40-31', new: '8.12.48-25', kind: 'community' }, { name: 'ckb-next-git', old: '1:0.6.2.r161.g833ab509-1', new: 'latest-commit', kind: 'community' }];
-  return { ...base, updates: q === 'old' ? repo : [...repo, ...aur], community_at: q === 'old' ? null : now - 1500, command: q === 'old' ? 'sudo pacman -Syu' : 'paru', days_since: q === 'old' ? 19 : 6, last_update_s: now - (q === 'old' ? 19 : 6) * 86400 };
+  const flat = [{ name: 'Example Paint', old: '', new: '2.4.1', kind: 'flatpak' }, { name: 'Example Notes', old: '', new: '', kind: 'flatpak' }];
+  return { ...base, updates: [...repo, ...aur, ...flat], shared_parts: 8, command: 'paru && flatpak update' };
 };
-// ---- Wireless battery history (version 5): `?batlog=thin` for a young log, `?batlog=none` for no device ----
-const mockBatLog = () => {
+// ---- Device batteries: `?batlog=thin` for a young log, `?batlog=none` for no device, `?unlisted=none` when every device tells, `?unlisted=2` for two that do not ----
+const mockBatLog = (level) => {
   const now = Math.floor(Date.now() / 1000);
   const thin = new URLSearchParams(location.search).get('batlog') === 'thin';
-  const pts = [];
-  // 31 days: a charge about every 18 days (from nearly full down to about 15%), a point every 6 hours
-  const start = now - 31 * 86400;
-  let lvl = 40;
-  let charging = false;
-  for (let t = start; t <= now; t += 6 * 3600) {
-    if (charging) { lvl = Math.min(100, lvl + 35); if (lvl >= 100) charging = false; } else { lvl -= 1.3; if (lvl < 15) { charging = true; } }
-    if (thin && t < now - 20 * 3600) continue;
-    pts.push([t, Math.max(5, Math.round(lvl)), charging]);
-  }
-  pts.push([now, 67, false]);
-  return pts;
+  // 31 days, a point every 6 hours: drains from 100% to about 15% in 16 days, then a charge; it ends at `level`.
+  const run = (from) => {
+    const pts = [];
+    let lvl = from;
+    let charging = false;
+    for (let t = now - 31 * 86400; t <= now; t += 6 * 3600) {
+      if (charging) { lvl = Math.min(100, lvl + 35); if (lvl >= 100) charging = false; } else { lvl -= 1.3; if (lvl < 15) { charging = true; } }
+      pts.push([t, Math.max(5, Math.round(lvl)), charging]);
+    }
+    return pts;
+  };
+  const off = (pts) => Math.abs(pts.at(-1)[1] - level);
+  let best = run(100);
+  for (let from = 99; from > 15; from--) { const p = run(from); if (off(p) < off(best)) best = p; }
+  best.at(-1)[1] = level;
+  const charges = best.flatMap((p, i) => (p[2] && !best[i - 1]?.[2] ? [{ from_s: p[0], to_s: p[0] + 18 * 3600, from_pct: p[1], to_pct: 100 }] : []));
+  return { points: thin ? best.slice(-4) : best, charges: thin ? [] : charges };
 };
 handlers.battery_devices = () => {
   const q = new URLSearchParams(location.search).get('batlog');
   if (q === 'none') return [];
   const now = Math.floor(Date.now() / 1000);
-  return [{ key: 'hidpp_battery_0', label: 'Logitech MX Master 3S', present: true, level: 67, charging: false, last_seen: now }, { key: 'hidpp_battery_1', label: 'Corsair K65 RGB', present: false, level: 40, charging: false, last_seen: now - 5 * 86400 }];
+  const rows = mockBatteries().map((b) => ({ key: `dev-${b.kind}`, label: b.label, present: true, level: b.percent, level_word: b.level_word, kind: b.kind, charging: b.status === 'Charging', last_seen: now, chart: b.percent != null && b.is_peripheral }));
+  return [...rows, { key: 'dev-old', label: 'Corsair K65 RGB', present: false, level: 40, level_word: null, kind: 'other', charging: false, last_seen: now - 5 * 86400, chart: true }];
+};
+handlers.battery_unlisted = () => {
+  const q = new URLSearchParams(location.search).get('unlisted');
+  if (q === 'none') return [];
+  return [
+    { label: 'Example Dongle Headset Wireless', why: 'It does not tell Linux its battery level. The free tool HeadsetControl can ask many wireless headsets. Install it and Lunaris will use it by itself.', copy: 'sudo pacman -S headsetcontrol' },
+    ...(q === '2' ? [{ label: 'Example 2.4G Receiver', why: 'It does not tell Linux its battery level, and Lunaris has no way to ask it.', copy: null }] : []),
+  ];
 };
 handlers.battery_history = ({ key }) => {
   const now = Math.floor(Date.now() / 1000);
   const thin = new URLSearchParams(location.search).get('batlog') === 'thin';
   const row = handlers.battery_devices().find((r) => r.key === key);
-  if (!row) return null;
-  const points = mockBatLog();
-  return { row, points, charges: thin ? [] : [{ from_s: now - 24 * 86400, to_s: now - 24 * 86400 + 7200, from_pct: 15, to_pct: 100 }, { from_s: now - 6 * 86400, to_s: now - 6 * 86400 + 7200, from_pct: 18, to_pct: 100 }], days_per_charge: thin ? null : 18.2, spans: thin ? 0 : 3, projection: row.present && !thin ? { t_low_s: now + 9 * 86400, per_day: 5.2 } : null, since_s: now - 70 * 86400 };
+  if (!row?.chart) return null;
+  const { points, charges } = mockBatLog(row.level);
+  return { row, points, charges, days_per_charge: thin ? null : 16.4, spans: thin ? 0 : 2, projection: row.present && !thin ? { t_low_s: now + Math.round(((row.level - 10) / 5.2) * 86400), per_day: 5.2 } : null, since_s: now - 70 * 86400 };
 };
 // ---- What changed (version 5): `?changes=empty` for no events, `?changes=slow` for a long wait, `?changes=fail` for an error ----
 const mockChanges = () => {
@@ -817,8 +905,9 @@ const mockChanges = () => {
   const D = 86400;
   const at = (days, hour) => { const d = new Date((now - days * D) * 1000); d.setHours(hour, (hour * 7) % 60, 0, 0); return Math.floor(d.getTime() / 1000); };
   const e = (t, kind, title, detail, page, arg = null) => ({ t, kind, title, detail, page, arg });
+  const weekday = (t) => new Date(t * 1000).toLocaleDateString('en-GB', { weekday: 'long' });
   const out = [
-    e(now - 5 * 3600, 'power', 'Back on after 9 h 05 min', 'Nothing was running from about 23:55 to 9:00: the PC was off or asleep, or Lunaris was closed.', 'history'),
+    e(now - 5 * 3600, 'power', 'Back on after 9 h 05 min', `Nothing was running from about ${weekday(now - 86400)} 23:55 to ${weekday(now)} 9:00: the PC was off or asleep, or Lunaris was closed.`, 'history'),
     e(now - 4 * 3600, 'updates', 'Updated 14 packages, installed 1 package', 'linux-cachyos, mesa, vulkan-radeon, systemd, glibc, qt6-base and 9 more', 'advice'),
     e(now - 4 * 3600 + 400, 'services', 'example-sync.service started failing', 'Lunaris noticed it at its next look; it may have failed a little earlier.', 'logs'),
     e(at(1, 21), 'games', 'Played Example Racer for 2 h 10 min', 'The processor peaked at 78 °C. The graphics card peaked at 83 °C.', 'games', 'game=steam:1234'),
@@ -827,7 +916,7 @@ const mockChanges = () => {
     e(at(2, 12) + 60, 'startup', 'Start-up entry added: Example Sync', 'It starts with the session.', 'startup'),
     e(at(3, 17), 'drive', 'Free space on the main drive fell by about 38 GB', 'Measured within one day on the drive that holds the system.', 'storage'),
     e(at(3, 8), 'temperature', 'The processor began to run warmer when idle', 'About 49 °C over the last week, against about 41 °C three weeks earlier.', 'history'),
-    e(at(4, 19), 'actions', 'Moved to the trash: old-shader-cache', 'Freed 2.4 GB.', 'cleanup'),
+    e(at(4, 19), 'actions', 'Moved to the trash: old-shader-cache', '2.40 GB moved. No space is freed until the trash is emptied.', 'cleanup'),
     e(at(5, 11), 'alerts', 'The processor is hot', 'An alert Lunaris raised.', 'history'),
     e(at(7, 22), 'updates', 'Updated 3 packages', 'firefox, nss, ca-certificates', 'advice'),
     e(at(9, 9), 'startup', 'Example Updater switched off at start-up', '', 'startup'),
@@ -837,7 +926,7 @@ const mockChanges = () => {
     e(at(27, 18), 'crashes', 'example-game crashed', 'It stopped with SIGABRT.', 'logs'),
   ];
   // A busy day: a long package run day with many small events (shows the 12-row cap).
-  for (let i = 0; i < 26; i += 1) out.push(e(at(6, 8) + i * 900, i % 5 === 0 ? 'alerts' : 'actions', i % 5 === 0 ? 'The drive is getting warm' : `Moved to the trash: cache-${i}`, i % 5 === 0 ? 'An alert Lunaris raised.' : 'Freed 120 MB.', i % 5 === 0 ? 'history' : 'cleanup'));
+  for (let i = 0; i < 26; i += 1) out.push(e(at(6, 8) + i * 900, i % 5 === 0 ? 'alerts' : 'actions', i % 5 === 0 ? 'The drive is getting warm' : `Moved to the trash: cache-${i}`, i % 5 === 0 ? 'An alert Lunaris raised.' : '120 MB moved. No space is freed until the trash is emptied.', i % 5 === 0 ? 'history' : 'cleanup'));
   return out.filter((x) => x.t <= now).sort((a, b) => b.t - a.t);
 };
 handlers.changes_timeline = async () => {
@@ -1412,13 +1501,28 @@ const advAll = [
   { kind: 'start_line', text: 'Lunaris does not start with the PC.', why: 'Nothing in your desktop\'s start-up lines, autostart folders or user services starts it. Add this line to your desktop\'s config yourself; Lunaris only shows it and never edits that file.', page: 'settings', page_arg: 'start', button: 'Open Settings', copy: 'hl.exec_cmd("~/.local/bin/lunaris --hidden")', can_hide_for_good: true, hide_days: 30 },
   { kind: 'battery_evening', text: 'Logitech MX Master 3S is at 28% and has been using about 31 points a day, so it will probably reach 10% tomorrow morning, around 8:15. Putting it on charge tonight means it does not stop working while you use it.', why: 'This is a guess from how fast the battery has been dropping lately, so "probably" and "about". Lunaris shows it once for each charge and does not notify.', page: 'history', page_arg: 'battery=hidpp_battery_0', button: 'See the charge history', can_hide_for_good: true, hide_days: 30 },
 ];
-const advLabels = { drive_full: 'A drive is getting full', apps_unused: 'Apps you have not used in a while', temp_trend: 'Running warmer than before', slow_start: 'Slow start-up', sensors_locked: 'Fan and voltage readings are locked', snapshots: 'Many or large snapshots', updates_waiting: 'Updates have been waiting a while', after_update: 'What changed after an update', game_recap: 'A recap of a game session', game_hotter: 'A game running hotter than before', battery_evening: 'A wireless device will run out by tomorrow noon' };
+if (['watch', 'risen'].includes(mockCounts.mode)) {
+  const f = mockCountFiles()[0];
+  advAll.unshift({ kind: 'file_errors', text: `Samsung SSD 970 PRO 2TB: ${f.line} ${f.note}`, why: 'Some files there may be damaged. The command below checks every file on the drive. It only reads, changes nothing and may take a while. If it reports uncorrectable errors, the Logs page names the files. It counts damaged spots again, so the number can rise. When you have looked into it, press "I checked this drive" on the Drives page.', page: 'drives', page_arg: null, button: 'Open Drives', copy: f.command, can_hide_for_good: false, hide_days: 1 });
+}
+if (['fan', 'fans', 'fanrest'].includes(ADV_MODE)) {
+  const again = 'the processor stays at 92 °C or more for a minute';
+  advAll.unshift({ kind: 'fan_stopped', text: 'The fan "Fan 3" reads 0 while the processor is at 82 °C. Earlier it was turning at that heat.', why: 'A fan that has stopped can let a part overheat. Check that it is plugged in and turning. Some fans stand still on purpose.', page: 'overview', page_arg: null, button: 'Open the Overview', can_hide_for_good: false, hide_days: 1, fans: [{ id: 'nct6799/fan3', name: 'Fan 3', again }] });
+  if (ADV_MODE === 'fans') Object.assign(advAll[0], { text: 'The fan "Fan 3" and 1 more read 0 while the processor is at 88 °C. Earlier they were turning.', why: 'Fans that have stopped can let a part overheat. Check that they are plugged in and turning. Lunaris does not know which parts these fans cool.', fans: [...advAll[0].fans, { id: 'nct6799/fan6', name: 'Fan 6', again }] });
+  if (ADV_MODE === 'fanrest') Object.assign(advAll[0], { text: 'The fan "Fan 3" has stood still for 15 minutes or more in all, with the processor above 70 °C. Earlier it was turning.', why: 'Some fans rest on purpose until it gets warmer. If this one should be turning, check that it is plugged in. Lunaris does not know which part it cools.' });
+}
+const advLabels = { drive_full: 'A drive is getting full', file_errors: "Errors counted by a drive's file system", apps_unused: 'Apps you have not used in a while', temp_trend: 'Running warmer than before', slow_start: 'Slow start-up', sensors_locked: 'Fan and voltage readings are locked', snapshots: 'Many or large snapshots', updates_waiting: 'Updates have been waiting a while', after_update: 'What changed after an update', game_recap: 'A recap of a game session', game_hotter: 'A game running hotter than before', battery_evening: 'A wireless device will run out by tomorrow noon' };
 const advHidden = ADV_MODE === 'hidden' ? { slow_start: Math.floor(Date.now() / 1000) + 19 * 86400, snapshots: ADV_FOREVER } : {};
 function advCards() {
-  return ADV_MODE === 'empty' ? [] : advAll.filter((c) => !(c.kind in advHidden));
+  const left = (c) => c.fans.filter((f) => !(`fan:${f.id}` in advHidden));
+  return ADV_MODE === 'empty' ? [] : advAll.filter((c) => !(c.kind in advHidden) && !(c.fans && !left(c).length)).map((c) => (c.fans ? { ...c, fans: left(c) } : c));
 }
 const advHelp = new Set(['drive_full', 'temp_trend', 'slow_start', 'updates_waiting', 'game_hotter', 'game_slower', 'start_line', 'battery_evening', 'service_failed', 'crash_loop']);
-handlers.advice_list = () => structuredClone(advCards()).map((c) => ({ ...c, help: advHelp.has(c.kind) }));
+handlers.advice_list = () => [
+  ...structuredClone(advCards()).map((c) => ({ ...c, help: advHelp.has(c.kind) })),
+  // `?alarm=1` adds an alert at its "not good" level (the logo turns red), `?alarm=look` one at "worth a look".
+  ...(advAlarm() ? [{ kind: 'look_alert', text: 'Processor is running hot (97 °C)', why: 'A reading is over the level you set an alert for. It may pass by itself.', page: 'overview', page_arg: null, button: 'Open the Overview', can_hide_for_good: false, hide_days: 1, severity: advAlarm() === '1' ? 2 : 1 }] : []),
+];
 // ---- Fix-it assistant (version 5, stage 3) ----
 const mockGuides = {
   drive_full: { title: 'A drive is nearly full', explanation: 'A drive that is nearly full slows down, and updates can fail for lack of room. The quickest safe gain is what Clean up lists; after that, the biggest folders and apps you no longer use. Nothing is removed until you confirm.', steps: [
@@ -1447,13 +1551,9 @@ handlers.fixit_explain = ({ kind }) => {
   if (!g) return null;
   return { text: `Problem: ${g.title}\n${g.explanation}\n\nWhat my computer's health tool measured:\n- ${g.facts.join('\n- ')}\n\nRelevant log lines:\n21:04:55 example[pid]: user opened ~/Pictures/…\n\nCould you tell me what is likely to cause this and what I should check first? This is an Arch Linux desktop. Names, addresses and serial numbers were removed from the text above.\n`, note: 'Lunaris sends nothing anywhere. Copy this text and paste it into whatever assistant you like.' };
 };
-// `?alarm=1` adds an alert at its "not good" level (the logo turns red), `?alarm=look` one at "worth a look".
-const ADV_ALARM = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('alarm') : null;
-handlers.worth_a_look = () => [
-  ...advCards().map((c) => ({ id: c.kind, text: c.text, page: c.page, alarm: false })),
-  ...(ADV_ALARM ? [{ id: 'look_alert', text: 'Processor is running hot (97 °C)', page: 'overview', alarm: ADV_ALARM === '1' }] : []),
-];
-handlers.advice_hide = ({ kind, forGood }) => {
+const advAlarm = () => (typeof location !== 'undefined' ? new URLSearchParams(location.search).get('alarm') : null);
+handlers.advice_hide = ({ kind, forGood, fan }) => {
+  if (fan) { advHidden[`fan:${fan}`] = ADV_FOREVER; advLabels[`fan:${fan}`] = `The fan "Fan ${fan.slice(-1)}" standing still`; return; }
   if (forGood && advAll.find((c) => c.kind === kind)?.can_hide_for_good === false) throw new Error('This one can only be hidden for a day.');
   advHidden[kind] = forGood ? ADV_FOREVER : Math.floor(Date.now() / 1000) + 30 * 86400;
 };
@@ -1524,14 +1624,15 @@ handlers.network_week = () => {
 
 // ---- Duplicate finder: the mock "picks" a folder, works for a few seconds, then lists invented groups ----
 let mockDup = null; // `?dup=done` opens it finished, `?dup=running` opens it mid-check
-const dupC = (name, folder, days) => ({ name, folder, path: `${HOME}${folder.slice(1)}/${name}`, mtime_s: nowS() - days * DAY, atime_s: nowS() - Math.min(days, 5) * DAY });
+const dupC = (name, folder, days) => ({ name, folder, path: `${HOME}${folder.slice(1)}/${name}`, mtime_s: nowS() - days * DAY, atime_s: nowS() - Math.min(days, 5) * DAY, opened_known: mockOpens(folder) });
 const dupGroups = () => [
   { size: Math.round(4.2 * GB), copies: [dupC('windows-11.iso', '~/Downloads', 40), dupC('windows-11 (1).iso', '~/Downloads', 12), dupC('windows-11.iso', '~/Documents/Installers', 300)] },
   { size: Math.round(1.8 * GB), copies: [dupC('holiday-clip.mp4', '~/Videos', 200), dupC('holiday-clip-backup.mp4', '~/Documents/Backups', 150)] },
   { size: Math.round(620 * MB), copies: [dupC('album.zip', '~/Downloads', 20), dupC('album.zip', '~/Music', 90), dupC('album-old.zip', '~/Music/Old', 500), dupC('album-copy.zip', '~/Desktop', 3)] },
   { size: Math.round(88 * MB), copies: [dupC('report-final.pdf', '~/Documents', 60), dupC('report-final (copy).pdf', '~/Documents/Work', 10)] },
   { size: Math.round(5.5 * MB), copies: [dupC('wallpaper.png', '~/Pictures', 700), dupC('wallpaper.png', '~/Pictures/Old', 710)] },
-].map((g) => ({ ...g, wasted: g.size * (g.copies.length - 1) }));
+// The second group shares its blocks; of the third that is not known.
+].map((g, i) => ({ ...g, wasted: i === 1 ? 0 : g.size * (g.copies.length - 1), at_most: i === 2 }));
 function dupProgress() {
   if (!mockDup) {
     const q = new URLSearchParams(location.search).get('dup');
@@ -1553,7 +1654,7 @@ handlers.dupes_status = () => {
   return {
     state: mockDup.state, phase: t < 0.3 ? 'looking' : t < 0.6 ? 'start' : 'whole', folder: '~/Documents',
     files_found: Math.round(t * 18400), files_checked: Math.round(Math.max(0, t - 0.3) * 900), bytes_hashed: Math.round(t * 14 * GB), unreadable: 0,
-    groups: done ? mockDup.groups.length : 0, wasted_bytes: done ? mockDup.groups.reduce((a, g) => a + g.wasted, 0) : 0, note: mockDup.state === 'cancelled' ? 'The check was stopped. Nothing was changed.' : null,
+    groups: done ? mockDup.groups.length : 0, wasted_bytes: done ? mockDup.groups.reduce((a, g) => a + g.wasted, 0) : 0, at_most: done && mockDup.groups.some((g) => g.at_most), note: mockDup.state === 'cancelled' ? 'The check was stopped. Nothing was changed.' : null,
   };
 };
 handlers.dupes_results = () => (dupProgress(), mockDup.state === 'done' ? { groups: mockDup.groups, total_groups: mockDup.groups.length } : { groups: [], total_groups: 0 });
@@ -1607,14 +1708,16 @@ const cvSkips = () => [
   { cat: 'unreadable', title: 'Files and folders Lunaris could not read', count: 1, sample: ['System Volume Information'], accepted: mockCv.accepted.unreadable === '9191', needs_tick: mockCv.state === 'verified', ticket: '9191', blocking: false, tick_text: 'I understand that 1 file or folder could not be read, so it has NOT been copied, and it will be gone when the drive is erased.' },
 ];
 const cvCmd = (what, text) => ({ what, text });
+const cvLosses = 'For every file, Windows permissions, the hidden and read-only marks, the creation date and alternate data streams (extra data Windows can attach to a file) are not carried over. Files get your user as owner and keep the date they were last changed.';
 function cvPlan(fs) {
   return {
     fs,
-    check: cvCmd('Shows the drive so you can confirm it is the right one', "lsblk -o NAME,SIZE,FSTYPE,LABEL,UUID,MODEL,SERIAL '/dev/disk/by-uuid/5A3C1F0E7B2D4A68'"),
-    expect: 'sdb2  931.3G  ntfs  Games  5A3C1F0E7B2D4A68  Samsung SSD 970 1TB  S64ANX0T123456',
+    check: cvCmd('Shows the drive so you can confirm it is the right one', "lsblk -s -o NAME,SIZE,FSTYPE,LABEL,UUID,MODEL,SERIAL '/dev/disk/by-uuid/5A3C1F0E7B2D4A68'"),
+    expect: ['NAME    SIZE FSTYPE LABEL UUID             MODEL               SERIAL', 'sdb2  931.3G ntfs   Games 5A3C1F0E7B2D4A68', '└─sdb 931.5G                               Samsung SSD 970 1TB S64ANX0T123456'],
+    expect_note: 'Compare the id, the model and the serial number. If anything is different, or there is an error, stop: do not run the commands below.',
     device: '/dev/sdb2',
     uuid: '5A3C1F0E7B2D4A68',
-    by_uuid_note: 'The commands name the drive by its id (/dev/disk/by-uuid/…). That path stops existing the moment the drive is reformatted, so the commands cannot hit a second drive by mistake. The device name beside it is for reading only.',
+    by_uuid_note: 'The commands name the drive by its id (/dev/disk/by-uuid/…). That path stops existing the moment the partition is reformatted, so running a command again does nothing, unless a clone with the same id is connected. The short name the system gives it is for reading only.',
     weak_note: null,
     unmount: cvCmd('Unmounts the drive', "sudo umount '/dev/disk/by-uuid/5A3C1F0E7B2D4A68'"),
     make: cvCmd('ERASES the partition and makes the new filesystem', fs === 'ext4' ? "sudo mkfs.ext4 -L 'Games' -E root_owner=1000:1000 '/dev/disk/by-uuid/5A3C1F0E7B2D4A68'" : "sudo mkfs.btrfs -f -L 'Games' '/dev/disk/by-uuid/5A3C1F0E7B2D4A68'"),
@@ -1630,7 +1733,7 @@ function cvView() {
   const w = mockCv.work;
   const running = !!w;
   const frac = w ? Math.min(0.97, (Date.now() - w.started) / Math.max(1, w.ms)) : 0;
-  const base = { has_job: true, damaged: null, step: CV_STEP[s] ?? 1, state: s, blocked: null, running, paused: false, interrupted: false, progress: null, proposals: null, report: null, reformat: null, error: null, notice: mockCv.msg, label: 'Games', drive: 'Samsung SSD 970 1TB', fs_type: 'ntfs', size_bytes: 1000204886016, connection: { kind: 'connected', mounted: true, read_only: false } };
+  const base = { has_job: true, damaged: null, step: CV_STEP[s] ?? 1, state: s, blocked: null, running, paused: false, interrupted: false, progress: null, proposals: null, report: null, reformat: null, error: null, notice: mockCv.msg, label: 'Games', drive: 'Samsung SSD 970 1TB', fs_type: 'ntfs', size_bytes: 1000000000000, connection: { kind: 'connected', mounted: true, read_only: false } };
   if (running) base.progress = { phase: s === 'copying' ? 'copying' : 'checking', files_done: Math.round(frac * cvTotals.files), files_total: cvTotals.files, bytes_done: Math.round(frac * cvTotals.bytes), bytes_total: cvTotals.bytes, current: 'Games/SteamLibrary/steamapps/common/Example Racer/data/pak01_004.pak' };
   const acts = (...a) => a.map(([id, label, primary]) => ({ id, label, primary: !!primary }));
   const m = { files: cvTotals.files, dirs: cvTotals.dirs, bytes: cvTotals.bytes, largest: [{ rel: 'Games/SteamLibrary/steamapps/common/Example Racer/data/pak01_004.pak', size: 21 * GB }, { rel: 'Games/Backups/photos-2019.tar', size: 9 * GB }], steam_note: 'A Steam library (a steamapps folder) takes 301 GB of this. Games can usually be downloaded again faster than they can be copied twice, so you may prefer to leave them out: remove them in Steam first, then measure again.', skipped: [] };
@@ -1642,7 +1745,7 @@ function cvView() {
       v = { title: 'Open the drive', paragraphs: ['You chose “Games” (Samsung SSD 970 1TB, 931 GB, ntfs). Lunaris will mount it so it can read it; the system may ask for your password. Nothing on the drive is changed.'], where_now: where('The drive still holds everything. Lunaris has only read from it.', 'No copy exists yet.'), actions: acts(['mount', 'Open the drive', 1], ['abandon', 'Stop here', 0]) };
       break;
     case 'source_mounted':
-      v = { title: 'Measure what is on the drive', paragraphs: ['The drive is open for reading. Lunaris will count the files and look for anything that cannot be carried over: links, special files, names that are too long, and files it cannot read. It only reads.'], where_now: where('The drive still holds everything. Lunaris has only read from it.', 'No copy exists yet.'), actions: acts(['measure', 'Measure what is on it', 1], ['abandon', 'Stop here', 0]) };
+      v = { title: 'Measure what is on the drive', paragraphs: ['The drive is open for reading. Lunaris will count the files and look for anything that cannot be carried over: links, special files, names that are too long, and files it cannot read. It only reads.', cvLosses], where_now: where('The drive still holds everything. Lunaris has only read from it.', 'No copy exists yet.'), actions: acts(['measure', 'Measure what is on it', 1], ['abandon', 'Stop here', 0]) };
       break;
     case 'measured':
     case 'destination_chosen': {
@@ -1650,7 +1753,7 @@ function cvView() {
       m.skipped = cvSkips().map((x) => ({ ...x, needs_tick: false }));
       v = {
         title: chosen ? 'Ready to copy' : 'Choose where the copy goes',
-        paragraphs: chosen ? [`Lunaris will copy all 41,230 files (412 GB) into ${cvHold}. The drive is only read. Each file is written under a temporary name and moved into place when whole, with its date kept.`] : ['41,230 files in 3,120 folders take 412 GB.', '3 things cannot be carried over (listed below). They are reported, never followed.', 'The copy goes into a holding folder that Lunaris makes on a different drive, one with room for the files plus a tenth more and 5 GB to spare. Pick a place below.'],
+        paragraphs: chosen ? [`Lunaris will copy all 41,230 files (412 GB) into ${cvHold}. The drive is only read. Each file is written under a temporary name and moved into place when whole, with its date kept.`] : ['41,230 files in 3,120 folders take 412 GB.', '3 things cannot be carried over (listed below). They are reported, never followed.', 'The copy goes into a holding folder that Lunaris makes on a different drive, one with room for the files plus a tenth more and 5 GB to spare. Pick a place below.', cvLosses],
         measure: m,
         proposals: chosen ? null : [
           { id: 'p1', name: 'Home', place: '~', free: 1100 * GB, need: 470 * GB, ok: true, why: '', short_by: null },
@@ -1672,17 +1775,17 @@ function cvView() {
       const hidden = s === 'awaiting_reformat' && mockCv.hidden;
       v = {
         title: s === 'verified' ? 'The copy was checked' : 'Your turn: erase and format the drive',
-        paragraphs: s === 'verified' ? ['Lunaris read every file from the drive and from the copy: 41,230 files (412 GB) are identical, and no name is missing or extra.', 'Some things on the drive were not copied. Read each list and tick each kind you accept losing. The erase step stays hidden until you have.'].concat(ok ? ['The drive and the copy were identical when they were checked. The next step erases the drive. Lunaris will show you the commands; it never runs them.'] : []) : ['Lunaris does not run any of these commands. Copy each one into a terminal yourself, in order, after checking the device name.'],
+        paragraphs: s === 'verified' ? ['Lunaris read every file from the drive and from the copy: 41,230 files (412 GB) are identical, and no name is missing or extra.', 'Some things on the drive were not copied. Read each list and tick each kind you accept losing. The erase step stays hidden until you have.'].concat(ok ? ['The drive and the copy were identical when they were checked. The next step erases the drive. Lunaris will show you the commands; it never runs them.'] : []) : ['Lunaris does not run any of these commands. Copy each one into a terminal yourself, in order, after checking that it is the right drive.'],
         measure: m,
         report: s === 'verified' ? { files: 41230, bytes: cvTotals.bytes, diffs_total: 0, diffs: [], file: '~/Lunaris holding/Games-2026-12-10-check-report.txt' } : null,
-        reformat: s === 'awaiting_reformat' ? { fs: mockCv.fs, other_fs: mockCv.fs === 'ext4' ? 'btrfs' : 'ext4', summary: ['The drive: Samsung SSD 970 1TB, named “Games” — 931 GB (ntfs).', 'Running the commands below ERASES everything on this partition. It cannot be undone.', '3 things that could not be copied are NOT in that copy; you accepted losing them.'].concat(hidden ? [] : [`A copy of 41,230 files (412 GB) was checked on 2026-12-10 and is at ${cvHold}.`]), plan: hidden ? null : cvPlan(mockCv.fs), problem: hidden ? 'The commands are hidden. Lunaris shows them only right after it has checked the drive and the holding copy once more, and only for a minute. Press “Check once more and show the commands”.' : null } : null,
+        reformat: s === 'awaiting_reformat' ? { fs: mockCv.fs, other_fs: mockCv.fs === 'ext4' ? 'btrfs' : 'ext4', summary: ['The drive: Samsung SSD 970 1TB, named “Games” — 931 GB (ntfs).', 'Running the commands below ERASES everything on this partition. It cannot be undone.', '3 things that could not be copied are NOT in that copy; you accepted losing them.'].concat(hidden ? [] : [`A copy of 41,230 files (412 GB) was checked on 2026-12-10 and is at ${cvHold}.`]).concat(cvLosses), plan: hidden ? null : cvPlan(mockCv.fs), problem: hidden ? 'The commands are hidden. Lunaris shows them only right after it has checked the drive and the holding copy once more, and only for a minute. Press “Check once more and show the commands”.' : null } : null,
         where_now: where(s === 'verified' ? own : 'Unless you have already run the commands, the drive still holds everything. Lunaris has not changed it and will not. Erasing is your step.', `A copy of 41,230 files (412 GB) was checked on 2026-12-10 and is at ${cvHold}.`),
         actions: s === 'verified' ? (ok ? acts(['show_reformat', 'Show me what to do next', 1], ['verify', 'Check the copy', 0], ['abandon', 'Stop here', 0]) : acts(['verify', 'Check the copy', 0], ['abandon', 'Stop here', 0])) : (hidden ? acts(['show_reformat', 'Check once more and show the commands', 1], ['check_reformat', 'I’ve done it — check', 0], ['abandon', 'Stop here', 0]) : acts(['check_reformat', 'I’ve done it — check', 1], ['show_reformat', `Show the ${mockCv.fs === 'ext4' ? 'btrfs' : 'ext4'} commands instead`, 0], ['abandon', 'Stop here', 0])),
       };
       break;
     }
     case 'reformatted':
-      v = { title: 'The drive has a new filesystem', paragraphs: ['Lunaris sees btrfs on the same partition. Next it opens the new drive and copies the files back from the holding copy, then checks them the same way.', 'Windows permissions and alternate data streams are not carried over; files get your user as owner and their dates are kept.'], where_now: where('The drive was erased and has a new filesystem. It is empty.', `A copy of 41,230 files (412 GB) was checked on 2026-12-10 and is at ${cvHold}.`), actions: acts(['back_start', 'Copy the files back, then check', 1], ['stop_helper', 'Stop using the helper — I’ll copy the rest back myself', 0]) };
+      v = { title: 'The drive has a new filesystem', paragraphs: ['Lunaris sees btrfs on the same partition. Next it opens the new drive and copies the files back from the holding copy, then checks them the same way.', cvLosses], where_now: where('The drive was erased and has a new filesystem. It is empty.', `A copy of 41,230 files (412 GB) was checked on 2026-12-10 and is at ${cvHold}.`), actions: acts(['back_start', 'Copy the files back, then check', 1], ['stop_helper', 'Stop using the helper — I’ll copy the rest back myself', 0]) };
       break;
     case 'verified_back':
       v = { title: 'The files are back, and checked', paragraphs: ['41,230 files (412 GB) are on the new drive and identical to the holding copy.', `The holding copy at ${cvHold} still exists. You can move it to the trash (you can restore it from there until the trash is emptied) or keep it. Lunaris never deletes it for good.`], report: { files: 41230, bytes: cvTotals.bytes, diffs_total: 0, diffs: [], file: null }, where_now: where('The drive has its new filesystem and the files are on it.', `A copy of 41,230 files (412 GB) was checked on 2026-12-10 and is at ${cvHold}.`), actions: acts(['trash', 'Move the holding copy to the trash…', 1], ['keep', 'Keep the holding copy', 0]) };
@@ -1695,7 +1798,7 @@ function cvView() {
   }
   return { ...base, ...v };
 }
-handlers.convert_candidates = () => ({ rows: [{ id: '1a2b3c4d5e', title: 'Games', drive: 'Samsung SSD 970 1TB', fs: 'ntfs', size_bytes: 1000204886016, mounted: false }, { id: '9f8e7d6c5b', title: 'USB stick', drive: 'Generic Flash Disk', fs: 'exfat', size_bytes: 31914983424, mounted: true }], note: '', job_waiting: !!mockCv && !['done', 'cancelled', 'abandoned'].includes(mockCv.state), past: [{ date: '2026-11-02', label: 'Backup', folder: '~/Lunaris holding/Backup-2026-11-02', exists: true, note: 'The drive was erased: this may be the only copy of those files.' }], past_notice: '' });
+handlers.convert_candidates = () => ({ rows: [{ id: '1a2b3c4d5e', title: 'Games', drive: 'Samsung SSD 970 1TB', fs: 'ntfs', size_bytes: 1000000000000, mounted: false }, { id: '9f8e7d6c5b', title: 'USB stick', drive: 'Generic Flash Disk', fs: 'exfat', size_bytes: 31914983424, mounted: true }], note: '', job_waiting: !!mockCv && !['done', 'cancelled', 'abandoned'].includes(mockCv.state), past: [{ date: '2026-11-02', label: 'Backup', folder: '~/Lunaris holding/Backup-2026-11-02', exists: true, note: 'The drive was erased: this may be the only copy of those files.' }], past_notice: '' });
 handlers.convert_choose = ({ id }) => {
   if (!id) throw new Error('That drive is not in the list.');
   if (mockCv) throw new Error('A conversion is already in progress.');

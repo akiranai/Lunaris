@@ -64,6 +64,136 @@ fn the_stored_key_is_never_the_raw_text() {
 }
 
 #[test]
+fn an_answer_kept_before_is_still_found_when_the_message_holds_nothing_private() {
+    // Keys as they were stored before passwords, commands and network names were taken out by their place in the line.
+    let c = ScrubCtx::new(Path::new("/home/maren"), &["maren", "anna92"], &["lumen-desk"]);
+    for (key, stored) in [
+        ("systemd\u{1f}Failed to start example.service - Example.", "systemd\u{1f}Failed to start example.service - Example."),
+        ("sddm\u{1f}Auth: sddm-helper exited with <n>", "sddm\u{1f}Auth: sddm-helper exited with <n>"),
+        ("app\u{1f}Option \\\"Device\\\" \\\"/dev/input/event<n>\\\"\\n", "app\u{1f}Option \\\"Device\\\" \\\"/dev/input/…\"\\n"),
+        ("kernel\u{1f}pin <n> of GPIO <n> is already requested", "kernel\u{1f}pin <n> of GPIO <n> is already requested"),
+        ("app\u{1f}cannot open /home/maren/Music/a.mp3", "app\u{1f}cannot open ~/Music/…"),
+        ("NetworkManager\u{1f}device (wlan<n>): Activation: starting connection 'Holt Net'", "NetworkManager\u{1f}device (wlan<n>): Activation: starting connection '[name removed]'"),
+    ] {
+        assert_eq!(stored_key(key, &c), stored);
+    }
+    // One that held a private word has a new key: its old answer is not found, and is asked for again.
+    assert_eq!(stored_key("app\u{1f}password=hunter<n> for anna<n>", &c), "app\u{1f}password=[removed]");
+    assert_eq!(stored_key("iwd\u{1f}Connected to HoltNet", &c), "iwd\u{1f}Connected to [name removed]", "the program's name says it is a network's");
+}
+
+#[test]
+fn different_messages_never_share_an_answer() {
+    let d = tempfile::tempdir().unwrap();
+    let rem = Remembered::open(d.path().join(FILE));
+    let c = maren();
+    // Two reasons are two messages.
+    let modem = |why: &str| format!("NetworkManager\u{1f}<warn> modem: failed to connect modem: '{why}'");
+    rem.keep(&[op(&modem("Serial command timed out"), "harmless", 100)], &c).unwrap();
+    assert!(rem.get(&modem("Serial command timed out"), &c).is_some());
+    assert!(rem.get(&modem("SIM PIN required"), &c).is_none());
+    // Which arguments a command had is not in the question, so an answer about one is no answer about another.
+    let sudo = |cmd: &str| format!("sudo\u{1f}maren : TTY=pts/<n> ; PWD=/ ; USER=root ; COMMAND=/usr/bin/{cmd}");
+    rem.keep(&[op(&sudo("rm -r /srv/x"), "harmless", 100)], &c).unwrap();
+    assert_eq!(rem.count(), 1, "not stored");
+    assert!(rem.get(&sudo("rm -r /srv/x"), &c).is_none() && rem.get(&sudo("rm -r /srv/y"), &c).is_none());
+    // A command without arguments is whole.
+    rem.keep(&[op(&sudo("sync"), "harmless", 100)], &c).unwrap();
+    assert!(rem.get(&sudo("sync"), &c).is_some() && rem.get(&sudo("true"), &c).is_none());
+}
+
+#[test]
+fn messages_that_look_the_same_without_their_private_parts_have_an_answer_each() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join(FILE);
+    let rem = Remembered::open(path.clone());
+    let c = maren();
+    // The path is cut to the end of the line, so why it failed is not in the scrubbed key.
+    let open = |why: &str| format!("okular\u{1f}Failed to open /home/maren/a b.pdf: {why}");
+    assert_eq!(stored_key(&open("Permission denied"), &c), stored_key(&open("Input/output error"), &c));
+    rem.keep(&[op(&open("Permission denied"), "harmless", 100)], &c).unwrap();
+    assert!(rem.get(&open("Permission denied"), &c).is_some());
+    assert!(rem.get(&open("Input/output error"), &c).is_none(), "an answer about one is no answer about the other");
+    rem.keep(&[op(&open("Input/output error"), "attention", 101)], &c).unwrap();
+    assert_eq!((rem.count(), rem.get(&open("Permission denied"), &c).unwrap().verdict, rem.get(&open("Input/output error"), &c).unwrap().verdict), (2, "harmless".into(), "attention".into()));
+    // After a restart too, and one can be forgotten without the other.
+    let again = Remembered::open(path.clone());
+    assert_eq!(again.get(&open("Input/output error"), &c).unwrap().verdict, "attention");
+    assert!(again.forget(&open("Permission denied"), &c).unwrap());
+    assert!(again.get(&open("Permission denied"), &c).is_none() && again.get(&open("Input/output error"), &c).is_some());
+    // The file holds neither the message nor a plain hash of it.
+    let text = std::fs::read_to_string(&path).unwrap();
+    use sha2::{Digest, Sha256};
+    let plain: String = Sha256::digest(open("Input/output error")).iter().take(8).map(|b| format!("{b:02x}")).collect();
+    assert!(!text.contains("a b.pdf") && !text.contains("Input/output") && !text.contains(&plain), "{text}");
+    // Another file has another salt, so the same message has another mark there.
+    let other = Remembered::open(d.path().join("other.json"));
+    other.keep(&[op(&open("Input/output error"), "attention", 101)], &c).unwrap();
+    let mark = |t: &str| serde_json::from_str::<serde_json::Value>(t).unwrap()["answers"][0]["mark"].as_str().unwrap().to_string();
+    assert_ne!(mark(&text), mark(&std::fs::read_to_string(d.path().join("other.json")).unwrap()));
+}
+
+#[test]
+fn the_result_of_a_failed_service_is_part_of_its_message() {
+    let c = maren();
+    let wait = |why: &str| format!("systemd\u{1f}NetworkManager-wait-online.service: Failed with result '{why}'.");
+    assert_eq!(stored_key(&wait("exit-code"), &c), wait("exit-code"));
+    assert_ne!(stored_key(&wait("exit-code"), &c), stored_key(&wait("timeout"), &c));
+}
+
+#[test]
+fn a_message_whose_changing_parts_are_all_that_differs_is_the_same_message() {
+    let d = tempfile::tempdir().unwrap();
+    let rem = Remembered::open(d.path().join(FILE));
+    let c = maren();
+    let key = |raw: &str| format!("app\u{1f}{}", crate::logs::normalize_for("app", raw));
+    rem.keep(&[op(&key("session token=kx12zz34 for pid 812 at 10:11:12 expired, code -5"), "harmless", 100)], &c).unwrap();
+    assert!(rem.get(&key("session token=x9y8z7w6 for pid 99 at 11:12:13 expired, code -5"), &c).is_some());
+    assert!(rem.get(&key("session token=x9y8z7w6 for pid 99 at 11:12:13 renewed, code -5"), &c).is_none());
+}
+
+#[test]
+fn an_answer_from_before_counts_only_when_its_message_held_nothing_private() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join(FILE);
+    let c = maren();
+    let plain = "kernel\u{1f}pin <n> of GPIO <n> is already requested";
+    let cut = "okular\u{1f}Failed to open /home/maren/a b.pdf: Permission denied";
+    let answer = |key: &str| serde_json::json!({"key": key, "verdict": "harmless", "what": "x", "impact": "x", "steps": [], "sure": "low", "askedS": 5});
+    std::fs::write(&path, serde_json::json!({"version": 1, "answers": [answer(&stored_key(plain, &c)), answer(&stored_key(cut, &c))]}).to_string()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let rem = Remembered::open(path);
+    assert!(rem.get(plain, &c).is_some(), "its key says all there was");
+    assert!(rem.get(cut, &c).is_none(), "what was cut may have been another reason: ask again");
+    // The new answer takes the place of the old one.
+    rem.keep(&[op(plain, "look", 6), op(cut, "look", 6)], &c).unwrap();
+    assert_eq!((rem.count(), rem.get(plain, &c).unwrap().verdict, rem.get(cut, &c).unwrap().verdict), (2, "look".into(), "look".into()));
+    assert!(rem.forget(plain, &c).unwrap() && rem.get(plain, &c).is_none());
+}
+
+#[test]
+fn a_message_that_could_not_be_read_has_no_answer() {
+    let d = tempfile::tempdir().unwrap();
+    let rem = Remembered::open(d.path().join(FILE));
+    let key = format!("app\u{1f}{}", crate::report::scrub::UNREADABLE);
+    rem.keep(&[op(&key, "harmless", 100)], &maren()).unwrap();
+    assert_eq!(rem.count(), 0);
+}
+
+#[test]
+fn an_answer_stored_for_a_line_without_its_arguments_is_not_used() {
+    // Such an answer may be in the file from before.
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join(FILE);
+    let c = maren();
+    let raw = "sudo\u{1f}maren : TTY=pts/<n> ; PWD=/ ; USER=root ; COMMAND=/usr/bin/rm x";
+    let doc = serde_json::json!({"version": 1, "answers": [{"key": stored_key(raw, &c), "verdict": "harmless", "what": "x", "impact": "x", "steps": [], "sure": "low", "askedS": 5}]});
+    std::fs::write(&path, doc.to_string()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(Remembered::open(path).get(raw, &c).is_none());
+}
+
+#[test]
 fn damaged_and_oversized_files() {
     let d = tempfile::tempdir().unwrap();
     let path = d.path().join(FILE);

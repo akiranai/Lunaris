@@ -1,5 +1,5 @@
-//! Wireless battery history (version 5, 6.3). For every accessory that reports a battery (a mouse, a
-//! keyboard), a compact charge log: a point when the level changed by 2 points or more, or every 30 minutes,
+//! Wireless battery history (version 5, 6.3). For every accessory that reports a percentage (a mouse, a
+//! headset, a phone; from any of the sources in `devbat`), a compact charge log: a point when the level changed by 2 points or more, or every 30 minutes,
 //! kept 90 days. From the log, pure functions find the charges (a rise of 20 points or more), the typical days
 //! per charge, and when the level will reach 10 per cent at the pace of the last days. Advice uses the
 //! projection once an evening (see `evening`); nothing here notifies or sounds.
@@ -9,6 +9,7 @@
 //! few thousand points a device, a handful of devices) and tolerates damage. A device that vanishes keeps its
 //! log until its points age out, but is never projected.
 
+use crate::sample::battery::{Battery, Kind};
 use crate::sample::Sample;
 use crate::worker::{self, Flight};
 use serde::{Deserialize, Serialize};
@@ -27,8 +28,9 @@ pub const CHARGE_RISE: u8 = 20;
 /// The level the projection aims at (the level at which the existing low-battery warning speaks too).
 pub const LOW_PCT: u8 = 10;
 const MAX_POINTS: usize = 6000;
-const MAX_DEVICES: usize = 8;
-const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_DEVICES: usize = 16;
+/// Above what the largest log can be (about 2.3 MB): a longer file is not read, and its history would be lost.
+const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// A device not seen for this long counts as gone: kept, not projected.
 pub const GONE_AFTER_S: i64 = 3600;
 /// Days per charge needs this many complete spans.
@@ -455,15 +457,37 @@ pub struct DeviceRow {
     /// Read within the last hour.
     pub present: bool,
     pub level: Option<u8>,
+    /// "Low", "Normal"...: all that a device without a percentage says.
+    pub level_word: Option<String>,
+    pub kind: Kind,
     pub charging: bool,
     pub last_seen: i64,
+    /// There is a log to draw. Not for a device with only a word, the computer itself or its emergency supply.
+    pub chart: bool,
 }
 
 pub fn rows(data: &Data, now_s: i64) -> Vec<DeviceRow> {
     data.devices
         .iter()
-        .map(|d| DeviceRow { key: d.key.clone(), label: if d.label.is_empty() { "Wireless device".into() } else { d.label.clone() }, present: now_s - d.last_seen <= GONE_AFTER_S, level: d.points.last().map(|p| p.1), charging: d.points.last().is_some_and(|p| p.2), last_seen: d.last_seen })
+        .map(|d| DeviceRow { key: d.key.clone(), label: if d.label.is_empty() { "Wireless device".into() } else { d.label.clone() }, present: now_s - d.last_seen <= GONE_AFTER_S, level: d.points.last().map(|p| p.1), level_word: None, kind: Kind::Other, charging: d.points.last().is_some_and(|p| p.2), last_seen: d.last_seen, chart: true })
         .collect()
+}
+
+/// Every battery there is now, in the order of `current`, then the devices that only have a log left.
+pub fn rows_now(data: &Data, current: &[Battery], now_s: i64) -> Vec<DeviceRow> {
+    let mut logged = rows(data, now_s);
+    let mut out: Vec<DeviceRow> = current
+        .iter()
+        .map(|b| {
+            let key = data.id_for(&b.name);
+            let log = logged.iter().position(|r| r.key == key).map(|i| logged.remove(i));
+            let last = if b.level_word.is_none() { log.as_ref().and_then(|r| r.level) } else { None };
+            DeviceRow { key, label: b.label.clone(), present: true, level: b.percent.or(last), level_word: b.level_word.clone(), kind: b.kind, charging: b.status == "Charging", last_seen: now_s, chart: log.is_some() }
+        })
+        .collect();
+    // What is left was not read this time, however recently it was.
+    out.extend(logged.into_iter().map(|r| DeviceRow { present: false, ..r }));
+    out
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -568,6 +592,14 @@ impl BatteryLog {
 
     pub fn rows(&self, now_s: i64) -> Vec<DeviceRow> {
         rows(&self.lock(), now_s)
+    }
+
+    /// See `rows_now`.
+    pub fn rows_now(&self, current: &[Battery], now_s: i64) -> Vec<DeviceRow> {
+        let mut g = self.lock();
+        // An id without the salt would be a plain hash of a hardware address.
+        g.ensure_salt();
+        rows_now(&g, current, now_s)
     }
 
     pub fn history(&self, key: &str, now_s: i64) -> Option<History> {

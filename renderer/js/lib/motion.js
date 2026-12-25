@@ -36,7 +36,7 @@ export function levelFor(value, limit) {
 }
 
 /** The logo's colour from the Overview headline's list: 'alarm' when an alert is at "not good", 'look' when anything is worth a look. */
-const SAFETY_KINDS = ['look_alert', 'look_drive', 'drive_verdict', 'drive_full', 'fan_stopped'];
+const SAFETY_KINDS = ['look_alert', 'look_drive', 'drive_verdict', 'file_errors', 'drive_full', 'fan_stopped'];
 
 export function logoState(items) {
   if (!Array.isArray(items) || items.length === 0) return 'calm';

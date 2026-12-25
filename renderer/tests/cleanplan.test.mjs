@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { selections, summarise, promptSentence, actionLabel, actionable, isGameRow, gameGroup, GAME_SHOWN } from '../js/lib/cleanplan.js';
+import { selections, summarise, promptSentence, actionLabel, actionable, isGameRow, gameGroup, GAME_SHOWN, carryOver, forgetDone, keptText, clickPackage, packageTicked, sayAndDetail, heldLine, resultHead, resultWhat } from '../js/lib/cleanplan.js';
 
 const item = (o) => ({ id: 'x', tier: 'leftover', size: 1000, upper_bound: false, details: [], prompts: 0, disabled_reason: null, ...o });
 const items = [
@@ -49,6 +49,49 @@ test('the log size is a ceiling and unknown sizes are not guessed', () => {
   assert.equal(u.free, 0);
 });
 
+test('what snapshots may hold is removed, not promised as free', () => {
+  const held = [item({ id: 'thumbnails', size: 2048, held: 'no' }), item({ id: 'pip', size: 4096, held: 'may' })];
+  const one = summarise(held, new Set(['thumbnails']), new Set());
+  assert.equal(actionLabel(one), 'Clean 1 item — free about 2.00 KB');
+  const both = summarise(held, new Set(['thumbnails', 'pip']), new Set());
+  assert.equal(actionLabel(both), 'Clean 2 items — remove about 6.00 KB');
+  const log = summarise([item({ id: 'journal', size: 4096, upper_bound: true, held: 'may' })], new Set(['journal']), new Set());
+  assert.equal(actionLabel(log), 'Clean 1 item — remove up to 4.00 KB');
+  assert.equal(heldLine(held[0]), '');
+  assert.equal(heldLine(held[1]), 'Your snapshots may still hold these files. If so, the space comes back as they are deleted.');
+  assert.equal(heldLine({ held: 'yes' }), 'Your snapshots still hold these files. The space comes back as they are deleted.');
+  assert.equal(heldLine({}), '');
+});
+
+test('a result is headed by what happened, not by "Done"', () => {
+  const r = (o) => ({ ok: true, skipped: false, freed: 0, held: 'no', trashed: 0, ...o });
+  const closed = r({ ok: false, skipped: true });
+  const failed = r({ ok: false });
+  assert.equal(resultHead([closed, failed]), 'Nothing was removed');
+  assert.equal(resultHead([closed]), 'Nothing was removed');
+  assert.equal(resultHead([r({ freed: 4096 }), r({ freed: 4096 })]), 'Freed 8.00 KB');
+  assert.equal(resultHead([r({ freed: 4096 }), closed]), 'Some of it was removed. Freed 4.00 KB');
+  assert.equal(resultHead([r({ ok: false, freed: 2048 })]), 'Some of it was removed. Freed 2.00 KB');
+  assert.equal(resultHead([r({ freed: 4096, held: 'may' })]), 'Removed 4.00 KB');
+  assert.equal(resultHead([r({ freed: 1024 }), r({ freed: 4096, held: 'yes' }), r({ trashed: 2048 })]), 'Freed 1.00 KB, removed 4.00 KB, moved 2.00 KB to the trash');
+  assert.equal(resultHead([r({ trashed: 2048 })]), 'Moved 2.00 KB to the trash');
+  assert.equal(resultHead([r({})]), 'Done');
+  assert.equal(resultHead([r({}), closed]), 'Not everything was cleaned');
+});
+
+test('each row of a result says its own part', () => {
+  const r = (o) => ({ ok: true, skipped: false, freed: 0, held: 'no', trashed: 0, ...o });
+  assert.equal(resultWhat(r({ freed: 4096 })), 'Freed 4.00 KB');
+  assert.equal(resultWhat(r({ freed: 4096, held: 'may' })), 'Removed 4.00 KB');
+  assert.equal(resultWhat(r({ trashed: 4096 })), 'Moved to the trash');
+  assert.equal(resultWhat(r({})), 'Done');
+  assert.equal(resultWhat(r({ ok: false, skipped: true })), 'Skipped');
+  assert.equal(resultWhat(r({ ok: false, skipped: true, freed: 4096 })), 'Partly done, freed 4.00 KB');
+  assert.equal(resultWhat(r({ ok: false, freed: 4096, held: 'yes' })), 'Partly done, removed 4.00 KB');
+  assert.equal(resultWhat(r({ ok: false, trashed: 4096 })), 'Partly done, moved 4.00 KB to the trash');
+  assert.equal(resultWhat(r({ ok: false })), 'Failed');
+});
+
 test('button label says how many items and how much', () => {
   assert.equal(actionLabel({ count: 1, free: 2048, upTo: 0 }), 'Clean 1 item — free about 2.00 KB');
   assert.equal(actionLabel({ count: 3, free: 0, upTo: 4096 }), 'Clean 3 items — free up to 4.00 KB');
@@ -95,4 +138,127 @@ test('an unknown size counts as nothing in the totals and a floor stays a floor'
   const grp = gameGroup([{ id: 'game:shader:1', size: null, tier: 'optional', disabled_reason: null }, { id: 'game:shader:2', size: 40, at_least: true, tier: 'optional', disabled_reason: null }], new Set());
   assert.equal(grp.total, 40);
   assert.equal(grp.atLeast, true);
+});
+
+test('packages that stay are said in one line, and nothing is said when there are none', () => {
+  assert.equal(keptText({ kept: [] }), '');
+  assert.equal(keptText({}), '', 'rows without such a list');
+  assert.equal(keptText({ kept: [{ name: 'a', reason: 'x' }] }), '1 package on the list is kept. The list says why.');
+  assert.equal(keptText({ kept: [{ name: 'a', reason: 'x' }, { name: 'b', reason: 'y' }] }), '2 packages on the list are kept. The list says why.');
+});
+
+// ---- the person's own ticks after the list is measured again ----
+
+const measured = (o = {}) => [
+  item({ id: 'pkg-cache', ticked_by_default: true }),
+  item({ id: 'thumbnails', ticked_by_default: true }),
+  item({ id: 'orphans', tier: 'choice', ticked_by_default: false, details: (o.pkgs ?? ['a', 'b']).map((name) => ({ name, size: 1 })) }),
+  item({ id: 'trash', tier: 'choice', ticked_by_default: false }),
+  item({ id: 'pip', tier: 'optional', ticked_by_default: false }),
+];
+const nobody = () => ({ own: new Map(), excluded: new Set() });
+
+test('the first list starts with what Lunaris suggests', () => {
+  const c = carryOver(null, nobody(), measured());
+  assert.deepEqual([...c.ticked], ['pkg-cache', 'thumbnails']);
+  assert.equal(c.excluded.size, 0);
+});
+
+test('unticked stays unticked and ticked stays ticked when the list is measured again', () => {
+  const own = new Map([['thumbnails', false], ['pip', true], ['trash', true], ['orphans', true], ['gone-row', true]]);
+  const c = carryOver(measured(), { own, excluded: new Set(['a']) }, measured());
+  assert.deepEqual([...c.ticked].sort(), ['orphans', 'pip', 'pkg-cache', 'trash']);
+  assert.deepEqual([...c.excluded], ['a'], 'an unticked package stays unticked');
+});
+
+test('a row that was not there before starts with what Lunaris suggests', () => {
+  const before = measured().filter((i) => i.id !== 'thumbnails');
+  assert.ok(carryOver(before, nobody(), measured()).ticked.has('thumbnails'));
+  assert.ok(!carryOver(before.filter((i) => i.id !== 'trash'), nobody(), measured()).ticked.has('trash'));
+});
+
+test('a package that is new on a list the person ticked starts unticked: nobody has said yes to it', () => {
+  const own = new Map([['orphans', true]]);
+  const c = carryOver(measured(), { own, excluded: new Set() }, measured({ pkgs: ['a', 'b', 'new-one'] }));
+  assert.ok(c.ticked.has('orphans'));
+  assert.deepEqual([...c.excluded], ['new-one']);
+  // Nothing of what was ticked is left: the row is not ticked any more.
+  const d = carryOver(measured(), { own, excluded: new Set() }, measured({ pkgs: ['new-one'] }));
+  assert.ok(!d.ticked.has('orphans'));
+  assert.equal(d.excluded.size, 0, 'ticking the row again means the whole list again');
+});
+
+test('a tick on the packages that was dropped does not come back with the next list', () => {
+  const start = { own: new Map([['orphans', true]]), excluded: new Set() };
+  // [a] was ticked; every package on the new list is another one.
+  const once = carryOver(measured({ pkgs: ['a'] }), start, measured({ pkgs: ['d'] }));
+  assert.ok(!once.ticked.has('orphans'));
+  assert.ok(!carryOver(measured({ pkgs: ['d'] }), once, measured({ pkgs: ['d'] })).ticked.has('orphans'));
+  // The list could not be read once, then came back with one more; or its row was missing once.
+  for (const gap of [measured({ pkgs: [] }), measured().filter((i) => i.id !== 'orphans')]) {
+    const lost = carryOver(measured({ pkgs: ['a'] }), start, gap);
+    const back = carryOver(gap, lost, measured({ pkgs: ['a', 'd'] }));
+    assert.ok(!back.ticked.has('orphans'));
+    assert.ok(!carryOver(measured({ pkgs: ['a', 'd'] }), back, measured({ pkgs: ['a', 'd'] })).ticked.has('orphans'));
+  }
+  assert.ok(start.own.has('orphans'), 'what was handed in is left as it was');
+});
+
+test('after a run with only some packages ticked, ticking the row means the whole list again', () => {
+  // b and c were left out, a is gone, and the yes was for that one time.
+  const c = carryOver(measured({ pkgs: ['a', 'b', 'c'] }), { own: new Map(), excluded: new Set(['b', 'c']) }, measured({ pkgs: ['b', 'c'] }));
+  assert.ok(!c.ticked.has('orphans'));
+  assert.equal(c.excluded.size, 0);
+  assert.deepEqual(selections(measured({ pkgs: ['b', 'c'] }), new Set(['orphans']), c.excluded), [{ id: 'orphans', exclude: [] }]);
+});
+
+test('emptying the trash is one yes for one time: it does not stay ticked for what lands there next', () => {
+  const own = new Map([['trash', true], ['orphans', true], ['pip', true], ['thumbnails', false]]);
+  const left = forgetDone(measured(), own, [{ id: 'trash', ok: true }, { id: 'orphans', ok: false, skipped: true }, { id: 'pip', ok: true }]);
+  assert.deepEqual([...left], [['orphans', true], ['pip', true], ['thumbnails', false]], 'what did not run keeps its tick');
+});
+
+const pkgs = { id: 'orphans', details: [{ name: 'a' }, { name: 'b' }, { name: 'c' }] };
+const shown = (ticked, excluded) => pkgs.details.map((d) => d.name).filter((n) => packageTicked(pkgs, ticked, excluded, n));
+
+test('no package looks ticked while its row is not', () => {
+  assert.deepEqual(shown(new Set(), new Set()), []);
+  assert.deepEqual(shown(new Set(['orphans']), new Set(['b'])), ['a', 'c']);
+});
+
+test('ticking one package in an unticked row ticks that one only', () => {
+  const r = clickPackage(pkgs, new Set(['thumbnails']), new Set(), 'b', true);
+  assert.deepEqual([...r.ticked].sort(), ['orphans', 'thumbnails']);
+  assert.deepEqual(shown(r.ticked, r.excluded), ['b']);
+  const two = clickPackage(pkgs, r.ticked, r.excluded, 'c', true);
+  assert.deepEqual(shown(two.ticked, two.excluded), ['b', 'c']);
+});
+
+test('unticking the last package unticks the row, and the row then stands for the whole list again', () => {
+  const one = clickPackage(pkgs, new Set(['orphans']), new Set(['a', 'b']), 'c', false);
+  assert.equal(one.ticked.has('orphans'), false);
+  assert.equal(one.excluded.size, 0);
+  const some = clickPackage(pkgs, new Set(['orphans']), new Set(), 'c', false);
+  assert.deepEqual(shown(some.ticked, some.excluded), ['a', 'b']);
+});
+
+test('the technical line of a result stands apart from what is said', () => {
+  assert.deepEqual(sayAndDetail('Done.'), ['Done.', '']);
+  assert.deepEqual(sayAndDetail('Another program needs one of these, so nothing was removed.\nremoving a breaks dependency'), ['Another program needs one of these, so nothing was removed.', 'removing a breaks dependency']);
+});
+
+test('what goes to the trash is not promised as free space', () => {
+  const proton = (id, size) => ({ id, tier: 'optional', size, prompts: 0, details: [], to_trash: true });
+  const items = [proton('game:proton:1', 600 * 1024 ** 2), proton('game:proton:2', 322 * 1024 ** 2), { id: 'cache', tier: 'safe', size: 1024 ** 3, prompts: 0, details: [] }];
+  const label = (...ids) => actionLabel(summarise(items, new Set(ids), new Set()));
+  assert.equal(label('game:proton:1', 'game:proton:2'), 'Clean 2 items — move 922 MB to the trash');
+  assert.equal(label('game:proton:1', 'game:proton:2', 'cache'), 'Clean 3 items — free about 1.00 GB, move 922 MB to the trash');
+  items[0].at_least = true;
+  assert.equal(label('game:proton:1', 'cache'), 'Clean 2 items — free about 1.00 GB, move at least 600 MB to the trash');
+});
+
+test('snapshots that could not be asked about are not known to hold nothing', () => {
+  const it = { id: 'cache', tier: 'safe', size: 1024 ** 3, prompts: 0, details: [], held: 'unknown' };
+  assert.equal(heldLine(it), 'Not known: whether your snapshots still hold these files. If so, the space comes back as they are deleted.');
+  assert.equal(actionLabel(summarise([it], new Set(['cache']), new Set())), 'Clean 1 item — remove about 1.00 GB');
 });

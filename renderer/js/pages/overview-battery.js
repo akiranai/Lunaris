@@ -1,11 +1,13 @@
-// "Battery history": opened by clicking the battery tile on the Overview, or from the History page. The charge
-// line of the last 30 days for one wireless device (a chooser when there are several), how many days a charge
-// lasts, and when it should reach 10% - in words that say "about", and say nothing when the log is thin.
+// "Device batteries": opened by clicking the battery tile on the Overview, or from the History page. Every device
+// with its level to choose from; for the chosen one the charge line of the last 30 days, how many days a charge
+// lasts, and when it should reach 10% - in words that say "about", and say nothing when the log is thin. Under it
+// the devices that are connected but do not tell their level.
 // Read-only. Device names come from the system and go in with textContent only. It asks when it opens, when
 // another device is chosen, and once a minute while it is open and the window shows.
 import { call } from '../api.js';
 import { everyWhileShown } from '../lib/visibility.js';
-import { NO_DEVICES, HOW, deviceLine, perChargeText, projectionText, chargeLines, chartModel, shortDate } from '../lib/batterymodel.js';
+import { NO_DEVICES, HOW, batteryName, chargeLines, chartModel, deviceLine, isLow, levelText, noChartText, perChargeText, pickDevice, projectionText, shortDate, sortBatteries } from '../lib/batterymodel.js';
+import { drawUnlisted, unlistedBox } from '../lib/batteryrows.js';
 
 const NS = 'http://www.w3.org/2000/svg';
 const REFRESH_MS = 60_000;
@@ -31,12 +33,12 @@ export function closeBatteryDialog() {
   open?.dlg.close();
 }
 
-/** `key`: the device to show first (the first one when missing or unknown). */
+/** `key`: the device to show first (the one that needs attention most when missing or unknown). */
 export function openBatteryDialog(key = null) {
   if (open) return;
   const dlg = h('dialog', 'dialog bat-dialog');
   dlg.setAttribute('aria-labelledby', 'bat-title');
-  const title = h('h2', null, 'Battery history');
+  const title = h('h2', null, 'Device batteries');
   title.id = 'bat-title';
   const chooser = h('div', 'chip-row bat-chooser');
   const line = h('p', 'bat-line');
@@ -46,29 +48,40 @@ export function openBatteryDialog(key = null) {
   const chargesHead = h('p', 'muted bat-charges-head');
   const chargesList = h('ul', 'bat-charges');
   const how = h('p', 'muted bat-how', HOW);
+  const unlisted = unlistedBox();
   const foot = h('div', 'dialog-foot');
   const closeBtn = h('button', 'btn', 'Close');
   closeBtn.type = 'button';
   foot.append(closeBtn);
-  dlg.append(title, chooser, line, box, per, proj, chargesHead, chargesList, how, foot);
+  dlg.append(title, chooser, line, box, per, proj, chargesHead, chargesList, how, unlisted, foot);
 
-  const st = { rows: [], key, hist: null, chooserKey: '', chartKey: '', busy: false, alive: true };
+  const st = { rows: [], key, hist: null, chooserKey: '', picks: [], chartKey: '', busy: false, alive: true };
 
   function drawChooser() {
-    // Rebuilt only when the list of devices or the pick changed.
-    const k = JSON.stringify([st.key, st.rows.map((r) => [r.key, r.label])]);
-    if (k === st.chooserKey) return;
-    st.chooserKey = k;
-    chooser.replaceChildren();
-    chooser.hidden = st.rows.length < 2;
-    if (chooser.hidden) return;
-    for (const r of st.rows) {
-      const b = h('button', `pick${r.key === st.key ? ' on' : ''}`, r.label);
-      b.type = 'button';
-      b.setAttribute('aria-pressed', String(r.key === st.key));
-      b.addEventListener('click', () => { st.key = r.key; st.hist = null; load(); });
-      chooser.append(b);
+    // The buttons are rebuilt only when the list of devices changed, so the one with the focus keeps it.
+    const k = JSON.stringify(st.rows.map((r) => r.key));
+    if (k !== st.chooserKey) {
+      st.chooserKey = k;
+      st.picks = st.rows.map((r) => {
+        const b = h('button', 'pick');
+        const level = h('span', 'bat-pick-level');
+        const name = document.createTextNode('');
+        b.type = 'button';
+        b.append(name, level);
+        b.addEventListener('click', () => { st.key = r.key; st.hist = null; load(); });
+        return { b, name, level };
+      });
+      chooser.replaceChildren(...st.picks.map((p) => p.b));
+      chooser.hidden = st.rows.length < 2;
     }
+    st.rows.forEach((r, i) => {
+      const { b, name, level } = st.picks[i];
+      setText(name, batteryName(r));
+      setText(level, r.present ? levelText(r) : 'not seen lately');
+      level.classList.toggle('is-low', r.present && isLow(r));
+      b.classList.toggle('on', r.key === st.key);
+      b.setAttribute('aria-pressed', String(r.key === st.key));
+    });
   }
 
   function drawChart(hist) {
@@ -96,17 +109,22 @@ export function openBatteryDialog(key = null) {
 
   function draw() {
     const hist = st.hist;
+    const row = st.rows.find((r) => r.key === st.key);
     drawChooser();
+    how.hidden = !hist;
+    box.hidden = !hist;
     if (!hist) {
-      setText(line, st.rows.length ? 'Reading the log…' : NO_DEVICES);
+      const none = row && noChartText(row);
+      setText(line, !row ? NO_DEVICES : none ? deviceLine(row) : 'Reading the log…');
+      setText(per, none ?? '');
       box.replaceChildren();
-      for (const n of [per, proj, chargesHead]) setText(n, '');
+      for (const n of [proj, chargesHead]) setText(n, '');
       chargesList.replaceChildren();
       st.chartKey = '';
       return;
     }
     const now = Math.floor(Date.now() / 1000);
-    setText(line, deviceLine(hist.row));
+    setText(line, deviceLine(row ?? hist.row));
     drawChart(hist);
     setText(per, perChargeText(hist));
     setText(proj, projectionText(hist, now));
@@ -119,11 +137,12 @@ export function openBatteryDialog(key = null) {
     if (st.busy) return;
     st.busy = true;
     try {
-      const rows = await call('battery_devices');
+      const [rows, silent] = await Promise.all([call('battery_devices'), call('battery_unlisted').catch(() => [])]);
       if (!st.alive) return;
-      st.rows = Array.isArray(rows) ? rows : [];
-      if (!st.rows.some((r) => r.key === st.key)) st.key = st.rows.find((r) => r.present)?.key ?? st.rows[0]?.key ?? null;
-      st.hist = st.key ? await call('battery_history', { key: st.key }) : null;
+      st.rows = sortBatteries(Array.isArray(rows) ? rows : []);
+      drawUnlisted(unlisted, silent);
+      st.key = pickDevice(st.rows, st.key);
+      st.hist = st.rows.some((r) => r.key === st.key && r.chart) ? await call('battery_history', { key: st.key }) : null;
     } catch (e) {
       console.error(e);
       st.hist = null;

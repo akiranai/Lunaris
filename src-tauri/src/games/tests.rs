@@ -854,3 +854,137 @@ fn the_panel_never_shows_off_while_a_marked_file_is_active() {
     assert!(again.recording("steam:777"));
     assert_eq!(again.active_mode("steam:777"), Some(2));
 }
+
+// ---- games started through one launcher shortcut ----
+
+/// Every game a non-Steam shortcut starts carries the shortcut's own number (2147483648 and above).
+const SHORTCUT: &str = "steam_app_3000000000";
+
+fn at_pid(title: &str, pid: i64) -> Window {
+    Window { class: SHORTCUT.into(), title: title.into(), fullscreen: 2, pid: Some(pid) }
+}
+
+#[test]
+fn a_launcher_is_never_a_game() {
+    for title in ["Battle.net", "Battle.net Login", "EA app", "Ubisoft Connect", "Epic Games Launcher", "GOG GALAXY 2.0", "Rockstar Games Launcher", "Riot Client", "HoYoPlay"] {
+        assert_eq!(recognise(&at_pid(title, 9), &[]), None, "{title}");
+        assert_eq!(recognise(&win("steam_proton", title, 2), &[]), None, "{title}");
+        assert_eq!(recognise(&win("x", title, 2), &[known(title, &[])]), None, "{title}: even when the Apps page lists it as a game");
+    }
+    assert!(recognise(&at_pid("Example Quest", 9), &[]).is_some(), "a real fullscreen game still counts");
+    assert!(recognise(&at_pid("", 9), &[]).is_some());
+}
+
+#[test]
+fn two_games_of_one_shortcut_are_two_games_and_a_changing_title_is_one() {
+    let g = |title: &str, pid| recognise(&at_pid(title, pid), &[]);
+    let mut t = Tracker::default();
+    assert!(t.observe(T0, g("Example Quest", 9)).is_none());
+    // Menus, levels and a frame counter in the title: the same process, the same session.
+    for (i, title) in ["Example Quest - Level 3", "Example Quest - 60 fps", "Main menu"].iter().enumerate() {
+        assert!(t.observe(T0 + 200 * (i as i64 + 1), g(title, 9)).is_none(), "{title}");
+    }
+    // It restarts itself (a new process, the same title): still the same session.
+    assert!(t.observe(T0 + 700, g("Example Quest", 10)).is_none());
+    let first = t.observe(T0 + 760, g("Example Racer", 11)).expect("another game ends the first session");
+    assert_eq!((first.key.as_str(), first.name.as_str(), first.duration_s), ("title:example-quest", "Example Quest", 700));
+}
+
+#[test]
+fn a_shortcut_number_is_not_a_steam_app_id() {
+    use super::appid::id_in;
+    assert_eq!(id_in(b"SteamAppId=3000000000\0", b""), None);
+    assert_eq!(id_in(b"", b"reaper\0AppId=3000000000\0"), None);
+    assert_eq!(id_in(b"SteamAppId=777\0", b""), Some("777".into()));
+    assert_eq!(summary::game_key(SHORTCUT, "Example Quest"), "title:example-quest");
+    assert_eq!(summary::game_key("steam_app_0", "Example Quest"), "title:example-quest");
+}
+
+#[test]
+fn sessions_saved_under_a_shortcut_number_keep_their_names_and_hours_apart() {
+    let line = |key: &str, name: &str, start_s: i64| summary::Line { key: key.into(), name: name.into(), start_s, duration_s: 3600, ..Default::default() };
+    let old = "steam:3000000000";
+    let lines = vec![line(old, "Battle.net", T0), line(old, "Example Quest", T0 + 1), line(old, "Example Racer", T0 + 2), line("title:example-quest", "Example Quest - 144 FPS", T0 + 3)];
+    let rows = summary::list_games(&lines, T0 + 10_000);
+    let got: Vec<(&str, &str, u32)> = rows.iter().map(|r| (r.key.as_str(), r.name.as_str(), r.sessions)).collect();
+    assert_eq!(got, [("title:example-quest", "Example Quest - 144 FPS", 2), ("title:example-racer", "Example Racer", 1), ("title:battle-net", "Battle.net", 1)]);
+    assert_eq!(summary::sessions_of(&lines, "title:example-racer").len(), 1);
+    assert!(!summary::sessions_of(&lines, old).is_empty(), "an old link still opens a game");
+    // What was filed under the shared number (overlay choice, program) belongs to no one game.
+    assert_eq!(summary::stored_keys(&lines, "title:example-racer"), ["title:example-racer"]);
+    assert_eq!(summary::stored_keys(&lines, "title:example-quest"), ["title:example-quest"]);
+    // A shortcut that only ever started one game keeps what was filed for it.
+    let one = vec![line(old, "Example Quest", T0)];
+    assert_eq!(summary::stored_keys(&one, "title:example-quest"), [old, "title:example-quest"]);
+}
+
+#[test]
+fn a_frame_counter_in_a_title_is_not_part_of_the_name() {
+    for t in ["Example Racer - 60 fps", "Example Racer | 144 FPS", "Example Racer (59.9 FPS)", "Example Racer 60fps", "Example Racer - FPS: 60"] {
+        assert_eq!(summary::title_base(t), "example-racer", "{t}");
+    }
+    assert_eq!(summary::title_base("Portal 2 - 60 fps"), "portal-2");
+    assert_eq!(summary::title_base("Pure FPS"), "pure-fps");
+}
+
+#[test]
+fn a_launcher_window_of_any_title_is_known_by_its_program() {
+    let d = tempfile::tempdir().unwrap();
+    proc_of(d.path(), 4003, "/usr/lib/wine/wine64-preloader", b"C:\\x\\Battle.net.exe\0", b"");
+    let json = r#"[{"class":"steam_app_3000000000","title":"Friends","fullscreen":2,"workspace":{"id":3},"pid":4003}]"#;
+    let (_o, g) = overlay_rig(&d, vec![out(json)]);
+    g.tick(T0);
+    g.wait_idle();
+    assert!(!g.is_open(), "no session, so nothing is held back");
+}
+
+#[test]
+fn a_shortcut_game_with_no_title_yet_takes_the_first_one_that_appears() {
+    let g = |title: &str, pid| recognise(&at_pid(title, pid), &[]);
+    let mut t = Tracker::default();
+    t.observe(T0, g("", 9));
+    t.observe(T0 + 60, g("Example Quest", 9));
+    t.observe(T0 + 400, g("", 9));
+    let r = t.observe(T0 + 1000, None).expect("closed");
+    assert_eq!((r.key.as_str(), r.name.as_str()), ("title:example-quest", "Example Quest"));
+}
+
+#[test]
+fn a_game_with_no_title_at_all_is_named_by_its_program_and_never_merged_for_having_none() {
+    let g = |pid| recognise(&at_pid("", pid), &[]);
+    let mut t = Tracker::default();
+    t.observe(T0, g(9));
+    t.set_program(&format!("{SHORTCUT}#9"), &appid::Program::Name("wine-Quest".into()));
+    let first = t.observe(T0 + 400, g(10)).or_else(|| t.observe(T0 + 500, None));
+    assert!(first.is_none(), "one look apart: too short to keep");
+    let mut t = Tracker::default();
+    t.observe(T0, g(9));
+    t.set_program(&format!("{SHORTCUT}#9"), &appid::Program::Name("wine-Quest".into()));
+    t.observe(T0 + 600, g(9));
+    let a = t.observe(T0 + 610, g(10)).expect("another process, neither with a name: another game");
+    assert_eq!((a.key.as_str(), a.name.as_str()), ("title:quest", "Quest"));
+    t.observe(T0 + 1200, g(10));
+    let b = t.observe(T0 + 2000, None).expect("closed");
+    assert_eq!((b.key.as_str(), b.name.as_str()), (format!("title:unnamed-{}", T0 + 610).as_str(), "Unnamed game"));
+    // Two such sessions stay two entries.
+    let c = Record { key: format!("title:unnamed-{}", T0 + 9000), start_s: T0 + 9000, ..b.clone() };
+    let lines = vec![summary::line_of(&b), summary::line_of(&c)];
+    assert_eq!(summary::list_games(&lines, T0 + 10_000).len(), 2);
+}
+
+#[test]
+fn without_a_process_number_two_games_in_a_row_are_two_sessions() {
+    let g = |title: &str| recognise(&Window { pid: None, ..at_pid(title, 9) }, &[]);
+    let mut t = Tracker::default();
+    t.observe(T0, g("Example Quest"));
+    t.observe(T0 + 600, g("Example Quest"));
+    let a = t.observe(T0 + 610, g("Example Racer")).expect("another game");
+    assert_eq!(a.name, "Example Quest");
+}
+
+#[test]
+fn a_launcher_saved_under_the_number_does_not_make_it_shared() {
+    let line = |name: &str, start_s: i64| summary::Line { key: "steam:3000000000".into(), name: name.into(), start_s, duration_s: 3600, ..Default::default() };
+    let lines = vec![line("Battle.net", T0), line("Example Quest", T0 + 1)];
+    assert_eq!(summary::stored_keys(&lines, "title:example-quest"), ["steam:3000000000", "title:example-quest"]);
+}

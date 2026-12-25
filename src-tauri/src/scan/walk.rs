@@ -42,7 +42,7 @@ const PARALLEL_DEPTH: usize = 3;
 const PROGRESS_EVERY: u64 = 512;
 
 fn blank(name: OsString, kind: NodeKind) -> Node {
-    Node { name, kind, size: 0, files: 0, mtime_s: 0, unreadable: false, snapshot_stub: false, children: Vec::new() }
+    Node { name, kind, size: 0, files: 0, mtime_s: 0, unreadable: false, snapshot_stub: false, models: false, children: Vec::new() }
 }
 
 fn kind_of(ft: fs::FileType) -> NodeKind {
@@ -84,7 +84,8 @@ impl Ctx<'_> {
         }
     }
 
-    fn scan_entry(&self, path: &Path, name: OsString, depth: usize) -> Node {
+    /// `store`: inside a store of AI models, where every file counts as one.
+    fn scan_entry(&self, path: &Path, name: OsString, depth: usize, store: bool) -> Node {
         let md = match fs::symlink_metadata(path) {
             Ok(m) => m,
             Err(_) => {
@@ -96,6 +97,7 @@ impl Ctx<'_> {
         let kind = kind_of(md.file_type());
         let mut node = blank(name, kind);
         node.mtime_s = md.mtime();
+        node.models = store;
         let own = md.blocks() * 512;
         if kind == NodeKind::Dir {
             node.size = own;
@@ -107,13 +109,19 @@ impl Ctx<'_> {
             if self.opts.skip_mounts.iter().any(|m| m == path) || (self.opts.same_device_only && md.dev() != self.root_dev) {
                 return node;
             }
-            self.scan_dir(path, &mut node, depth);
+            self.scan_dir(path, &mut node, depth, store);
         } else {
             node.files = 1;
+            node.models |= match kind {
+                NodeKind::File => super::models::is_model_file(path, super::models::size_of(&md)),
+                NodeKind::Symlink => super::models::model_at(path) == super::models::Models::Some,
+                _ => false,
+            };
             let counted = md.nlink() <= 1 || self.seen.lock().unwrap().insert((md.dev(), md.ino()));
             if counted {
                 node.size = own;
-                if kind == NodeKind::File {
+                // An AI model file is never on a list of things to remove.
+                if kind == NodeKind::File && !node.models {
                     if let Some(big) = &self.opts.big {
                         big.offer(path, own, md.mtime(), md.atime());
                     }
@@ -127,7 +135,7 @@ impl Ctx<'_> {
     }
 
     /// Fills `node.children`, `size`, `files` for the directory at `path`.
-    fn scan_dir(&self, path: &Path, node: &mut Node, depth: usize) {
+    fn scan_dir(&self, path: &Path, node: &mut Node, depth: usize, store: bool) {
         let rd = match fs::read_dir(path) {
             Ok(r) => r,
             Err(_) => {
@@ -140,11 +148,13 @@ impl Ctx<'_> {
         if partial {
             node.unreadable = true;
         }
+        let store = store || (names.iter().any(|n| n == "blobs") && super::models::is_store(path));
+        node.models |= store;
         let one = |n: &OsString| -> Option<Node> {
             if self.cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            Some(self.scan_entry(&path.join(n), n.clone(), depth + 1))
+            Some(self.scan_entry(&path.join(n), n.clone(), depth + 1, store))
         };
         let kids: Vec<Node> = if depth < PARALLEL_DEPTH {
             names.par_iter().filter_map(one).collect()
@@ -154,6 +164,7 @@ impl Ctx<'_> {
         for k in &kids {
             node.size += k.size;
             node.files += k.files;
+            node.models |= k.models;
         }
         node.children = kids;
     }
@@ -244,7 +255,7 @@ fn scan_inner(
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            let node = ctx.scan_entry(&opts.root.join(n), n.clone(), 1);
+            let node = ctx.scan_entry(&opts.root.join(n), n.clone(), 1, false);
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }

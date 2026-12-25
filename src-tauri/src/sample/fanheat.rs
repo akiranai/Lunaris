@@ -26,11 +26,21 @@ fn words(label: &str) -> Vec<String> {
     label.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
 }
 
+/// The fan's name says that it is a graphics card's.
+pub fn is_graphics(label: &str) -> bool {
+    words(label).iter().any(|w| ["gpu", "vga", "video"].contains(&w.as_str()))
+}
+
+/// The fan's name says that it cools the processor.
+pub fn is_processor(label: &str) -> bool {
+    words(label).iter().any(|w| ["cpu", "pump", "aio", "processor"].contains(&w.as_str()))
+}
+
 /// Pure. None when the part the name points to has no temperature (nothing is guessed instead).
 pub fn pair(label: &str, t: &Temps) -> Option<Follows> {
     let w = words(label);
     let has = |names: &[&str]| w.iter().any(|x| names.contains(&x.as_str()));
-    if has(&["cpu", "pump", "aio", "processor"]) {
+    if is_processor(label) {
         return t.cpu.map(|c| Follows { kind: "processor", name: "the processor".into(), temp_c: c });
     }
     if has(&["gpu"]) {
@@ -84,6 +94,7 @@ mod tests {
     fn graphics_names_go_with_the_graphics_card() {
         let f = pair("GPU Fan", &temps()).unwrap();
         assert_eq!((f.kind, f.name.as_str(), f.temp_c), ("graphics", "Example Card", 55.0));
+        assert!(is_graphics("gpu_fan") && is_graphics("Video Fan") && !is_graphics("Fan 1") && !is_graphics("CPU Fan"));
     }
 
     #[test]

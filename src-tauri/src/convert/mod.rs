@@ -24,7 +24,8 @@ mod testsupport;
 use crate::actionlog::{self, ActionEntry};
 use crate::dupes::FolderDialog;
 use crate::health::udisks;
-use crate::mounting::{is_allowed_mount, Block, Detailed, Kind, Mounting};
+use crate::mounting::system::real_drives;
+use crate::mounting::{is_allowed_mount, is_core_mount, Block, Detailed, Kind, Mounting, SystemUse};
 use crate::paths::{tilde, Paths};
 use crate::trashcan::{Env as TrashEnv, Tree, Trasher, Trashcan};
 use engine::{Ctl, Progress};
@@ -93,13 +94,15 @@ struct Fresh {
     mount: Option<PathBuf>,
     device: String,
     block: Option<Block>,
+    /// The whole drive the partition is on, as the service lists it (the block itself when there is no partition table).
+    disk: Option<Block>,
     kind: Option<Kind>,
     id: String,
 }
 
 impl Fresh {
     fn of(conn: Connection) -> Fresh {
-        Fresh { conn, mount: None, device: String::new(), block: None, kind: None, id: String::new() }
+        Fresh { conn, mount: None, device: String::new(), block: None, disk: None, kind: None, id: String::new() }
     }
 }
 
@@ -239,20 +242,35 @@ impl Convert {
         let Some(list) = self.mounting.detailed() else { return Fresh::of(Connection::Unknown) };
         let blocks: Vec<Block> = list.iter().map(|d| d.block.clone()).collect();
         let id = job.current_identity();
-        match locate(&id, &blocks, &self.salt) {
+        let post = job.state_is_after_reformat();
+        let found = locate(&id, &blocks, &self.salt);
+        if let Located::Same(b) = found {
+            self.learn(job, b);
+        }
+        // The old filesystem is still somewhere: what Lunaris took for the erased drive may be another one.
+        if post && blocks.iter().any(|b| b.has_filesystem && b.uuid == job.source.uuid) {
+            return Fresh::of(Connection::Different { why: "A drive with the old id of this job is connected, so Lunaris cannot be sure which drive was erased. Disconnect the one you do not mean, then try again.".into() });
+        }
+        let disk_of = |b: &Block| b.drives.first().filter(|_| b.direct).and_then(|n| blocks.iter().find(|o| o.device.strip_prefix("/dev/") == Some(n.as_str()))).cloned();
+        match found {
             Located::Absent => Fresh::of(Connection::NotConnected),
             Located::Mismatch(why) => Fresh::of(Connection::Different { why }),
+            Located::Unsure if job.state == State::AwaitingReformat => Fresh::of(Connection::Different { why: reformat::UNSURE.into() }),
+            Located::Unsure => Fresh::of(Connection::Different { why: "Lunaris cannot tell whether this is the drive you chose. If yours is not connected, connect it.".into() }),
             Located::Changed(b) => {
                 if job.state == State::AwaitingReformat {
-                    Fresh { conn: Connection::Connected { mounted: false, read_only: false }, mount: None, device: b.device.clone(), block: Some(b.clone()), kind: None, id: String::new() }
+                    Fresh { conn: Connection::Connected { mounted: false, read_only: false }, mount: None, device: b.device.clone(), block: Some(b.clone()), disk: disk_of(b), kind: None, id: String::new() }
                 } else {
                     Fresh::of(Connection::Different { why: "The drive's format or id is not what it was when you chose it.".into() })
                 }
             }
             Located::Same(b) => {
                 let d = list.iter().find(|d| d.block.path == b.path);
+                // (After the erase the job's own new filesystem may be in the system's table: only files are written then.)
+                if let Some(d) = d.filter(|d| d.on_root_drive && !post) {
+                    return Fresh::of(Connection::Different { why: if d.system_known { "The running system uses this drive now." } else { "Lunaris cannot tell whether the running system uses this drive." }.into() });
+                }
                 let kind = d.and_then(|d| d.kind);
-                let post = job.state_is_after_reformat();
                 let mount = d.and_then(|d| self.usable_mount(d, post));
                 if d.is_some_and(|d| !d.block.mount_points.is_empty() && mount.is_none()) {
                     return Fresh::of(Connection::Different { why: "The drive is mounted in a place Lunaris does not use (or as part of the system). Unmount it, or let Lunaris open it.".into() });
@@ -263,10 +281,22 @@ impl Convert {
                     mount,
                     device: b.device.clone(),
                     block: Some(b.clone()),
+                    disk: disk_of(b),
                     kind,
                     id: d.map(|d| d.id.clone()).unwrap_or_default(),
                 }
             }
+        }
+    }
+
+    /// Keeps what a look adds to what is known about the job's drive (see `ident::learn`); saved only when it is new.
+    fn learn(&self, job: &Job, same: &Block) {
+        let mut st = self.st();
+        let Some(j) = st.job.as_mut().filter(|j| j.id == job.id) else { return };
+        let before = j.source.clone();
+        ident::learn(&mut j.source, same, &self.salt);
+        if j.source != before {
+            self.save(&mut st);
         }
     }
 
@@ -281,12 +311,14 @@ impl Convert {
     }
 
     /// The folder a drive is mounted at that Lunaris may use: for the Windows-format drive only the places the
-    /// mounting rules allow; for the new filesystem also a mount the system made (the owner may have listed it).
+    /// mounting rules allow; for the new filesystem also a mount the system made (the owner may have listed it), but
+    /// never as one of the folders that are the system.
     fn usable_mount(&self, d: &Detailed, post_reformat: bool) -> Option<PathBuf> {
         let any = self.test_any(d.kind);
         let ok = match d.kind {
             Some(Kind::Unmount) => true,
             Some(Kind::Startup | Kind::BySystem) => post_reformat || any,
+            Some(Kind::System) => post_reformat && !d.block.mount_points.iter().any(|m| is_core_mount(m)),
             _ => false,
         };
         if !ok {
@@ -319,7 +351,7 @@ impl Convert {
             return Candidates { rows: Vec::new(), note: NO_SERVICE.into(), job_waiting, past: store::past_views(&self.paths), past_notice: store::past_notice(&self.paths) };
         };
         let mut rows = Vec::new();
-        let mut hidden = 0;
+        let (mut hidden, mut reasons) = (0, Vec::new());
         for d in list.iter().filter(|d| eligible_fs(&d.block.fs_type) && d.block.has_filesystem) {
             match self.why_not(d) {
                 None => rows.push(Candidate {
@@ -330,7 +362,12 @@ impl Convert {
                     size_bytes: d.block.size_bytes,
                     mounted: !d.block.mount_points.is_empty(),
                 }),
-                Some(_) => hidden += 1,
+                Some(why) => {
+                    hidden += 1;
+                    if !reasons.contains(&why) {
+                        reasons.push(why);
+                    }
+                }
             }
         }
         for r in &mut rows {
@@ -338,26 +375,40 @@ impl Convert {
                 r.title = format!("{} partition", r.fs.to_uppercase());
             }
         }
-        let note = if rows.is_empty() {
-            "No Windows-format partition (NTFS, exFAT or FAT32) is available. Drives that hold the running system, are encrypted, or are mounted by the system at start-up are never offered.".to_string()
-        } else if hidden > 0 {
-            format!("{hidden} more Windows-format {} not offered: {} the running system\u{2019}s drive, encrypted, or mounted by the system at start-up.", if hidden == 1 { "partition is" } else { "partitions are" }, if hidden == 1 { "it is" } else { "they are" })
-        } else {
-            String::new()
-        };
+        let mut note = if rows.is_empty() { "No Windows-format partition (NTFS, exFAT or FAT32) that Lunaris can convert is connected.".to_string() } else { String::new() };
+        if hidden > 0 {
+            note = format!("{note} {hidden} {}Windows-format {} not offered: {}.", if rows.is_empty() { "" } else { "more " }, if hidden == 1 { "partition is" } else { "partitions are" }, reasons.join("; ")).trim().to_string();
+        }
         Candidates { rows, note, job_waiting, past: store::past_views(&self.paths), past_notice: store::past_notice(&self.paths) }
     }
 
+    /// Why a partition cannot be converted, in words that end "it is ...".
     fn why_not(&self, d: &Detailed) -> Option<&'static str> {
         let b = &d.block;
-        if !matches!(d.kind, Some(Kind::Mount | Kind::Unmount)) {
-            return Some("not offered by the mounting rules");
+        if d.on_root_drive {
+            return Some(if d.system_known { "on a drive the running system uses" } else { "on a drive Lunaris cannot tell from the running system\u{2019}s" });
         }
-        if d.on_root_drive || !d.fstab_readable {
-            return Some("system drive");
+        if b.crypto_backing.is_some() || b.usage == "crypto" {
+            return Some("encrypted");
         }
-        if b.fstab || b.uuid.is_empty() || b.size_bytes == 0 || b.usage != "filesystem" || b.md_member || b.hint_ignore || !safe_device_name(&b.device) {
-            return Some("not usable");
+        // (`NotAsked`: made-up blocks in the tests.)
+        if !b.direct && b.system != SystemUse::NotAsked {
+            return Some("inside LVM, RAID or a disk image");
+        }
+        if b.fstab || d.kind == Some(Kind::Startup) {
+            return Some("mounted by the system at start-up");
+        }
+        if !d.fstab_readable {
+            return Some("not safe to judge, because the system\u{2019}s list of mounts could not be read");
+        }
+        if matches!(d.kind, Some(Kind::System | Kind::BySystem)) {
+            return Some("mounted by the system");
+        }
+        if b.uuid.is_empty() {
+            return Some("without an id Lunaris could know it by");
+        }
+        if !matches!(d.kind, Some(Kind::Mount | Kind::Unmount)) || b.size_bytes == 0 || b.usage != "filesystem" || b.md_member || b.hint_ignore || !safe_device_name(&b.device) {
+            return Some("of a kind Lunaris does not handle");
         }
         None
     }
@@ -379,8 +430,11 @@ impl Convert {
         }
         let list = self.mounting.detailed().ok_or_else(|| NO_SERVICE.to_string())?;
         let d = list.iter().find(|d| d.id == id).ok_or("That drive is not listed any more. Look at the list again.")?;
-        if !eligible_fs(&d.block.fs_type) || self.why_not(d).is_some() {
-            return Err("That drive cannot be converted by Lunaris (it is part of the system, encrypted, or mounted by the system at start-up).".into());
+        if !eligible_fs(&d.block.fs_type) {
+            return Err("Lunaris cannot convert that drive: it has no Windows format (NTFS, exFAT or FAT32).".into());
+        }
+        if let Some(why) = self.why_not(d) {
+            return Err(format!("Lunaris cannot convert that drive: it is {why}."));
         }
         let ident = identity_of(&d.block, &self.salt);
         let job_id = udisks::short_id(&format!("{}:{}", ident.uuid, cx.now_s), "", &format!("convert-job:{}", self.salt));
@@ -424,6 +478,8 @@ impl Convert {
             (st.run, st.error.clone())
         };
         let fresh = if job.state.is_terminal() { Fresh::of(Connection::Unknown) } else { self.fresh_cached(&job, self.tune.view_age) };
+        // (The look may have learned something about the drive.)
+        let job = self.st().job.clone().unwrap_or(job);
         let mut acts = offered(&job, &fresh.conn, run);
         if self.final_running.load(Ordering::Relaxed) {
             acts = vec![Act::Cancel];
@@ -471,7 +527,7 @@ impl Convert {
             (Some(a), Some(d)) if a == d => {}
             _ => return Err("The system\u{2019}s id link for this drive does not point at the drive Lunaris sees, so Lunaris shows no erase commands. Look at the drive in your file manager or with lsblk, then press the button again.".into()),
         }
-        reformat::plan(&b.device, lfs, b, cx.uid, cx.gid, job.source.weak_serial)
+        reformat::plan(&b.device, lfs, b, fresh.disk.as_ref(), cx.uid, cx.gid, job.source.weak_serial)
     }
 
     fn counters_now(&self) -> Counters {
@@ -511,6 +567,7 @@ impl Convert {
             source_dev: fresh.mount.as_ref().and_then(|m| self.fs.dev_of(m)),
             source_mount: fresh.mount.as_deref(),
             source_device: &fresh.device,
+            source_drives: fresh.block.as_ref().map(|b| real_drives(&b.drives)).unwrap_or_default(),
             protected: &cx.protected,
             need: Self::need(job),
         }
@@ -608,6 +665,8 @@ impl Convert {
         let run = self.st().run;
         let needs_look = !matches!(act, Act::Pause | Act::Cancel | Act::Forget | Act::Abandon) && run == Run::Idle;
         let fresh = if needs_look { self.look(&job) } else { self.fresh_cached(&job, Duration::from_secs(3600)) };
+        // (The look may have learned something about the drive.)
+        let Some(job) = self.st().job.clone() else { return Err("There is no drive conversion in progress.".into()) };
         let allowed = offered(&job, &fresh.conn, run);
         if !allowed.contains(&act) {
             return Err(view::blocked_or_refusal(&fresh.conn, job.state));
@@ -856,6 +915,9 @@ impl Convert {
         j.note = "The holding folder is ready.".into();
         let folder = j.holding.as_ref().map(|h| tilde(Path::new(&h.folder), &cx.home)).unwrap_or_default();
         let mut st = self.st();
+        if let Some(now) = &st.job {
+            j.source = now.source.clone();
+        }
         st.job = Some(j);
         self.save(&mut st);
         self.log(cx.now_s, true, format!("Chose a holding place on a {} drive with {} free", place.fstype, fsview::gib(place.free)));
@@ -873,3 +935,7 @@ mod tests;
 #[cfg(test)]
 #[path = "tests_fix.rs"]
 mod fixtests;
+
+#[cfg(test)]
+#[path = "tests_identity.rs"]
+mod identitytests;

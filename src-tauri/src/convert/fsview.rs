@@ -3,6 +3,7 @@
 //! owner may write somewhere. Also the rules for where a holding copy may go.
 
 use crate::scan::is_protected;
+use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -68,6 +69,8 @@ pub trait FsView: Send + Sync {
     fn free_bytes(&self, p: &Path) -> Option<u64>;
     /// The device number of the file system holding `p` (`p` followed to its real place).
     fn dev_of(&self, p: &Path) -> Option<u64>;
+    /// The real drives below the folder `p`, as the kernel names them; `None` when that cannot be told.
+    fn drives_of(&self, p: &Path) -> Option<BTreeSet<String>>;
     /// Every mount of the running system.
     fn mounts(&self) -> Vec<MountLine>;
     /// May the owner create files in this folder?
@@ -186,6 +189,10 @@ impl FsView for RealFs {
         std::fs::metadata(p).ok().map(|m| m.dev())
     }
 
+    fn drives_of(&self, p: &Path) -> Option<BTreeSet<String>> {
+        crate::mounting::system::drives_of_folder(p, Path::new("/"))
+    }
+
     fn mounts(&self) -> Vec<MountLine> {
         std::fs::read("/proc/mounts").map(|b| parse_mounts(&String::from_utf8_lossy(&b))).unwrap_or_default()
     }
@@ -225,6 +232,8 @@ pub struct PlaceCtx<'a> {
     pub source_dev: Option<u64>,
     pub source_mount: Option<&'a Path>,
     pub source_device: &'a str,
+    /// The real drives it is on (none known while it is not connected).
+    pub source_drives: BTreeSet<String>,
     pub protected: &'a [PathBuf],
     pub need: u64,
 }
@@ -279,6 +288,12 @@ pub fn validate_place(raw: &Path, cx: &PlaceCtx) -> Result<Place, Refusal> {
     if !HOLDING_FS.contains(&m.fstype.as_str()) {
         return Err(no("That drive uses a Windows format (or one Lunaris does not know), which does not keep names and dates exactly. Pick a place on a Linux-format drive."));
     }
+    match cx.fs.drives_of(&canon) {
+        _ if cx.source_drives.is_empty() => return Err(no("Connect the drive you are converting first: Lunaris must see that the copy goes to another drive.")),
+        None => return Err(no("Lunaris could not tell which drive that folder is on, so it will not use it.")),
+        Some(d) if !d.is_disjoint(&cx.source_drives) => return Err(no("That place is on the same drive as the partition being converted. If that drive fails, the files and the copy are both gone. Pick a place on another drive.")),
+        Some(_) => {}
+    }
     let Some(free) = cx.fs.free_bytes(&canon) else { return Err(no("Lunaris could not read how much room is there, so it will not use it.")) };
     if free < cx.need {
         return Err(Refusal { text: format!("Not enough room there: it needs {} and {} is free.", gib(cx.need), gib(free)), short_by: Some(cx.need - free) });
@@ -289,16 +304,9 @@ pub fn validate_place(raw: &Path, cx: &PlaceCtx) -> Result<Place, Refusal> {
     Ok(Place { dir: canon, mount_point: m.point.clone(), fstype: m.fstype.clone(), free })
 }
 
-/// "12.3 GB" for sizes in the helper's own sentences (decimal, like the drive's label).
+/// "12.3 GB" for sizes in the helper's own sentences, as the window writes them.
 pub fn gib(b: u64) -> String {
-    let g = b as f64 / 1e9;
-    if g >= 100.0 {
-        format!("{g:.0} GB")
-    } else if g >= 1.0 {
-        format!("{g:.1} GB")
-    } else {
-        format!("{:.0} MB", b as f64 / 1e6)
-    }
+    crate::size::bytes(b)
 }
 
 /// The name of the holding folder: the label (made safe as a folder name) and the date.
@@ -367,8 +375,31 @@ mod tests {
     }
 
     fn check(r: &Rigged, raw: &Path, protected: &[PathBuf], need: u64) -> Result<Place, Refusal> {
-        let cx = PlaceCtx { fs: &*r.fs, source_dev: Some(77), source_mount: Some(r.src.path()), source_device: "/dev/sdb2", protected, need };
+        let cx = PlaceCtx { fs: &*r.fs, source_dev: Some(77), source_mount: Some(r.src.path()), source_device: "/dev/sdb2", source_drives: set(&["sdb"]), protected, need };
         validate_place(raw, &cx)
+    }
+
+    fn set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn another_partition_of_the_same_drive_is_refused_and_so_is_a_place_on_a_drive_that_cannot_be_told() {
+        let r = rigged();
+        let on = |d: Option<BTreeSet<String>>| {
+            r.fs.drives.lock().unwrap().insert(r.place.path().to_path_buf(), d);
+            check(&r, r.place.path(), &[], 1000)
+        };
+        assert!(on(Some(set(&["nvme1n1"]))).is_ok());
+        for same in [set(&["sdb"]), set(&["nvme1n1", "sdb"])] {
+            let e = on(Some(same)).unwrap_err();
+            assert!(e.text.contains("on the same drive as the partition being converted"), "{}", e.text);
+        }
+        assert!(on(None).unwrap_err().text.contains("could not tell which drive"));
+        // Without the drive there is nothing to compare with.
+        on(Some(set(&["nvme1n1"]))).unwrap();
+        let cx = PlaceCtx { fs: &*r.fs, source_dev: None, source_mount: None, source_device: "", source_drives: BTreeSet::new(), protected: &[], need: 1 };
+        assert!(validate_place(r.place.path(), &cx).unwrap_err().text.starts_with("Connect the drive you are converting first"));
     }
 
     #[test]
@@ -492,10 +523,9 @@ mod tests {
     }
 
     #[test]
-    fn sizes_in_sentences_are_decimal_and_short() {
-        assert_eq!(gib(2_500_000_000), "2.5 GB");
-        assert_eq!(gib(932_000_000_000), "932 GB");
-        assert_eq!(gib(500_000), "0 MB");
-        assert_eq!(gib(250_000_000), "250 MB");
+    fn sizes_in_sentences_are_the_windows_own() {
+        assert_eq!(gib(2_500_000_000), "2.33 GB");
+        assert_eq!(gib(1_000_204_886_016), "932 GB");
+        assert_eq!(gib(500_000), "488 KB");
     }
 }

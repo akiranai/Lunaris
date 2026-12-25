@@ -6,7 +6,8 @@ import { pageArg } from '../lib/pagearg.js';
 import { mountLetter, lettersSection } from './history-letters.js';
 import { normalStrip } from '../lib/normalmodel.js';
 import { openBatteryDialog } from './overview-battery.js';
-import { NO_DEVICES, deviceLine } from '../lib/batterymodel.js';
+import { NO_DEVICES, deviceLine, isLow, noChartText, sortBatteries } from '../lib/batterymodel.js';
+import { drawUnlisted, unlistedBox } from '../lib/batteryrows.js';
 import { METRICS, GROUPS, MAX_PICKED, EMPTY_TEXT, index, toggle, formatValue, linear, valueRange, valueTicks, segments, linePath, bandPath, pointAt, nearestIndex, axisRange, axisTicks, whenText, summaryLines } from '../lib/historygraph.js';
 
 const NS = 'http://www.w3.org/2000/svg';
@@ -102,9 +103,12 @@ export async function mount(el) {
   // "What's normal": the learned idle and load temperatures per part (drawn when they change).
   const normal = h('section', 'hist-normal');
   normal.hidden = true;
-  // Wireless batteries: one line per device with a button for its charge history.
+  // Device batteries: one line per device with a button for its charge history, then the ones that do not say.
   const bats = h('section', 'hist-bats');
   bats.hidden = true;
+  const batRows = h('div');
+  const unlisted = unlistedBox();
+  bats.append(h('h2', null, 'Device batteries'), batRows, unlisted);
   // The old list of game sessions moved to the Games page.
   const games = h('p', 'hist-games');
   const gamesLink = h('a', 'hist-games-link', 'Game sessions');
@@ -114,7 +118,7 @@ export async function mount(el) {
   root.append(head, note, chips, hint, graph, lines, normal, bats, letters, games);
   el.append(root);
 
-  const me = (S = { alive: true, svg, tip, empty, note, tabFor, chipFor, hint, lineEls, view: null, summary: null, w: 0, h: 0, hover: null, normal, normalKey: '', bats, batsKey: '' });
+  const me = (S = { alive: true, svg, tip, empty, note, tabFor, chipFor, hint, lineEls, view: null, summary: null, w: 0, h: 0, hover: null, normal, normalKey: '', bats, batRows, unlisted, batsKey: '' });
   me.obs = new ResizeObserver(() => {
     const r = graph.getBoundingClientRect();
     me.w = Math.round(r.width);
@@ -148,12 +152,13 @@ function sync(me) {
 async function load(me) {
   const asked = span;
   try {
-    const [view, summary, base, devices] = await Promise.all([call('history_range', { span: asked }), call('history_summary'), call('temp_baseline').catch(() => null), call('battery_devices').catch(() => [])]);
+    const [view, summary, base, devices, silent] = await Promise.all([call('history_range', { span: asked }), call('history_summary'), call('temp_baseline').catch(() => null), call('battery_devices').catch(() => []), call('battery_unlisted').catch(() => [])]);
     if (!me.alive || S !== me || asked !== span) return;
     me.view = view;
     me.summary = summary;
     drawNormal(me, base);
     drawBats(me, devices);
+    drawUnlisted(me.unlisted, silent);
   } catch (err) {
     console.error(err);
     if (!me.alive || S !== me) return;
@@ -181,22 +186,29 @@ function drawNormal(me, base) {
   me.normal.replaceChildren(h('h2', null, "What's normal"), h('p', 'muted hist-normal-lead', v.lead), ...rows, h('p', 'muted hist-normal-note', v.note));
 }
 
-// Wireless batteries: written only when the list changed.
+// Device batteries: written only when the list changed.
 function drawBats(me, devices) {
-  const list = Array.isArray(devices) ? devices : [];
-  const key = JSON.stringify(list);
+  const list = sortBatteries(Array.isArray(devices) ? devices : []);
+  // `last_seen` moves with every reading and is not shown.
+  const key = JSON.stringify(list.map((r) => ({ ...r, last_seen: 0 })));
   if (key === me.batsKey) return;
   me.batsKey = key;
   me.bats.hidden = false;
   const rows = list.map((r) => {
     const row = h('div', 'hist-bat-row');
+    row.append(h('span', r.present && isLow(r) ? 'is-low' : null, deviceLine(r)));
+    const none = noChartText(r);
+    if (none) {
+      row.append(h('span', 'muted hist-bat-none', none));
+      return row;
+    }
     const btn = h('button', 'btn btn-tiny', 'Charge history');
     btn.type = 'button';
     btn.addEventListener('click', () => openBatteryDialog(r.key));
-    row.append(h('span', null, deviceLine(r)), btn);
+    row.append(btn);
     return row;
   });
-  me.bats.replaceChildren(h('h2', null, 'Wireless batteries'), ...(rows.length ? rows : [h('p', 'muted', NO_DEVICES)]));
+  me.batRows.replaceChildren(...(rows.length ? rows : [h('p', 'muted', NO_DEVICES)]));
 }
 
 // ---- drawing ----

@@ -73,7 +73,7 @@ pub fn bundled_sounds_dir(paths: &Paths) -> PathBuf {
 
 #[allow(clippy::too_many_arguments)]
 pub fn deliver(ev: &AlertEvent, cfg: &Config, state: &State, now_s: i64, out: &dyn Notifier, runner: &dyn Runner, paths: &Paths, bundled: &Path) {
-    if now_s < state.mute_until {
+    if state.muted_until(now_s).is_some() {
         return;
     }
     let alarm = ev.level == Level::Alarm;

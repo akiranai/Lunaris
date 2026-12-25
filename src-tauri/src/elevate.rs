@@ -49,18 +49,6 @@ pub(crate) fn valid_package_name(n: &str) -> bool {
     it.all(|b| first(b) || matches!(b, b'.' | b'-'))
 }
 
-pub fn remove_packages(names: &[String]) -> Result<Vec<String>, ElevateError> {
-    if names.is_empty() {
-        return Err(ElevateError::BadName(String::new()));
-    }
-    if let Some(bad) = names.iter().find(|n| !valid_package_name(n)) {
-        return Err(ElevateError::BadName(bad.clone()));
-    }
-    let mut v = argv(&[PKEXEC, "/usr/bin/pacman", "-Rn", "--noconfirm", "--"]);
-    v.extend(names.iter().cloned());
-    Ok(v)
-}
-
 /// The most packages one removal may carry (a longer list is refused at the preview).
 pub const MAX_REMOVE_NAMES: usize = 200;
 
@@ -215,23 +203,15 @@ mod tests {
     }
 
     #[test]
-    fn exact_argv_remove_packages() {
-        assert_eq!(
-            remove_packages(&names(&["foo", "lib32-bar_2+x@1.0"])).unwrap(),
-            s(&["/usr/bin/pkexec", "/usr/bin/pacman", "-Rn", "--noconfirm", "--", "foo", "lib32-bar_2+x@1.0"])
-        );
-    }
-
-    #[test]
     fn rejects_package_named_dash_dash_force() {
-        assert_eq!(remove_packages(&names(&["--force"])), Err(ElevateError::BadName("--force".into())));
-        assert!(remove_packages(&names(&["ok", "-x"])).is_err());
+        assert_eq!(pacman_remove_exact(&names(&["--force"])), Err(ElevateError::BadName("--force".into())));
+        assert!(pacman_remove_exact(&names(&["ok", "-x"])).is_err());
     }
 
     #[test]
     fn rejects_package_with_space_or_semicolon() {
         for bad in ["a b", "a;b", "a\nb", "Upper", "", ".hidden", "a/b", "a$b"] {
-            assert!(remove_packages(&names(&[bad])).is_err(), "{bad:?}");
+            assert!(pacman_remove_exact(&names(&[bad])).is_err(), "{bad:?}");
         }
     }
 
@@ -241,6 +221,7 @@ mod tests {
             pacman_remove_exact(&names(&["example-editor", "example-lib"])).unwrap(),
             s(&["/usr/bin/pkexec", "/usr/bin/pacman", "-R", "--noconfirm", "--", "example-editor", "example-lib"])
         );
+        assert!(pacman_remove_exact(&names(&["lib32-bar_2+x@1.0"])).is_ok());
     }
 
     #[test]
@@ -267,7 +248,7 @@ mod tests {
 
     #[test]
     fn rejects_empty_list() {
-        assert!(remove_packages(&[]).is_err());
+        assert!(pacman_remove_exact(&[]).is_err());
     }
 
     #[test]
@@ -365,7 +346,6 @@ mod tests {
     #[test]
     fn no_argv_contains_sh() {
         let mut all = vec![paccache_keep2(), paccache_uninstalled(), vacuum_journal()];
-        all.push(remove_packages(&names(&["a"])).unwrap());
         all.push(pacman_remove_exact(&names(&["a", "b"])).unwrap());
         all.push(find_scan(&p("/"), &[p("/")], &[p("/proc")]).unwrap());
         all.push(snapper_list("root", &known()).unwrap());

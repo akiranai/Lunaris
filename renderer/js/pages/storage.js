@@ -3,8 +3,10 @@
 // paths, messages) is only ever inserted with textContent.
 import { call } from '../api.js';
 import { bytes, count, percent } from '../lib/format.js';
+import { freeBytes, keptBackNote, usedPct } from '../lib/space.js';
 import { confirm } from '../lib/dialog.js';
 import { layout } from '../lib/treemap.js';
+import { keptWords } from '../lib/bigmodel.js';
 import { visibility } from '../lib/visibility.js';
 import { troubleBanner } from '../lib/trouble.js';
 import { mountBig } from './storage-big.js';
@@ -221,7 +223,7 @@ function drawDrives(me) {
   const nodes = [];
   for (const d of me.drives) {
     const c = h('div', 'st-drive glow');
-    const used = d.total_bytes ? Math.min(100, (d.used_bytes / d.total_bytes) * 100) : 0;
+    const used = Math.min(100, usedPct(d) ?? 0);
     const top = h('div', 'kv');
     top.append(h('b', null, d.mount), h('span', 'muted', d.fs));
     const barEl = h('div', 'bar');
@@ -229,7 +231,8 @@ function drawDrives(me) {
     fill.style.width = `${used}%`;
     barEl.append(fill);
     const sub = h('div', 'kv muted');
-    sub.append(h('span', 'num', `${bytes(d.used_bytes)} used of ${bytes(d.total_bytes)}`), h('span', 'num', `${bytes(Math.max(0, d.total_bytes - d.used_bytes))} free`));
+    sub.append(h('span', 'num', `${bytes(d.used_bytes)} used of ${bytes(d.total_bytes)}`), h('span', 'num', `${bytes(freeBytes(d))} free`));
+    sub.title = keptBackNote(d);
     c.append(top, barEl, sub);
     nodes.push(c);
   }
@@ -555,8 +558,8 @@ function entrySize(e) {
 
 function chips(e) {
   const out = [];
-  if (e.protected) out.push('protected');
-  else if (e.holds_protected) out.push('contains a protected folder');
+  const kept = keptWords(e);
+  if (kept) out.push(kept.chip);
   if (e.view_only) out.push('view-only');
   if (e.unreadable) out.push('some parts unreadable');
   return out;
@@ -697,8 +700,8 @@ function drawCard(me) {
   if (!e.snapshot_stub && (e.kind === 'Dir' || isBucket(e))) fact('Files', count(e.files));
   if (e.mtime_s) fact('Last changed', ago(e.mtime_s));
   const notes = h('div', 'st-notes muted');
-  if (e.protected) notes.append(h('p', null, 'Protected: AI models. Lunaris will not move it.'));
-  else if (e.holds_protected) notes.append(h('p', null, 'This folder contains a protected folder, so Lunaris will not move it.'));
+  const kept = keptWords(e);
+  if (kept) notes.append(h('p', null, kept.note));
   if (e.view_only) notes.append(h('p', null, 'View-only: outside your home folder.'));
   const acts = h('div', 'st-card-actions');
   if (pinned && !isBucket(e) && !e.snapshot_stub && e.path) {
@@ -708,7 +711,7 @@ function drawCard(me) {
       try { await call('open_in_file_manager', { path: e.path }); } catch (err) { me.msg.textContent = String(err); }
     });
     acts.append(open);
-    const canTrash = !(e.protected || e.holds_protected || e.view_only);
+    const canTrash = !kept && !e.view_only;
     if (canTrash) {
       const t = button('Move to trash…', 'btn btn-danger');
       t.disabled = !!me.st?.scanning || me.trashing;
@@ -728,7 +731,7 @@ async function trash(me, e) {
   try {
     const p = await call('trash_preview', { path: e.path });
     const body = h('div');
-    body.append(h('p', null, p.path), h('p', null, `${bytes(p.size)}, ${count(p.files)} ${p.files === 1 ? 'file' : 'files'}`), h('p', 'muted', 'It goes to the trash, so you can still get it back. The space is freed when the trash is emptied.'));
+    body.append(h('p', null, p.path), h('p', null, `${bytes(p.size)}, ${count(p.files)} ${p.files === 1 ? 'file' : 'files'}`), h('p', 'muted', 'It goes to the trash, so you can still get it back. Up to that much space is freed when the trash is emptied.'));
     const yes = await confirm({ title: 'Move to the trash?', bodyHtml: body, actionLabel: 'Move to trash', danger: true });
     if (S !== me) return;
     if (yes) {

@@ -6,6 +6,7 @@
 use super::{pacdb, Env};
 use crate::paths::Paths;
 use crate::runner::Runner;
+use crate::scan::models::{models_in, Models};
 use crate::scan::{contains_protected, is_protected, NodeKind};
 use crate::trashcan::{Env as TrashEnv, Trasher};
 use serde::Serialize;
@@ -115,7 +116,11 @@ pub fn check_path(path: &Path, places: &[Place], protected: &[PathBuf]) -> Resul
     if contains_protected(path, protected) {
         return no("This folder contains a protected folder.");
     }
-    Ok(place)
+    match models_in(path) {
+        Models::None => Ok(place),
+        Models::Some => no("This folder holds AI model files."),
+        Models::CannotTell => no("Lunaris could not look at everything inside, so it cannot tell whether AI model files are in there."),
+    }
 }
 
 /// The lowercase names of everything installed, read fresh: every package in the package records,
@@ -317,7 +322,7 @@ impl LeftoverStore {
                 .and_then(|real| trasher.trash(&real));
             match result {
                 Ok(()) => {
-                    super::log_action(paths, "leftover-trash", shown.clone(), item.size, true, "Moved to the trash".into());
+                    super::log_action(paths, "leftover-trash", shown.clone(), 0, true, format!("Moved to the trash. {}", crate::actionlog::moved_text(item.size)));
                     done.freed += item.size;
                     done.moved.push(Moved { path: shown, size: item.size });
                 }
@@ -642,6 +647,21 @@ mod tests {
         assert!(!l[0].large);
         // the flag follows the measured size
         assert!(Leftover { path: PathBuf::new(), size: LARGE + 1, place: "data", large: LARGE + 1 > LARGE }.large);
+    }
+
+    #[test]
+    fn a_folder_with_model_files_is_not_offered_and_one_that_got_them_since_is_left() {
+        use crate::scan::models::{testing::model, MODEL_MIN};
+        let (h, st, paths, a, b) = setup();
+        let env = tenv(&h, vec![]);
+        let plan = st.preview("pkg:example-editor", &[s(&a), s(&b)], &env).unwrap();
+        model(&a.join("models/base.gguf"), MODEL_MIN);
+        let t = FakeTrasher::default();
+        let done = st.confirm(&plan.token, &|| Ok(()), &|| Ok(none()), &env, &t, &paths).unwrap();
+        assert_eq!((done.moved.len(), done.skipped.len()), (1, 1));
+        assert!(done.skipped[0].path == s(&a) && done.skipped[0].reason.contains("AI model files"), "{done:?}");
+        assert!(a.join("models/base.gguf").exists());
+        assert!(!find(&names(&["example-editor"]), &pl(&h), &[], &none()).iter().any(|l| l.path == a));
     }
 
     fn installed_env(h: &Home) -> (Env, crate::runner::FakeRunner) {

@@ -12,7 +12,7 @@ The pictures on this page show the built-in demo data, not a real computer.
 
 ![The Logs page with messages sorted into Worth a look, Harmless and Not sure](docs/screenshots/logs.png)
 
-**How are my drives?** Health in plain words (healthy, keep an eye on it, replace soon), with wear, temperature, hours of use and the drive's own self-test.
+**How are my drives?** Health in plain words (healthy, keep an eye on it, needs attention, replace soon), with wear, temperature, hours of use and the drive's own self-test. It also tells you when a drive's file system has counted damaged data, which a "healthy" drive can hide.
 
 ![The Drives page with one card per drive](docs/screenshots/drives.png)
 
@@ -28,7 +28,7 @@ The pictures on this page show the built-in demo data, not a real computer.
 
 ![The Busy now page listing programs by how busy they are](docs/screenshots/busy.png)
 
-There is more: a week of history, network use per program, game sessions with temperatures and frame rates, a "what changed?" timeline, snapshots, installed apps, start-up entries, advice drawn from all of it, and a small always-on-top mini mode.
+There is more: a week of history, the battery level of your wireless devices, network use per program, game sessions with temperatures and frame rates, a "what changed?" timeline, snapshots, installed apps, start-up entries, advice drawn from all of it, and a small always-on-top mini mode.
 
 Every page and tool is described in [docs/features.md](docs/features.md).
 
@@ -43,7 +43,7 @@ Lunaris has been developed and used on one Arch-based desktop with Hyprland. Exp
 
 ### Optional tools
 
-Lunaris works without any of these, and says so on the page that needs one: `pacman-contrib` (`checkupdates`, for update checks), `ss` from iproute2 (Network), udisks2 (drive health, self-tests, mount and unmount), `hyprctl` (game sessions; it stays off without Hyprland) and MangoHud (the in-game overlay and frame-rate history; Lunaris only writes its per-game settings file and reads its finished logs, it never starts MangoHud). Two fonts give it its look and are not bundled: **Cormorant Garamond** (headings) and **Manrope** (everything else). Without them a fallback font is used; `packaging/install.sh` prints a note when either is missing.
+Lunaris works without any of these, and says so on the page that needs one: `pacman-contrib` (`checkupdates`, for update checks), `ss` from iproute2 (Network), udisks2 (drive health, self-tests, mount and unmount), `hyprctl` (game sessions; it stays off without Hyprland) and MangoHud (the in-game overlay and frame-rate history; Lunaris only writes its per-game settings file and reads its finished logs, it never starts MangoHud), UPower (the batteries of Bluetooth headsets, speakers and phones) and HeadsetControl (the battery of many wireless headsets that use their own USB dongle; Lunaris only asks how full it is). Two fonts give it its look and are not bundled: **Cormorant Garamond** (headings) and **Manrope** (everything else). Without them a fallback font is used; `packaging/install.sh` prints a note when either is missing.
 
 ## Install
 
@@ -61,18 +61,20 @@ To remove it again, run `packaging/uninstall.sh`: it lists exactly which files i
 - It shows exactly what it will remove and asks before it does anything.
 - Files go to the trash where possible, so you can get them back.
 - A password is asked for only when you request an action that needs it, through the system's own prompt, and only for fixed system tools.
-- Folders that hold AI models are protected and are never offered for removal.
+- Folders that hold AI models are protected and are never offered for removal. So are AI model files of 100 MB or more, in any folder.
 
 ## Your data
 
 - Everything Lunaris keeps stays on this PC: settings in `~/.config/lunaris/`, the rest in `~/.local/state/lunaris/`, private to you and limited in size.
 - It fetches the Arch Linux and CachyOS news feeds when you open the Apps page. Nothing about you is sent.
-- **Ask Claude** is the only thing that sends your text anywhere: to Anthropic, through the Claude Code program on your PC, only when you press Send, and only the exact text the preview showed you, with your name, home folder, PC name and addresses stripped out. Without Claude Code installed, nothing can be sent.
+- It looks for updates about every six hours: package lists from the mirrors and Flatpak shops your system already uses, compared on this PC. Only when you press "Check now" does `paru` or `yay` also ask the AUR about your community packages, by name. For packages built from the latest source, it also contacts the sites they come from, such as github.com.
+- **Ask Claude** is the only thing that sends text from your logs anywhere: to Anthropic, through the Claude Code program on your PC, only when you press Send, and only the exact text the preview showed you, with your name, home folder, PC name and addresses stripped out. Without Claude Code installed, nothing can be sent.
 
 The full account, including what Lunaris cannot check about Claude Code, is in [docs/privacy.md](docs/privacy.md).
 
 ## Troubleshooting
 
+- **A headset shows no battery although HeadsetControl is installed.** Switch the headset on, then unplug its dongle and plug it in again: the tool's permission rules apply only from then on. Some dongles (HyperX Cloud III S Wireless) also need one extra Linux setting; HeadsetControl's README has a note about it.
 - **Motion looks like 60 frames a second on a faster screen.** On NVIDIA, WebKitGTK (the engine Lunaris draws with) cannot read the screen's refresh signal and paces itself with a fixed 60 Hz timer (`webkit://gpu` in a WebKitGTK browser shows "VBlank type: Timer, 60Hz"); no setting changes it. Everything that moves in Lunaris (the sky, page turns, rolling numbers, scrolling) is interpolated by the compositor on every frame rather than stepped by a timer, so it should be an even 60. Lunaris already asks the engine not to hold itself near 60 frames a second, so it will follow a 144 Hz screen once WebKitGTK can. Turning off WebKit's DMA-BUF renderer (`WEBKIT_DISABLE_DMABUF_RENDERER=1`) gives about 100 frames a second but costs about a third of a processor core, so it is not recommended.
 - **The sky holds still.** It never moves while Lunaris is hidden or minimised, with Reduce motion, or in the Still sky. It keeps moving while the window shows, focused or not, unless "Keep the sky moving when Lunaris is in the background" is off (Settings, Look and motion): then it holds still while you work in another window and carries on when you come back. A moving sky takes about 6% of one processor core on a large screen, a still one under 2%.
 

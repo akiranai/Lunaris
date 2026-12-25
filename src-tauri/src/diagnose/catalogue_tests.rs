@@ -1,14 +1,14 @@
 use super::*;
 use crate::diagnose::{DriveFacts, UsbPort};
 use crate::advice::fixit::{Action, Step};
-use crate::logs::normalize;
+use crate::logs::normalize_for;
 
 fn id_of(source: &str, line: &str) -> Option<&'static str> {
-    family_of(source, &normalize(line)).map(|f| f.id)
+    family_of(source, &normalize_for(source, line)).map(|f| f.id)
 }
 
 fn verdict_of(source: &str, line: &str) -> Option<Verdict> {
-    family_of(source, &normalize(line)).map(|f| f.verdict)
+    family_of(source, &normalize_for(source, line)).map(|f| f.verdict)
 }
 
 #[test]
@@ -152,6 +152,141 @@ const REAL: &[(&str, &str, &str)] = &[
     ("hung_task", "kernel", "INFO: task kworker/u64:7:1234 blocked for more than 245 seconds."),
     ("kernel_fault", "kernel", "Oops: general protection fault, probably for non-canonical address 0xdead000000000100: 0000 [#1] PREEMPT SMP NOPTI"),
     ("kernel_fault", "kernel", "general protection fault, probably for non-canonical address 0xdead000000000100: 0000 [#1] PREEMPT SMP NOPTI"),
+    // A part of a drive that cannot be read. `block/blk-core.c` blk_print_req_error (its table of names holds "critical
+    // medium" and "critical target"); the `blk_update_request: ` and `print_req_error: ` starts are older kernels'.
+    ("disk_unreadable", "kernel", "critical medium error, dev sda, sector 123456 op 0x0:(READ) flags 0x84700 phys_seg 1 prio class 2"),
+    ("disk_unreadable", "kernel", "blk_update_request: critical medium error, dev sda, sector 123456 op 0x0:(READ) flags 0x0 phys_seg 1 prio class 0"),
+    ("disk_unreadable", "kernel", "print_req_error: critical medium error, dev sdb, sector 123456"),
+    ("disk_unreadable", "kernel", "critical medium error, dev nvme0n1, sector 123456 op 0x0:(READ) flags 0x80700 phys_seg 1 prio class 2"),
+    // `drivers/scsi/scsi_logging.c` scsi_log_print_sense, words from `drivers/scsi/constants.c` and `sense_codes.h`.
+    ("disk_unreadable", "kernel", "sd 0:0:0:0: [sda] tag#12 Sense Key : Medium Error [current] "),
+    ("disk_unreadable", "kernel", "sd 0:0:0:0: [sda] tag#12 Add. Sense: Unrecovered read error - auto reallocate failed"),
+    ("disk_unreadable", "kernel", "sd 2:0:0:0: [sdb] Add. Sense: Unrecovered read error"),
+    // `drivers/nvme/host/core.c` nvme_log_error, words from `drivers/nvme/host/constants.c`.
+    ("disk_unreadable", "kernel", "nvme0n1: Read(0x2) @ LBA 123456, 8 blocks, Unrecovered Read Error (sct 0x2 / sc 0x81) DNR"),
+    ("disk_unreadable", "kernel", "nvme0n1: Write(0x1) @ LBA 123456, 8 blocks, Write Fault (sct 0x2 / sc 0x80) MORE DNR"),
+    // `block/blk-mq.c` blk_print_req_error. A request to read, or to write with data in it (phys_seg over 0), is a real
+    // failure. "Write down what you still hold" goes out as a WRITE without data, or as a FLUSH; a clean-up command
+    // carries none either. USB sticks and drive cases turn those down without anything being wrong.
+    ("disk_io", "kernel", "critical target error, dev sdb, sector 2048 op 0x1:(WRITE) flags 0x800 phys_seg 1 prio class 2"),
+    ("disk_io", "kernel", "critical target error, dev sdb, sector 0 op 0x0:(READ) flags 0x80700 phys_seg 1 prio class 2"),
+    ("disk_io", "kernel", "critical target error, dev sdb, sector 0 op 0x1:(WRITE) flags 0x20800 phys_seg 10 prio class 2"),
+    ("disk_io", "kernel", "print_req_error: critical target error, dev sdb, sector 0"),
+    ("drive_refused", "kernel", "critical target error, dev sdb, sector 0 op 0x1:(WRITE) flags 0x800 phys_seg 0 prio class 2"),
+    ("drive_refused", "kernel", "blk_update_request: critical target error, dev sdb, sector 0 op 0x1:(WRITE) flags 0x800 phys_seg 0 prio class 0"),
+    ("drive_refused", "kernel", "critical target error, dev sdb, sector 0 op 0x2:(FLUSH) flags 0x0 phys_seg 0 prio class 2"),
+    ("drive_refused", "kernel", "critical target error, dev sdb, sector 2048 op 0x3:(DISCARD) flags 0x800 phys_seg 1 prio class 2"),
+    ("drive_refused", "kernel", "critical target error, dev sdb, sector 2048 op 0x9:(WRITE_ZEROES) flags 0x800 phys_seg 0 prio class 2"),
+    // `fs/btrfs/messages.c` __btrfs_handle_fs_error, `fs/btrfs/transaction.c`, `fs/btrfs/messages.c` _btrfs_printk.
+    ("fs_error", "kernel", "BTRFS: error (device sda2) in btrfs_commit_transaction:2542: errno=-5 IO failure (Error while writing out transaction)"),
+    ("fs_error", "kernel", "BTRFS: error (device dm-0 state EA) in cleanup_transaction:2036: errno=-5 IO failure"),
+    ("fs_error", "kernel", "BTRFS error (device sda2 state A): cleaning up after an example: errno=-5 IO failure"),
+    ("fs_error", "kernel", "BTRFS error (device sda2 state A): Transaction 1234 aborted (-EIO)"),
+    ("fs_error", "kernel", "BTRFS critical (device sda2): unable to find logical 123456 length 4096"),
+    ("fs_error", "kernel", "BTRFS info (device sda2 state EA): forced readonly"),
+    // `fs/btrfs/disk-io.c`.
+    ("fs_error", "kernel", "BTRFS warning (device sda2): checksum verify failed on logical 123456 mirror 1 wanted 0x1234abcd found 0x4321dcba level 0"),
+    ("fs_error", "kernel", "BTRFS error (device sda2): bad tree block start, mirror 1 want 123456 have 0"),
+    ("fs_error", "kernel", "BTRFS error (device sda2): level verify failed on logical 123456 mirror 1 wanted 1 found 0"),
+    ("fs_error", "kernel", "BTRFS warning (device sda2): csum error at logical 123456 mirror 1: metadata leaf (level 0) in tree 5"),
+    // `fs/btrfs/scrub.c`, shaped like the lines a scrub of a real drive wrote on 2026-12-24 (kernel 7.4); older and newer
+    // kernels leave out `scrub: `, and some say `on mirror <n>` in place of the device.
+    ("fs_error", "kernel", "BTRFS error (device dm-0): scrub: unable to fixup (regular) error at logical 123456 on dev /dev/mapper/example-root physical 654321"),
+    ("fs_error", "kernel", "BTRFS error (device sda2): unable to fixup (regular) error at logical 123456 on dev /dev/sda2 physical 654321"),
+    ("fs_error", "kernel", "BTRFS error (device sda2): scrub: unable to fixup (regular) error at logical 123456 on mirror 1"),
+    ("fs_error", "kernel", "BTRFS error (device sda2): scrub: super block at physical 65536 devid 1 has bad csum"),
+    ("fs_error", "kernel", "BTRFS error (device sda2): scrub: super block at physical 65536 devid 1 has bad generation 12 expect 14"),
+    ("fs_error", "kernel", "BTRFS warning (device sda2): scrub: tree block 123456 mirror 1 has bad csum, has 0x1234abcd want 0x4321dcba"),
+    ("fs_error", "kernel", "BTRFS warning (device sda2): scrub: tree block 123456 mirror 0 has bad generation, has 12 want 14"),
+    // Put right from a good copy: nothing was lost.
+    ("fs_repaired", "kernel", "BTRFS error (device sda2): scrub: fixed up error at logical 123456 on dev /dev/sda2 physical 654321"),
+    ("fs_repaired", "kernel", "BTRFS error (device dm-0): scrub: fixed up error at logical 123456 on mirror 2"),
+    ("fs_repaired", "kernel", "BTRFS error (device sda2): fixed up error at logical 123456 on dev /dev/sda2 physical 654321"),
+    ("fs_error", "kernel", "BTRFS warning (device dm-0): scrub: checksum error at logical 123456 on dev /dev/mapper/example-root, physical 654321 root 256 inode 42 offset 0 length 4096 links 1 (path: var/lib/example/data.bin)"),
+    ("fs_error", "kernel", "BTRFS warning (device sda2): checksum error at logical 123456 mirror 1 root 256 inode 42 offset 0 length 4096 links 1 (path: var/lib/example/data.bin)"),
+    ("fs_error", "kernel", "BTRFS warning (device sda2): scrub: i/o error at logical 123456 on dev /dev/sda2, physical 654321 root 5 inode 42 offset 0 length 4096 links 1 (path: notes.txt)"),
+    // `fs/ext4/super.c` __ext4_msg and __ext4_error, `fs/jbd2/journal.c`, `fs/jbd2/commit.c`.
+    ("fs_error", "kernel", "EXT4-fs (sda1): ext4_journal_check_start: Detected aborted journal"),
+    ("fs_error", "kernel", "EXT4-fs error (device sda1): ext4_journal_check_start:83: comm example-app: Detected aborted journal"),
+    ("fs_error", "kernel", "EXT4-fs (sda1): warning: mounting fs with errors, running e2fsck is recommended"),
+    ("fs_error", "kernel", "Aborting journal on device sda1-8."),
+    ("fs_error", "kernel", "JBD2: Detected IO errors -5 while flushing file data on sda1-8"),
+    ("fs_error", "kernel", "JBD2: Detected IO errors while flushing file data on dm-1-8"),
+    // Out of room, not damaged: the same line with another number.
+    ("disk_full", "kernel", "BTRFS: error (device sda2) in btrfs_run_delayed_refs:2214: errno=-28 No space left"),
+    ("disk_full", "kernel", "BTRFS error (device sda2 state A): Transaction 1234 aborted (-ENOSPC)"),
+    ("disk_full", "kernel", "BTRFS error (device dm-0): Transaction 1234 aborted (error -28)"),
+    ("disk_full", "kernel", "BTRFS error (device dm-0): Transaction aborted (error -28)"),
+    ("disk_full", "kernel", "BTRFS: Transaction aborted (error -28)"),
+    ("fs_error", "kernel", "BTRFS error (device dm-0): Transaction 28 aborted (error -5)"),
+    ("disk_full", "example-app", "write /var/lib/example/layer.tar: No space left on device"),
+    ("disk_full", "rsync", "rsync: write failed on \"/run/media/maren/EXAMPLE/film.mkv\": No space left on device (28)"),
+    ("disk_full", "cp", "cp: error writing '/home/maren/tmp/film.mkv': No space left on device"),
+    ("disk_full", "tar", "tar: /var/tmp/example/file.bin: Cannot write: No space left on device"),
+    ("disk_full", "cp", "cp: cannot copy '/tmp/film.mkv' to '/home/maren/film.mkv': No space left on device"),
+    ("disk_full", "cp", "cp: error writing '/home/maren/inotify-tools/semaphore.c': No space left on device"),
+    ("disk_full", "cp", "cp: error writing '/home/maren/boot/image.bin': No space left on device"),
+    ("disk_full", "example-containers", "write /var/lib/example/layer.tar: no space left on device"),
+    ("disk_full", "python", "OSError: [Errno 28] No space left on device: '/home/maren/film.mkv'"),
+    ("disk_full", "python", "OSError: [Errno 28] No space left on device: '/tmp/film.mkv' -> '/home/maren/film.mkv'"),
+    ("disk_full", "example-browser", "[4242:4242:1224/101530.123456:ERROR:base/files/file_util.cc:218] write /home/maren/.config/example/state failed: No space left on device (28)"),
+    ("disk_full", "example-shop", "could not insert row 4242 into orders: No space left on device"),
+    ("disk_full", "example-mail", "message queue /var/spool/example: No space left on device"),
+    // `fs/ext4/inode.c` (error 28 is "no space"), `lib/libalpm/diskspace.c` and pacman's own sentence for it.
+    ("disk_full", "kernel", "EXT4-fs (sda2): Delayed block allocation failed for inode 1234 at logical offset 0 with max blocks 8 with error 28"),
+    ("disk_full", "pacman", "error: Partition / too full: 123456 blocks needed, 1234 blocks free"),
+    ("disk_full", "packagekitd", "Partition /home too full: 123456 blocks needed, 1234 blocks free"),
+    ("disk_full", "pacman", "error: failed to commit transaction (not enough free disk space)"),
+    // The same words for a small part of a drive of its own, a folder kept in memory, and a limit somebody set.
+    ("boot_full", "python", "OSError: [Errno 28] No space left on device: '/boot/initramfs-linux.img'"),
+    ("boot_full", "example-boot", "write /boot/EFI/Linux/example.efi: no space left on device"),
+    ("boot_full", "pacman", "error: Partition /boot too full: 40000 blocks needed, 1234 blocks free"),
+    ("temp_full", "python", "OSError: [Errno 28] No space left on device: '/tmp/x'"),
+    ("temp_full", "python", "OSError: [Errno 28] No space left on device: '/dev/shm/example/part.bin'"),
+    ("temp_full", "example-containers", "mkdir /tmp/example-4242: no space left on device"),
+    ("temp_full", "example-browser", "[4242:4242:1224/101530.123456:ERROR:shared_memory.cc(218)] Creating shared memory in /dev/shm/.org.example.AbCdEf failed: No space left on device (28)"),
+    ("temp_full", "example-browser", "[4242:4242:1224/101530.123456:ERROR:base/memory/platform_shared_memory_region_posix.cc:218] Creating shared memory in /dev/shm/.org.example.AbCdEf failed: No space left on device (28)"),
+    ("temp_full", "example-app", "Failed to write /run/user/1000/example/state: No space left on device"),
+    ("temp_full", "mktemp", "mktemp: failed to create file in /tmp: No space left on device"),
+    ("boot_full", "mkinitcpio", "cp: error writing '/boot/initramfs-linux.img': No space left on device"),
+    ("boot_full", "limine-snapper-sync", "Failed to copy /boot/EFI/Linux/example.efi: No space left on device"),
+    ("boot_full", "kernel-install", "Failed to write /efi/loader/entries/example.conf: No space left on device"),
+    ("temp_full", "example-app", "Failed to write /tmp/example-4242/part.bin: No space left on device"),
+    ("temp_full", "gcc", "/tmp/ccExample.s: No space left on device"),
+    ("temp_full", "example-app", "fallocate: '/dev/shm/example-pool': No space left on device"),
+    ("quota_full", "example-app", "write failed: Disk quota exceeded"),
+    ("quota_full", "cp", "cp: error writing '/home/maren/film.mkv': Disk quota exceeded"),
+    ("quota_full", "example-keys", "could not save /home/maren/.local/share/keyrings/login.keyring: Disk quota exceeded"),
+    ("quota_full", "example-containers", "write /home/maren/layer.tar: disk quota exceeded"),
+    ("quota_full", "kernel", "BTRFS: error (device sda2) in btrfs_run_delayed_refs:2214: errno=-122 Quota exceeded"),
+    // The same words again, and no drive in sight: room on a USB connection, and the limit of watched files.
+    ("usb_bandwidth", "example-camera", "VIDIOC_STREAMON: No space left on device"),
+    ("usb_bandwidth", "ffmpeg", "[video4linux2,v4l2 @ 0x5581e2a0] ioctl(VIDIOC_STREAMON): No space left on device"),
+    ("usb_bandwidth", "pipewire", "spa.v4l2: '/dev/video0' VIDIOC_STREAMON: No space left on device"),
+    ("usb_bandwidth", "example-camera", "gst_v4l2_buffer_pool_streamon:<v4l2src0:pool0:src> error with STREAMON 28 (No space left on device)"),
+    ("usb_bandwidth", "kernel", "usb 1-2: cannot submit urb 0, error -28: not enough bandwidth"),
+    ("usb_bandwidth", "kernel", "usb 1-2: Not enough bandwidth for new device state."),
+    ("watch_limit", "example-app", "inotify_add_watch failed: No space left on device"),
+    ("watch_limit", "example-app", "inotify_add_watch(/home/maren/Documents) failed: No space left on device"),
+    ("watch_limit", "example-sync", "Failed to add watch on /home/maren/Pictures: No space left on device"),
+    ("watch_limit", "systemd", "Failed to add control inotify watch descriptor: No space left on device"),
+    ("watch_limit", "systemd", "Failed to add /run/systemd/ask-password to directory watch: No space left on device"),
+    ("watch_limit", "systemd", "example-sync.path: Failed to add watch on /home/maren/inbox: too many watches"),
+    ("watch_limit", "systemd", "example-sync.path: Failed to enter waiting state: No space left on device"),
+    ("watch_limit", "systemd-udevd", "sda1: Failed to add device '/dev/sda1' to watch: No space left on device"),
+    ("watch_limit", "example-editor", "Error: ENOSPC: System limit for number of file watchers reached, watch '/home/maren/project'"),
+    ("watch_limit", "python", "OSError: [Errno 28] inotify watch limit reached"),
+    ("watch_limit", "example-indexer", "failed to watch /home/maren/project: no space left on device"),
+    ("watch_limit", "example-containers", "failed to create fsnotify watcher: no space left on device"),
+    ("watch_limit", "example-containers", "inotify_add_watch /home/maren/project: no space left on device"),
+    ("watch_limit", "dbus-daemon", "Cannot setup inotify for '/etc/dbus-1/session.d'; error 'No space left on device'"),
+    // `fs/fat/inode.c`, `fs/exfat/super.c`, `fs/ntfs3/super.c`, `fs/ntfs/super.c`, `fs/ext4/super.c`.
+    ("not_safely_removed", "kernel", "FAT-fs (sdb1): Volume was not properly unmounted. Some data may be corrupt. Please run fsck."),
+    ("not_safely_removed", "kernel", "exFAT-fs (sdb1): Volume was not properly unmounted. Some data may be corrupt. Please run fsck."),
+    ("not_safely_removed", "kernel", "ntfs3(sdb1): volume is dirty and \"force\" flag is not set!"),
+    ("not_safely_removed", "kernel", "ntfs3: Volume is dirty and \"force\" flag is not set!"),
+    ("not_safely_removed", "kernel", "ntfs: (device sdb1): load_system_files(): Volume is dirty and read-only.  Run chkdsk and mount in Windows."),
+    ("not_safely_removed", "kernel", "EXT4-fs (sdb1): warning: mounting unchecked fs, running e2fsck is recommended"),
 ];
 
 #[test]
@@ -190,6 +325,23 @@ fn review_round_2_lines_keep_their_family_and_verdict() {
 }
 
 #[test]
+fn a_webcam_and_a_file_watcher_are_not_called_a_drive_and_a_full_boot_is_serious() {
+    use Verdict::*;
+    let fam = |id: &str| FAMILIES.iter().find(|f| f.id == id).unwrap();
+    for id in ["usb_bandwidth", "watch_limit"] {
+        let f = fam(id);
+        assert_eq!((f.floor, f.verdict, f.ceiling, f.data_loss), (Look, Look, Look, false), "{id}");
+        assert!(f.what.contains("no drive is full"), "{id}: {}", f.what);
+    }
+    assert_eq!((fam("boot_full").floor, fam("boot_full").ceiling), (Attention, Attention));
+    assert!(fam("temp_full").what.contains("memory") && !fam("temp_full").data_loss);
+    for id in ["usb_bandwidth", "watch_limit", "temp_full", "boot_full", "quota_full"] {
+        assert!(!fam(id).title.contains("drive"), "{id}: {}", fam(id).title);
+        assert!(!(fam(id).steps)(&FindingFacts::default()).is_empty(), "{id} says nothing to do");
+    }
+}
+
+#[test]
 fn near_misses_stay_not_sure() {
     let cases = [
         ("kernel", "usb 6-4: new high-speed USB device number 3 using xhci_hcd"),
@@ -208,8 +360,42 @@ fn near_misses_stay_not_sure() {
         ("systemd", "Started example-sync.service - Example sync job."),
         ("kernel", "ACPI: button: Power Button [PWRF]"),
         // Review round 1: lines that only look like a family.
-        ("example-app", "inotify_add_watch failed: No space left on device"),
-        ("systemd", "Failed to add control inotify watch descriptor: No space left on device"),
+        ("example-app", "inotify_add_watch(/home/maren/private) failed: Permission denied"),
+        // "No space left on device" is also what the system answers for limits that have nothing to do with a drive.
+        ("example-db", "FATAL: could not create semaphores: No space left on device"),
+        ("example-db", "semget: No space left on device"),
+        ("example-db", "could not create shared memory segment: No space left on device"),
+        ("example-db", "shmget(key=5432001, size=56, 03600) failed: No space left on device"),
+        ("example-app", "epoll_ctl: No space left on device"),
+        ("example-app", "io_uring_register: No space left on device"),
+        ("example-app", "intel_do_flush_locked failed: No space left on device"),
+        ("example-compositor", "connector DP-3: Atomic commit failed: No space left on device"),
+        ("example-app", "perf_event_open: No space left on device"),
+        ("example-app", "openpty: No space left on device"),
+        ("example-app", "unshare: unshare failed: No space left on device"),
+        ("bwrap", "bwrap: Creating new namespace failed: No space left on device"),
+        ("example-runner", "mkdir /sys/fs/cgroup/example: No space left on device"),
+        ("example-app", "RTNETLINK answers: No space left on device"),
+        ("systemd", "Failed to create cgroup /user.slice/user-1000.slice/example.scope: No space left on device"),
+        ("systemd", "Failed to create /user.slice/user-1000.slice/user@1000.service/app.slice/example.scope control group: No space left on device"),
+        ("systemd", "example.service: Failed to create /system.slice/example.service control group: No space left on device"),
+        ("(example)", "Failed to set up mount namespacing: No space left on device"),
+        ("(example)", "example.service: Failed to set up mount namespacing: /run/example: No space left on device"),
+        ("systemd-modules-load", "Failed to insert module 'example': No space left on device"),
+        ("systemd", "example-sync.service: Failed to create control group /system.slice/example-sync.service: No space left on device"),
+        ("example-containers", "failed to create shim task: mkdir /sys/fs/cgroup/example: no space left on device"),
+        ("modprobe", "modprobe: ERROR: could not insert 'example': No space left on device"),
+        ("modprobe", "ERROR: could not insert 'example': No space left on device"),
+        ("example-setup", "insmod: ERROR: could not insert module /usr/lib/example.ko: No space left on device"),
+        ("example-app", "add_key: Disk quota exceeded"),
+        // The kernel's store of keys has a limit of its own.
+        ("podman", "Error: crun: create keyring `example4242`: Disk quota exceeded: OCI runtime error"),
+        ("example-app", "Failed to add child key: Disk quota exceeded"),
+        ("runc", "unable to join session keyring: unable to create session key: disk quota exceeded"),
+        ("example-app", "could not join the session key ring: Disk quota exceeded"),
+        ("kernel", "EXT4-fs (sda2): Delayed block allocation failed for inode 1234 at logical offset 0 with max blocks 8 with error 30"),
+        ("example-app", "Failed to read /etc/tmpfiles.d/example.conf: no space given"),
+        ("kernel", "VFS: Disk quotas dquot_6.6.0"),
         ("kernel", "nvme nvme0: Shutdown timeout set to 10 seconds"),
         ("kernel", "nouveau 0000:01:00.0: default colour depth set"),
         ("systemd", "example-sync.service: Main process exited, code=exited, status=0/SUCCESS"),
@@ -230,6 +416,14 @@ fn near_misses_stay_not_sure() {
         ("kernel", "WARNING: the example setting is deprecated"),
         ("kernel", "BUG: example counter reached 3"),
         ("kernel", "INFO: task example-app:4242 finished"),
+        // Clearing free space did not work: nothing was lost.
+        ("kernel", "BTRFS warning (device sda2): discard failed for extent [123, 456]: errno=-95 unknown"),
+        // A scratched disc in an optical drive is not a failing drive.
+        ("kernel", "critical medium error, dev sr0, sector 1234 op 0x0:(READ) flags 0x80700 phys_seg 1 prio class 2"),
+        ("kernel", "BTRFS info (device sda2): scrub: started on devid 1"),
+        ("kernel", "EXT4-fs (sda1): warning: maximal mount count reached, running e2fsck is recommended"),
+        ("example-app", "critical medium error, dev sda, sector 123456"),
+        ("example-app", "Volume was not properly unmounted"),
     ];
     for (source, line) in cases {
         assert_eq!(id_of(source, line), None, "{source}: {line}");
@@ -257,7 +451,22 @@ fn no_data_loss_family_can_end_harmless() {
     let last_loss = FAMILIES.iter().rposition(|f| f.data_loss).unwrap();
     let first_soft = FAMILIES.iter().position(|f| f.floor < Verdict::Attention).unwrap();
     assert!(last_loss < first_soft, "a data-loss family must come before every family with a lower floor");
-    assert_eq!(FAMILIES.iter().filter(|f| f.data_loss).count(), 4);
+    assert_eq!(FAMILIES.iter().filter(|f| f.data_loss).count(), 6);
+}
+
+#[test]
+fn the_signs_of_a_failing_drive_need_attention_and_an_unclean_removal_is_only_worth_a_look() {
+    let mut seen = 0;
+    for (id, source, line) in REAL.iter().filter(|(id, _, _)| matches!(*id, "fs_error" | "disk_unreadable" | "disk_io")) {
+        let f = family_of(source, &normalize_for(source, line)).unwrap();
+        assert!(f.verdict == Verdict::Attention && f.data_loss, "{id}: {line}");
+        seen += 1;
+    }
+    assert!(seen > 40, "{seen}");
+    for id in ["not_safely_removed", "fs_repaired", "drive_refused"] {
+        let f = FAMILIES.iter().find(|f| f.id == id).unwrap_or_else(|| panic!("{id}"));
+        assert_eq!((f.floor, f.verdict, f.ceiling, f.data_loss), (Verdict::Look, Verdict::Look, Verdict::Look, false), "{id}");
+    }
 }
 
 /// Literal characters of a pattern: what is left after escapes of classes, character sets, group syntax and operators.

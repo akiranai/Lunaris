@@ -170,6 +170,7 @@ export function mountConvert(box) {
       li.append(h('b', null, c.title));
       if (c.what) li.append(h('span', 'muted', c.what));
       li.append(copyField(c.text));
+      if (c.expect?.length) li.append(h('span', 'muted', 'It should print this (the spacing may differ):'), h('pre', 'cv-expect', c.expect.join('\n')));
       if (c.note) li.append(h('span', 'muted', c.note));
       list.append(li);
     }

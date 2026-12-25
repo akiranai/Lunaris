@@ -1,5 +1,6 @@
 // Pure words for the monthly letter: the card on the Overview, the list under History, and the letter's own
 // plain sentences. Every text is handed to the page as text (textContent); a game's name is never markup.
+import { bytes } from './format.js';
 import { hoursText } from './gamesmodel.js';
 
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
@@ -20,11 +21,6 @@ export function letterHash(id) {
 }
 
 export const letterTitle = (l) => `${monthName(l.month)} ${l.year}`;
-
-const gb = (b) => {
-  const g = b / 1e9;
-  return g >= 100 ? `${Math.round(g)} GB` : `${g.toFixed(1)} GB`;
-};
 
 const dayText = (startS) => {
   const d = new Date(startS * 1000);
@@ -49,8 +45,8 @@ export function letterView(l) {
   if (l.hottest) add('hottest', 'The warmest day', [`${dayText(l.hottest.day_start_s)}: the ${l.hottest.part}'s usual temperature ${l.hottest.when} that day was about ${Math.round(l.hottest.temp_c)} °C, the highest of the month.`]);
   if (l.drive) {
     const diff = l.drive.end_free_bytes - l.drive.start_free_bytes;
-    const move = Math.abs(diff) < 1e9 ? 'hardly changed' : diff > 0 ? `grew by about ${gb(diff)}` : `fell by about ${gb(-diff)}`;
-    add('drive', 'The main drive', [`Free space ${move}: ${gb(l.drive.start_free_bytes)} on ${dayText(l.drive.from_s)}, ${gb(l.drive.end_free_bytes)} on ${dayText(l.drive.to_s)}.`]);
+    const move = Math.abs(diff) < 1e9 ? 'hardly changed' : diff > 0 ? `grew by about ${bytes(diff)}` : `fell by about ${bytes(-diff)}`;
+    add('drive', 'The main drive', [`Free space ${move}: ${bytes(l.drive.start_free_bytes)} on ${dayText(l.drive.from_s)}, ${bytes(l.drive.end_free_bytes)} on ${dayText(l.drive.to_s)}.`]);
   }
   const counts = [];
   if (l.updates != null) counts.push(l.updates === 0 ? 'No packages were updated.' : l.updates === 1 ? 'Packages were updated once.' : `Packages were updated ${l.updates} times.`);

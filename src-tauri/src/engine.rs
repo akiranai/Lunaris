@@ -160,6 +160,14 @@ pub fn prefer_screen_rate<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
 mod tests {
     use super::*;
 
+    /// The engine takes the first thread that calls it for its main thread and stops the whole program when another one
+    /// is there in the middle of that, so the tests that call it go one after the other. (The app calls it from the GTK
+    /// main thread only.)
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn a_missing_symbol_is_none_not_a_crash() {
         assert!(lookup(c"webkit_no_such_function_anywhere").is_null());
@@ -167,6 +175,7 @@ mod tests {
 
     #[test]
     fn the_engine_lists_the_near_60_fps_feature_when_it_has_a_feature_list() {
+        let _one = alone();
         // Only an engine of 2.42 or later has the list; older ones are left alone (empty list).
         // The version is read from the engine itself, so a 2.42+ engine must give a full list.
         type Version = unsafe extern "C" fn() -> u32;
@@ -186,6 +195,7 @@ mod tests {
 
     #[test]
     fn an_unknown_feature_is_reported_not_found() {
+        let _one = alone();
         if FeatureApi::load().is_none() {
             return;
         }

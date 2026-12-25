@@ -128,7 +128,8 @@ pub fn normalize(msg: &str) -> String {
 
 /// `normalize` for a message from `source`: what every group key is made of. A kernel warning keeps its source place
 /// (`file.c:123`), so two warnings in one function at different lines are different messages; no other source's
-/// message changes.
+/// message changes. Two more numbers stay because they change what the line means: error 28 (no room left), and that a
+/// request to a drive carried no data.
 pub fn normalize_for(source: &str, msg: &str) -> String {
     if source != "kernel" {
         return normalize_plain(msg);
@@ -138,7 +139,17 @@ pub fn normalize_for(source: &str, msg: &str) -> String {
         let head = normalize_plain(&c[1]);
         return if rest.is_empty() { format!("{head} {}", &c[2]) } else { format!("{head} {} {rest}", &c[2]) };
     }
-    normalize_plain(msg)
+    let norm = normalize_plain(msg);
+    if msg.contains("aborted (error -28)") || msg.contains("aborted (-28)") {
+        return norm.replace("aborted (error -<n>)", "aborted (-ENOSPC)").replace("aborted (-<n>)", "aborted (-ENOSPC)");
+    }
+    if msg.starts_with("EXT4-fs ") && msg.ends_with(" with error 28") {
+        return norm.replace(" with error <n>", " with error ENOSPC");
+    }
+    if msg.contains("critical target error, ") && msg.contains(" phys_seg 0 ") {
+        return norm.replace(" phys_seg <n> ", " phys_seg 0 ");
+    }
+    norm
 }
 
 fn normalize_plain(msg: &str) -> String {
@@ -205,6 +216,8 @@ pub fn group(entries: &[LogEntry], ignored: &[String]) -> Vec<Group> {
 
 pub const CHECK_SAMPLES: usize = 3;
 pub const MAX_VARIANTS: usize = 16;
+/// How many damaged files one group remembers (the card names a few and gives the number).
+pub const MAX_FILES: usize = 500;
 
 /// A group with everything a diagnosis needs: every time, a few distinct raw lines and the subject names.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -220,8 +233,31 @@ pub struct GroupDetail {
     pub times_us: Vec<i64>,
     pub samples: Vec<String>,
     pub variants: Vec<(String, u64)>,
+    /// The damaged files the lines name, newest first, each once (see `named_file`).
+    pub files: Vec<NamedFile>,
     /// Set for a line that is part of a longer report another line starts (see `Tag::PartOf`): the id of what it belongs to.
     pub part_of: Option<&'static str>,
+}
+
+/// A file a Btrfs line calls damaged: `… root 256 inode 42 offset 0 … (path: srv/data.bin)`. The path starts at the top
+/// of that root (a subvolume or a snapshot), not at `/`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+pub struct NamedFile {
+    pub device: String,
+    pub root: u64,
+    pub inode: u64,
+    pub path: String,
+}
+
+pub fn named_file(message: &str) -> Option<NamedFile> {
+    static R: OnceLock<Regex> = OnceLock::new();
+    if !message.starts_with("BTRFS ") {
+        return None;
+    }
+    let re = R.get_or_init(|| Regex::new(r"^BTRFS [a-z]+ \(device ([A-Za-z0-9-]+)[^)]*\): .{0,20}(?:checksum|i/o) error at logical .*? root (\d+),? inode (\d+) .*?\(path: (.+)$").expect("fixed pattern"));
+    let c = re.captures(message)?;
+    let path = c[4].strip_suffix(')').unwrap_or(&c[4]);
+    Some(NamedFile { device: c[1].to_string(), root: c[2].parse().ok()?, inode: c[3].parse().ok()?, path: path.to_string() })
 }
 
 /// What the check makes of one entry before grouping (see `diagnose::fold`).
@@ -264,6 +300,7 @@ pub fn group_detail_tagged(entries: &[LogEntry], norms: &[String], tags: &[Tag],
     struct Acc {
         d: GroupDetail,
         variants: HashMap<String, u64>,
+        named: std::collections::HashSet<NamedFile>,
     }
     let mut by_key: HashMap<(Option<&'static str>, String), Acc> = HashMap::new();
     let mut ignored_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -301,9 +338,11 @@ pub fn group_detail_tagged(entries: &[LogEntry], norms: &[String], tags: &[Tag],
                 times_us: Vec::new(),
                 samples: Vec::new(),
                 variants: Vec::new(),
+                files: Vec::new(),
                 part_of,
             },
             variants: HashMap::new(),
+            named: Default::default(),
         });
         let d = &mut a.d;
         d.count += 1;
@@ -326,6 +365,11 @@ pub fn group_detail_tagged(entries: &[LogEntry], norms: &[String], tags: &[Tag],
         if let Some(a) = keys[i].as_ref().and_then(|k| by_key.get_mut(k)) {
             if a.d.samples.len() < CHECK_SAMPLES && !a.d.samples.contains(&e.message) {
                 a.d.samples.push(e.message.clone());
+            }
+            if e.source == "kernel" && a.d.files.len() < MAX_FILES {
+                if let Some(f) = named_file(&e.message).filter(|f| a.named.insert(f.clone())) {
+                    a.d.files.push(f);
+                }
             }
         }
     }
@@ -362,6 +406,15 @@ pub const CHECK_FIELDS: &str = "--output-fields=MESSAGE,PRIORITY,SYSLOG_IDENTIFI
 pub const CHECK_MAX_OUTPUT: u64 = 32 * 1024 * 1024;
 /// The check's own time limit for its read; a runner with a tighter limit (`WithTimeout`) keeps its own.
 const CHECK_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// The same for the Logs page, where somebody waits for it.
+const PAGE_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// One read of the log. Output past `max_output` stops the command there: the lines that arrived whole are kept, and
+/// `true` says so.
+fn read_journal(runner: &dyn Runner, argv: &[String], timeout: std::time::Duration, max_output: u64) -> std::io::Result<(crate::runner::Output, bool)> {
+    let opts = crate::runner::RunOpts { stdin: &[], cwd: None, env: &[("LC_ALL", "C")], clear_env: false, timeout, cancel: None, max_output };
+    runner.run_with(argv, &opts).map(|o| (o, false)).or_else(|e| crate::runner::capped_output(e).map(|o| (o, true)))
+}
 
 /// The check's `journalctl` line: the log page's warnings query, asking only for `CHECK_FIELDS`.
 pub fn check_argv(range: Range) -> Vec<String> {
@@ -392,24 +445,12 @@ pub(crate) fn check_read_with(runner: &dyn Runner, argv: Vec<String>, range: Ran
 
 fn check_read_inner(runner: &dyn Runner, argv: Vec<String>, range: Range, ignored: &[String], max_output: u64, tagger: Tagger) -> CheckRead {
     let mut c = CheckRead { readable: true, ..Default::default() };
-    let opts = crate::runner::RunOpts { stdin: &[], cwd: None, env: &[("LC_ALL", "C")], clear_env: false, timeout: CHECK_READ_LIMIT, cancel: None, max_output };
-    let (got, cut) = match runner.run_with(&argv, &opts) {
-        Ok(out) => (Ok(out), false),
-        Err(e) => match crate::runner::capped_output(e) {
-            Ok(kept) => (Ok(kept), true),
-            Err(e) => (Err(e), false),
-        },
-    };
-    match got {
-        Ok(out) if is_permission_problem(&out.stderr) => c.readable = false,
-        Ok(out) if out.status != 0 && !cut => {
-            c.note = Some(if range == Range::PreviousBoot {
-                "There is no earlier session in the log.".into()
-            } else {
-                "The log could not be read just now.".into()
-            });
+    match read_journal(runner, &argv, CHECK_READ_LIMIT, max_output) {
+        Ok((out, _)) if is_permission_problem(&out.stderr) => c.readable = false,
+        Ok((out, cut)) if out.status != 0 && !cut => {
+            c.note = Some(trouble(range, &out.stderr));
         }
-        Ok(out) => {
+        Ok((out, cut)) => {
             let entries = parse_journal(&out.stdout, MAX_MESSAGE);
             c.lines = entries.len();
             c.capped = cut || c.lines >= SUMMARY_LIMIT;
@@ -429,6 +470,20 @@ pub struct FailedUnit {
     pub name: String,
     pub scope: String,
     pub description: String,
+    /// Only for an earlier session: what its log says happened.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub past: Option<PastFail>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+pub struct PastFail {
+    /// "start": it did not start. "slow": it took too long and was ended. "error": it stopped with an error.
+    pub how: &'static str,
+    /// The last time, and how many times in all.
+    pub last_us: i64,
+    pub count: u64,
+    /// The log has it starting once more after the last time.
+    pub again: bool,
 }
 
 #[derive(Deserialize)]
@@ -457,7 +512,7 @@ fn failed_scope(runner: &dyn Runner, scope: &str) -> Option<Vec<FailedUnit>> {
     argv.extend(["--failed", "--output=json", "--no-pager"].map(String::from));
     let out = runner.run_c_locale(&argv).ok()?;
     let rows = serde_json::from_slice::<Vec<UnitRow>>(&out.stdout).ok()?;
-    Some(rows.into_iter().map(|r| FailedUnit { name: r.unit, scope: scope.into(), description: r.description }).collect())
+    Some(rows.into_iter().map(|r| FailedUnit { name: r.unit, scope: scope.into(), description: r.description, past: None }).collect())
 }
 
 /// The same, but `None` unless both scopes ran and their answers parsed: "could not look" is not "nothing failed".
@@ -465,6 +520,124 @@ pub fn failed_units_checked(runner: &dyn Runner) -> Option<Vec<FailedUnit>> {
     let mut all = failed_scope(runner, "system")?;
     all.extend(failed_scope(runner, "user")?);
     Some(all)
+}
+
+// The service manager's own marks for these events (`systemd/sd-messages.h`); its words differ between versions.
+const START_JOB_ENDED: &str = "be02cf6855d2428ba40df7e9d022f03d";
+const FAILED_RESULT: &str = "d9b373ed55a64feb8242e02dbe79a49c";
+const UNIT_STARTED: &str = "39f53479d3a045ac8e11786248231fbf";
+const COREDUMP: &str = "fc2e22bc6ee647b6b90729ab34a250b1";
+const PAST_FIELDS: &str = "--output-fields=MESSAGE_ID,MESSAGE,UNIT,USER_UNIT,_UID,_PID,JOB_RESULT,UNIT_RESULT,COREDUMP_EXE,COREDUMP_PID,COREDUMP_SIGNAL";
+/// Most events read of an earlier session: a unit that fails every minute for a month leaves room for the others.
+const PAST_LIMIT: usize = 50_000;
+/// Most units looked up a second time (for their description, and whether they started again).
+const PAST_LOOKED_UP: usize = 40;
+
+#[derive(Default)]
+struct Past {
+    failed: Vec<FailedUnit>,
+    crashes: Vec<Crash>,
+    /// There were more events than were read: the oldest are not in it.
+    cut: bool,
+}
+
+/// Hands every event to `each`, newest first. `None` when the log could not be read, `true` when there were more than
+/// `limit` (or more than fits).
+fn past_events(runner: &dyn Runner, matches: Vec<String>, limit: usize, mut each: impl FnMut(&serde_json::Value)) -> Option<bool> {
+    let mut argv: Vec<String> = ["journalctl", "-b", "-1", "-o", "json", "--no-pager", "-r", "-n", &limit.to_string(), PAST_FIELDS].map(String::from).into();
+    argv.extend(matches);
+    let (out, cut) = read_journal(runner, &argv, PAGE_READ_LIMIT, CHECK_MAX_OUTPUT).ok().filter(|(o, cut)| (o.status == 0 || *cut) && !is_permission_problem(&o.stderr))?;
+    let mut n = 0;
+    for e in out.stdout.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice(l).ok()) {
+        n += 1;
+        each(&e);
+    }
+    Some(cut || n >= limit)
+}
+
+fn text<'a>(e: &'a serde_json::Value, field: &str) -> &'a str {
+    e[field].as_str().unwrap_or_default()
+}
+
+/// The scope and name of the unit an event is about: the system's from the service manager itself, one's own from the
+/// account `uid`. Anybody else's, and what another program wrote, is left out.
+fn unit_of(e: &serde_json::Value, uid: u32) -> Option<(&'static str, String)> {
+    if !text(e, "UNIT").is_empty() && text(e, "_PID") == "1" {
+        return Some(("system", text(e, "UNIT").to_string()));
+    }
+    (!text(e, "USER_UNIT").is_empty() && text(e, "_UID") == uid.to_string()).then(|| ("user", text(e, "USER_UNIT").to_string()))
+}
+
+/// "Started example.service - Example job." without the first word, the name and the full stop.
+fn description_in(message: &str, name: &str) -> String {
+    let m = message.strip_prefix("Failed to start ").or_else(|| message.strip_prefix("Started ")).unwrap_or_default();
+    let m = m.strip_suffix('.').unwrap_or(m);
+    let m = m.strip_prefix(name).map_or(m, |r| r.strip_prefix(" - ").unwrap_or(r));
+    m.trim().to_string()
+}
+
+/// What failed and what crashed in the session before this one, from that session's own log. `None` when it could not
+/// be read. A start that only waited for something else, and a drive that never turned up, are not services that failed.
+fn past_session(runner: &dyn Runner, uid: u32, limit: usize) -> Option<Past> {
+    let mut p = Past::default();
+    let wanted = vec![format!("MESSAGE_ID={START_JOB_ENDED}"), "+".into(), format!("MESSAGE_ID={FAILED_RESULT}"), "+".into(), format!("MESSAGE_ID={COREDUMP}")];
+    // Newest first: the first event met for a unit is its last one.
+    p.cut = past_events(runner, wanted, limit, |e| {
+        let at: i64 = text(e, "__REALTIME_TIMESTAMP").parse().unwrap_or(0);
+        let id = text(e, "MESSAGE_ID");
+        if id == COREDUMP {
+            p.crashes.push(Crash { id: format!("{at}-{}", text(e, "COREDUMP_PID")), time_s: at / 1_000_000, exe: text(e, "COREDUMP_EXE").into(), signal: text(e, "COREDUMP_SIGNAL").parse().map(crate::crashes::signal_name).unwrap_or_default() });
+            return;
+        }
+        let job = id == START_JOB_ENDED;
+        let how = match (job, text(e, "JOB_RESULT"), text(e, "UNIT_RESULT")) {
+            (true, "failed" | "timeout" | "assert", _) => "start",
+            (true, ..) => return,
+            (false, _, "timeout") => "slow",
+            _ => "error",
+        };
+        let Some((scope, name)) = unit_of(e, uid).filter(|(_, n)| !n.ends_with(".device")) else { return };
+        let i = p.failed.iter().position(|f| f.scope == scope && f.name == name).unwrap_or_else(|| {
+            p.failed.push(FailedUnit { name: name.clone(), scope: scope.into(), description: String::new(), past: Some(PastFail { how, last_us: at, count: 0, again: false }) });
+            p.failed.len() - 1
+        });
+        if job {
+            p.failed[i].description = description_in(text(e, "MESSAGE"), &name);
+        } else if let Some(f) = &mut p.failed[i].past {
+            // A start that failed logs both events; this one is there for every failure.
+            f.count += 1;
+        }
+    })?;
+    if p.failed.is_empty() {
+        return Some(p);
+    }
+    let named = |scope: &str, field: &str| -> Vec<String> {
+        let units: Vec<String> = p.failed.iter().take(PAST_LOOKED_UP).filter(|f| f.scope == scope).map(|f| format!("{field}={}", f.name)).collect();
+        if units.is_empty() { units } else { [vec![format!("MESSAGE_ID={UNIT_STARTED}")], units].concat() }
+    };
+    let (system, user) = (named("system", "UNIT"), named("user", "USER_UNIT"));
+    let or = if system.is_empty() || user.is_empty() { vec![] } else { vec!["+".to_string()] };
+    // Without an answer nothing is said about a later start.
+    past_events(runner, [system, or, user].concat(), limit, |e| {
+        let Some((scope, name)) = unit_of(e, uid) else { return };
+        let Some(f) = p.failed.iter_mut().find(|f| f.scope == scope && f.name == name) else { return };
+        if f.description.is_empty() {
+            f.description = description_in(text(e, "MESSAGE"), &name);
+        }
+        if let Some(past) = &mut f.past {
+            past.again |= text(e, "__REALTIME_TIMESTAMP").parse::<i64>().is_ok_and(|t| t > past.last_us);
+        }
+    });
+    for past in p.failed.iter_mut().filter_map(|f| f.past.as_mut()) {
+        past.count = past.count.max(1);
+    }
+    Some(p)
+}
+
+/// Why `journalctl` gave nothing: no session before this one, or the log could not be read.
+fn trouble(range: Range, stderr: &[u8]) -> String {
+    let none = range == Range::PreviousBoot && String::from_utf8_lossy(stderr).to_lowercase().contains("boot");
+    if none { "There is no earlier session in the log.".into() } else { "The log could not be read just now.".into() }
 }
 
 /// Backslash-escape every character that means something in a regular expression.
@@ -536,8 +709,16 @@ pub fn context_argv(cursor: &str) -> (Vec<String>, Vec<String>) {
 #[derive(Serialize)]
 pub struct Summary {
     pub crashes: Vec<Crash>,
+    /// False when the crashes could not be listed: an empty list then says nothing.
+    pub crashes_known: bool,
     pub failed: Vec<FailedUnit>,
+    /// The scopes ("system", "user") whose services could not be asked.
+    pub failed_unread: Vec<&'static str>,
+    /// An earlier session had more failures and crashes than were read: the oldest are not in the two lists.
+    pub past_cut: bool,
     pub groups: Vec<Group>,
+    /// Different messages left out because the owner chose to ignore them.
+    pub ignored: usize,
     pub truncated: bool,
     pub readable: bool,
     pub note: Option<String>,
@@ -571,7 +752,8 @@ fn crash_in_range(c: &Crash, range: Range, now_s: i64, boot_s: i64, midnight_s: 
         Range::ThisBoot => c.time_s >= boot_s,
         Range::LastHour => c.time_s >= now_s - 3600,
         Range::Today => c.time_s >= midnight_s,
-        Range::PreviousBoot => c.time_s < boot_s,
+        // Told by that session's own log, not by the clock (`past_session`).
+        Range::PreviousBoot => false,
     }
 }
 
@@ -582,24 +764,38 @@ pub fn summary(runner: &dyn Runner, range: Range, ignored: &[String], now_s: i64
 
 /// `summary` with local midnight given (so it can be tested in any time zone).
 pub fn summary_at(runner: &dyn Runner, range: Range, ignored: &[String], now_s: i64, boot_s: i64, midnight_s: i64) -> Summary {
-    let mut crashes: Vec<Crash> = crate::crashes::list_crashes(runner).into_iter().filter(|c| crash_in_range(c, range, now_s, boot_s, midnight_s)).collect();
-    crashes.sort_by_key(|c| std::cmp::Reverse(c.time_s));
-    let failed = if range == Range::PreviousBoot { Vec::new() } else { failed_units(runner) };
-    let mut s = Summary { crashes, failed, groups: Vec::new(), truncated: false, readable: true, note: None };
-    let argv = journal_argv(range, MinLevel::Errors, None, None, SUMMARY_LIMIT, None);
-    match runner.run_c_locale(&argv) {
-        Ok(out) if is_permission_problem(&out.stderr) => s.readable = false,
-        Ok(out) if out.status != 0 => {
-            s.note = Some(if range == Range::PreviousBoot {
-                "There is no earlier session in the log.".into()
-            } else {
-                "The log could not be read just now.".into()
-            });
+    let mut s = Summary { crashes: Vec::new(), crashes_known: true, failed: Vec::new(), failed_unread: Vec::new(), past_cut: false, groups: Vec::new(), ignored: 0, truncated: false, readable: true, note: None };
+    if range == Range::PreviousBoot {
+        // SAFETY: `getuid` only returns a number.
+        match past_session(runner, unsafe { libc::getuid() }, PAST_LIMIT) {
+            Some(p) => (s.crashes, s.failed, s.past_cut) = (p.crashes, p.failed, p.cut),
+            None => (s.crashes_known, s.failed_unread) = (false, vec!["system", "user"]),
         }
-        Ok(out) => {
+    } else {
+        let listed = crate::crashes::list_crashes_checked(runner);
+        s.crashes_known = listed.is_some();
+        s.crashes = listed.unwrap_or_default().into_iter().filter(|c| crash_in_range(c, range, now_s, boot_s, midnight_s)).collect();
+        for scope in ["system", "user"] {
+            match failed_scope(runner, scope) {
+                Some(rows) => s.failed.extend(rows),
+                None => s.failed_unread.push(scope),
+            }
+        }
+    }
+    s.crashes.sort_by_key(|c| std::cmp::Reverse(c.time_s));
+    let argv = journal_argv(range, MinLevel::Errors, None, None, SUMMARY_LIMIT, None);
+    match read_journal(runner, &argv, PAGE_READ_LIMIT, CHECK_MAX_OUTPUT) {
+        Ok((out, _)) if is_permission_problem(&out.stderr) => s.readable = false,
+        Ok((out, cut)) if out.status != 0 && !cut => {
+            s.note = Some(trouble(range, &out.stderr));
+        }
+        Ok((out, cut)) => {
             let entries = parse_journal(&out.stdout, MAX_MESSAGE);
-            s.truncated = entries.len() >= SUMMARY_LIMIT;
+            s.truncated = cut || entries.len() >= SUMMARY_LIMIT;
             s.groups = group(&entries, ignored);
+            if !ignored.is_empty() {
+                s.ignored = group(&entries, &[]).len() - s.groups.len();
+            }
         }
         Err(_) => s.note = Some("The log could not be read just now.".into()),
     }
@@ -615,6 +811,8 @@ pub struct Raw {
     pub entries: Vec<LogEntry>,
     pub next_cursor: Option<String>,
     pub readable: bool,
+    /// Why there are no lines, when that is not simply "nothing matches".
+    pub note: Option<String>,
 }
 
 /// One page of the plain log, newest first. Pages chain with `--cursor <c> -r`:
@@ -628,12 +826,14 @@ pub fn raw(runner: &dyn Runner, range: Range, min: MinLevel, source: Option<&str
         return Err("That place in the log is not valid.".into());
     }
     let argv = journal_argv(range, min, source, search, PAGE + 2, before_cursor);
-    let out = runner.run_c_locale(&argv).map_err(|e| format!("Could not read the log: {e}"))?;
+    let (out, cut) = read_journal(runner, &argv, PAGE_READ_LIMIT, CHECK_MAX_OUTPUT).map_err(|e| format!("Could not read the log: {e}"))?;
     if is_permission_problem(&out.stderr) {
-        return Ok(Raw { entries: Vec::new(), next_cursor: None, readable: false });
+        return Ok(Raw { entries: Vec::new(), next_cursor: None, readable: false, note: None });
     }
-    if out.status != 0 {
-        return Ok(Raw { entries: Vec::new(), next_cursor: None, readable: true });
+    if out.status != 0 && !cut {
+        // A search without a match ends like this too, without a word.
+        let note = (!out.stderr.trim_ascii().is_empty()).then(|| trouble(range, &out.stderr));
+        return Ok(Raw { entries: Vec::new(), next_cursor: None, readable: true, note });
     }
     let mut entries = parse_journal(&out.stdout, MAX_MESSAGE);
     if before_cursor.is_some() && !entries.is_empty() {
@@ -642,7 +842,7 @@ pub fn raw(runner: &dyn Runner, range: Range, min: MinLevel, source: Option<&str
     let more = entries.len() > PAGE;
     entries.truncate(PAGE);
     let next_cursor = more.then(|| entries.last().map(|e| e.cursor.clone())).flatten();
-    Ok(Raw { entries, next_cursor, readable: true })
+    Ok(Raw { entries, next_cursor, readable: true, note: None })
 }
 
 #[derive(Serialize)]
@@ -658,11 +858,11 @@ pub fn context(runner: &dyn Runner, cursor: &str) -> Result<Context, String> {
         return Err("That log entry is not valid.".into());
     }
     let (b, a) = context_argv(cursor);
-    let read = |argv: &[String]| -> Vec<LogEntry> {
-        runner.run_c_locale(argv).map(|o| parse_journal(&o.stdout, MAX_MESSAGE)).unwrap_or_default()
+    let read = |argv: &[String]| -> Result<Vec<LogEntry>, String> {
+        read_journal(runner, argv, PAGE_READ_LIMIT, CHECK_MAX_OUTPUT).map(|(o, _)| parse_journal(&o.stdout, MAX_MESSAGE)).map_err(|e| format!("Could not read the log: {e}"))
     };
-    let mut before = read(&b);
-    let mut after = read(&a);
+    let mut before = read(&b)?;
+    let mut after = read(&a)?;
     let entry = if before.is_empty() { None } else { Some(before.remove(0)) };
     if !after.is_empty() {
         after.remove(0);
@@ -795,6 +995,25 @@ mod tests {
     }
 
     #[test]
+    fn a_checksum_line_names_its_file_and_a_group_keeps_every_name() {
+        let line = |root: u64, inode: u64, path: &str| format!("BTRFS warning (device dm-0): scrub: checksum error at logical 123456 on dev /dev/mapper/example-root, physical 654321 root {root} inode {inode} offset 0 length 4096 links 1 (path: {path})");
+        let f = named_file(&line(256, 42, "home/maren/notes (old).txt")).unwrap();
+        assert_eq!((f.device.as_str(), f.root, f.inode, f.path.as_str()), ("dm-0", 256, 42, "home/maren/notes (old).txt"));
+        // The wording of other kernels, and a device with its state behind it.
+        let f = named_file("BTRFS warning (device sda2 state C): checksum error at logical 1 mirror 1 root 5 inode 7 offset 0 length 4096 links 1 (path: a.bin)").unwrap();
+        assert_eq!((f.device.as_str(), f.root, f.inode, f.path.as_str()), ("sda2", 5, 7, "a.bin"));
+        assert_eq!(named_file("BTRFS warning (device sda2): csum failed root 5 ino 7 off 0 csum 0x1 expected csum 0x2 mirror 1"), None);
+        // Names that differ only in their numbers share one group; more of them are kept than there are samples.
+        let e: Vec<LogEntry> = (0..9).map(|i| entry("kernel", &line(256, 100 + i, &format!("photos/IMG_{i:04}.jpg")), i as i64)).collect();
+        let (g, _) = group_detail(&e, &[]);
+        assert_eq!((g.len(), g[0].samples.len(), g[0].files.len()), (1, 3, 9));
+        // The same line again adds nothing, and only the kernel is believed.
+        let twice = [e[0].clone(), LogEntry { time_us: 99, ..e[0].clone() }, LogEntry { source: "example-app".into(), ..e[1].clone() }];
+        let (g, _) = group_detail(&twice, &[]);
+        assert_eq!(g.iter().map(|g| g.files.len()).sum::<usize>(), 1);
+    }
+
+    #[test]
     fn check_read_reads_warnings_and_says_when_capped() {
         let r = FakeRunner::new().reply(&["journalctl"], 0, WARNINGS, b"");
         let c = check_read(&r, Range::Today, &[]);
@@ -888,6 +1107,10 @@ mod tests {
         assert_eq!(k("WARNING: CPU: 3 PID: 1234 at drivers/gpu/drm/i915/x.c:1234 drm_wait_one_vblank+0x1a/0x50"), "WARNING: CPU: <n> PID: <n> at drivers/gpu/drm/i915/x.c:1234 drm_wait_one_vblank+<hex>/<hex>");
         assert_eq!(k("WARNING: nvidia-drm/nvidia-drm-crtc.h:123 at f+0x1/0x2 [nvidia_drm], CPU#3: kworker/u64:7/1234"), "WARNING: nvidia-drm/nvidia-drm-crtc.h:123 at f+<hex>/<hex> [nvidia_drm], CPU#<n>: kworker/u<n>:<n>/<n>");
         assert_eq!(k("WARNING: the example setting is old, 3 times"), "WARNING: the example setting is old, <n> times");
+        // Error 28 is a full drive, and "phys_seg 0" a request without data: not the same message as any other number.
+        assert_eq!(k("BTRFS error (device dm-0): Transaction 7 aborted (error -28)"), "BTRFS error (device dm-<n>): Transaction <n> aborted (-ENOSPC)");
+        assert_eq!(k("BTRFS error (device dm-0): Transaction 28 aborted (error -5)"), "BTRFS error (device dm-<n>): Transaction <n> aborted (error -<n>)");
+        assert_eq!(k("critical target error, dev sdb, sector 0 op 0x1:(WRITE) flags 0x800 phys_seg 0 prio class 0"), "critical target error, dev sdb, sector <n> op <hex>:(WRITE) flags <hex> phys_seg 0 prio class <n>");
         // Only the kernel's: no other program's key changes.
         let line = "WARNING: config.c:123 at load+0x1/0x2";
         assert_eq!(normalize_for("example-app", line), "WARNING: config.c:<n> at load+<hex>/<hex>");
@@ -1079,6 +1302,138 @@ mod tests {
         assert_eq!(failed_units_checked(&empty), Some(vec![]), "a good read of nothing is nothing");
     }
 
+    fn event(us: i64, id: &str, fields: &[(&str, &str)]) -> String {
+        let mut o = serde_json::Map::new();
+        for (k, v) in [("__REALTIME_TIMESTAMP", us.to_string().as_str()), ("MESSAGE_ID", id)].iter().chain(fields) {
+            o.insert(k.to_string(), serde_json::Value::String(v.to_string()));
+        }
+        format!("{}\n", serde_json::Value::Object(o))
+    }
+
+    /// An earlier session as its log has it (newest first, like `-r`), for the account with number 1234.
+    fn past_events() -> String {
+        [
+            event(9_000_000, FAILED_RESULT, &[("UNIT", "user@1234.service"), ("_PID", "1"), ("UNIT_RESULT", "timeout"), ("MESSAGE", "user@1234.service: Failed with result 'timeout'.")]),
+            event(8_000_000, START_JOB_ENDED, &[("UNIT", "example-sync.service"), ("_PID", "1"), ("JOB_TYPE", "start"), ("JOB_RESULT", "failed"), ("MESSAGE", "Failed to start example-sync.service - Example sync job.")]),
+            event(7_999_000, FAILED_RESULT, &[("UNIT", "example-sync.service"), ("_PID", "1"), ("UNIT_RESULT", "exit-code"), ("MESSAGE", "example-sync.service: Failed with result 'exit-code'.")]),
+            event(7_000_000, FAILED_RESULT, &[("USER_UNIT", "example-portal.service"), ("_PID", "900"), ("_UID", "1234"), ("UNIT_RESULT", "signal"), ("MESSAGE", "example-portal.service: Failed with result 'signal'.")]),
+            // Somebody else's, a job that was only tidied away, one that waited for another, and a device: not services that failed here.
+            event(6_000_000, FAILED_RESULT, &[("USER_UNIT", "example-greeter.service"), ("_PID", "800"), ("_UID", "960"), ("UNIT_RESULT", "exit-code"), ("MESSAGE", "x")]),
+            event(5_000_000, START_JOB_ENDED, &[("UNIT", "dev-sda1.device"), ("_PID", "1"), ("JOB_TYPE", "start"), ("JOB_RESULT", "collected"), ("MESSAGE", "Unnecessary job was removed for /dev/sda1.")]),
+            event(4_000_000, START_JOB_ENDED, &[("UNIT", "games.mount"), ("_PID", "1"), ("JOB_TYPE", "start"), ("JOB_RESULT", "dependency"), ("MESSAGE", "Dependency failed for /games.")]),
+            event(3_500_000, START_JOB_ENDED, &[("UNIT", "dev-sdb1.device"), ("_PID", "1"), ("JOB_TYPE", "start"), ("JOB_RESULT", "timeout"), ("MESSAGE", "Timed out waiting for device /dev/sdb1.")]),
+            // Not written by the service manager.
+            event(3_000_000, FAILED_RESULT, &[("UNIT", "made-up.service"), ("_PID", "4242"), ("UNIT_RESULT", "exit-code"), ("MESSAGE", "x")]),
+            event(2_000_000, FAILED_RESULT, &[("USER_UNIT", "example-portal.service"), ("_PID", "900"), ("_UID", "1234"), ("UNIT_RESULT", "signal"), ("MESSAGE", "x")]),
+            event(1_000_000, COREDUMP, &[("COREDUMP_EXE", "/usr/bin/example-app"), ("COREDUMP_PID", "77"), ("COREDUMP_SIGNAL", "11"), ("MESSAGE", "Process 77 (example-app) dumped core.")]),
+        ]
+        .concat()
+    }
+
+    fn started() -> String {
+        [
+            event(7_500_000, UNIT_STARTED, &[("USER_UNIT", "example-portal.service"), ("_UID", "1234"), ("_PID", "900"), ("MESSAGE", "Started example-portal.service - Example portal.")]),
+            event(500_000, UNIT_STARTED, &[("UNIT", "user@1234.service"), ("_PID", "1"), ("MESSAGE", "Started User Manager for UID 1234.")]),
+        ]
+        .concat()
+    }
+
+    fn past_runner(events: &str) -> FakeRunner {
+        let events = events.to_string();
+        let started = started();
+        FakeRunner::new()
+            .reply(&["journalctl", "-b", "-1", "-o"], 0, events.as_bytes(), b"")
+            .reply(&["journalctl", "-b", "-1", "-o", "json", "--no-pager", "-r", "-n", "50000", PAST_FIELDS, "MESSAGE_ID=39f53479d3a045ac8e11786248231fbf"], 0, started.as_bytes(), b"")
+            .reply(&["journalctl", "-b", "-1", "-p"], 0, b"", b"")
+    }
+
+    #[test]
+    fn an_earlier_session_names_what_failed_and_crashed_in_it_from_its_own_log() {
+        let r = past_runner(&past_events());
+        let p = past_session(&r, 1234, PAST_LIMIT).unwrap();
+        let rows: Vec<(&str, &str, &str, PastFail)> = p.failed.iter().map(|f| (f.name.as_str(), f.scope.as_str(), f.description.as_str(), f.past.unwrap())).collect();
+        assert_eq!(
+            rows,
+            [
+                ("user@1234.service", "system", "User Manager for UID 1234", PastFail { how: "slow", last_us: 9_000_000, count: 1, again: false }),
+                ("example-sync.service", "system", "Example sync job", PastFail { how: "start", last_us: 8_000_000, count: 1, again: false }),
+                ("example-portal.service", "user", "Example portal", PastFail { how: "error", last_us: 7_000_000, count: 2, again: true }),
+            ]
+        );
+        assert_eq!(p.crashes, [Crash { id: "1000000-77".into(), time_s: 1, exe: "/usr/bin/example-app".into(), signal: "SIGSEGV".into() }]);
+        // Everything is asked of that session only.
+        assert!(r.calls().iter().all(|c| c[..3] == ["journalctl", "-b", "-1"]), "{:?}", r.calls());
+        assert!(r.calls()[1].contains(&"UNIT=example-sync.service".to_string()) && r.calls()[1].contains(&"USER_UNIT=example-portal.service".to_string()));
+    }
+
+    #[test]
+    fn a_session_without_failures_is_known_to_have_none_and_an_unread_one_is_not_known() {
+        let r = past_runner("");
+        let sm = summary(&r, Range::PreviousBoot, &[], 1_800_000_000, 1_700_000_000);
+        assert!(sm.failed.is_empty() && sm.crashes.is_empty() && sm.failed_unread.is_empty() && sm.crashes_known && sm.note.is_none());
+        assert_eq!(r.calls().len(), 2, "nothing to look up when nothing failed");
+        assert!(!r.calls().iter().any(|c| c[0] != "journalctl"), "what fails now says nothing about then");
+        // Its errors can be read, the rest cannot.
+        let r = FakeRunner::new().reply(&["journalctl", "-b", "-1", "-p"], 0, b"", b"");
+        let sm = summary(&r, Range::PreviousBoot, &[], 1_800_000_000, 1_700_000_000);
+        assert_eq!((sm.failed_unread, sm.crashes_known, sm.note), (vec!["system", "user"], false, None));
+    }
+
+    #[test]
+    fn a_unit_that_fails_every_minute_does_not_push_another_out() {
+        let fail = |at: i64, unit: &str| event(at, FAILED_RESULT, &[("UNIT", unit), ("_PID", "1"), ("UNIT_RESULT", "exit-code"), ("MESSAGE", "x")]);
+        let mut events: Vec<String> = (1..=6000).rev().map(|i| fail(i * 60_000_000, "example-loop.service")).collect();
+        events.push(fail(2_000_000, "example-sync.service"));
+        events.push(event(1_000_000, COREDUMP, &[("COREDUMP_EXE", "/usr/bin/example-app"), ("COREDUMP_PID", "77"), ("COREDUMP_SIGNAL", "11"), ("MESSAGE", "x")]));
+        let r = past_runner(&events.concat());
+        let p = past_session(&r, 1234, PAST_LIMIT).unwrap();
+        assert_eq!(p.failed.iter().map(|f| (f.name.as_str(), f.past.unwrap().count)).collect::<Vec<_>>(), [("example-loop.service", 6000), ("example-sync.service", 1)]);
+        assert_eq!((p.crashes.len(), p.cut), (1, false));
+        let asked: usize = r.calls()[0].iter().skip_while(|a| *a != "-n").nth(1).unwrap().parse().unwrap();
+        assert!(asked >= 50_000, "{asked}");
+        // More than that is not read, and it is known.
+        assert!(past_session(&r, 1234, events.len()).unwrap().cut);
+    }
+
+    #[test]
+    fn a_log_that_does_not_answer_in_time_is_not_known() {
+        use crate::runner::Stuck;
+        assert!(past_session(&Stuck, 1234, PAST_LIMIT).is_none());
+        let sm = summary(&Stuck, Range::PreviousBoot, &[], 5, 0);
+        assert_eq!((sm.failed_unread, sm.crashes_known, sm.note.as_deref()), (vec!["system", "user"], false, Some("The log could not be read just now.")));
+        assert!(raw(&Stuck, Range::Today, MinLevel::Errors, None, None, None).is_err());
+        assert!(context(&Stuck, "s=abc;i=1").is_err());
+    }
+
+    #[test]
+    fn what_could_not_be_looked_at_is_told_apart_from_nothing() {
+        let sys = ["systemctl", "--failed"];
+        let r = FakeRunner::new().reply(&["journalctl"], 0, b"", b"").reply(&sys, 0, b"[]", b"").reply(&["coredumpctl"], 1, b"", b"No coredumps found.\n");
+        let sm = summary(&r, Range::ThisBoot, &[], 5, 0);
+        assert_eq!((sm.failed.len(), sm.failed_unread, sm.crashes_known), (0, vec!["user"], true));
+        let r = FakeRunner::new().reply(&["journalctl"], 0, b"", b"");
+        let sm = summary(&r, Range::ThisBoot, &[], 5, 0);
+        assert_eq!((sm.failed_unread, sm.crashes_known), (vec!["system", "user"], false));
+    }
+
+    #[test]
+    fn errors_that_are_all_ignored_are_counted_so_none_is_not_said_of_them() {
+        let r = full_runner();
+        let keys: Vec<String> = summary(&r, Range::ThisBoot, &[], 1_800_000_000, 0).groups.into_iter().map(|g| g.key).collect();
+        let sm = summary(&r, Range::ThisBoot, &keys, 1_800_000_000, 0);
+        assert_eq!((sm.groups.len(), sm.ignored), (0, keys.len()));
+        assert_eq!(summary(&r, Range::ThisBoot, &[], 1_800_000_000, 0).ignored, 0);
+    }
+
+    #[test]
+    fn a_log_page_that_could_not_be_read_says_so_and_a_search_without_a_match_does_not() {
+        let page = |status, err: &[u8], range, search| raw(&FakeRunner::new().reply(&["journalctl"], status, b"", err), range, MinLevel::Errors, None, search, None).unwrap().note;
+        assert_eq!(page(1, b"", Range::Today, Some("zzz")), None);
+        assert_eq!(page(1, b"Failed to open files: Input/output error", Range::Today, None).as_deref(), Some("The log could not be read just now."));
+        assert_eq!(page(1, b"No journal boot entry found for the specified boot (-1).", Range::PreviousBoot, None).as_deref(), Some("There is no earlier session in the log."));
+        assert_eq!(page(1, b"Failed to open files: Input/output error", Range::PreviousBoot, None).as_deref(), Some("The log could not be read just now."));
+    }
+
     #[test]
     fn failed_units_survive_missing_systemctl() {
         assert!(failed_units(&FakeRunner::new()).is_empty());
@@ -1112,8 +1467,6 @@ mod tests {
         let first = all.iter().map(|c| c.time_s).min().unwrap();
         let after_first = summary(&r, Range::ThisBoot, &[], 1_800_000_000, first + 1).crashes;
         assert_eq!(after_first.len(), all.len() - 1);
-        let prev = summary(&r, Range::PreviousBoot, &[], 1_800_000_000, first + 1).crashes;
-        assert_eq!(prev.len(), 1);
         let last = all.iter().map(|c| c.time_s).max().unwrap();
         assert_eq!(summary(&r, Range::LastHour, &[], last + 60, 0).crashes.len(), 1);
         assert!(!summary_at(&r, Range::Today, &[], last + 60, 0, last - 100).crashes.is_empty());

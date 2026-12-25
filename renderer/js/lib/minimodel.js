@@ -2,6 +2,7 @@
 // of Settings. Pure; the window draws them.
 import { levelFor } from './motion.js';
 import { percent, temp } from './format.js';
+import { usedPct } from './space.js';
 
 const RANK = { calm: 0, warn: 1, alarm: 2 };
 export const worst = (levels) => levels.reduce((a, b) => (RANK[b] > RANK[a] ? b : a), 'calm');
@@ -15,7 +16,7 @@ export function miniDials(s, limits = {}) {
   const g = mainGpu(s);
   const d = mainDrive(s);
   const memPct = pct(s.mem?.used_kb, s.mem?.total_kb);
-  const drivePct = d ? pct(d.used_bytes, d.total_bytes) : null;
+  const drivePct = d ? usedPct(d) : null;
   return [
     { id: 'cpu', name: 'Processor', color: 'var(--c1)', value: s.cpu?.load_pct ?? 0, label: percent(s.cpu?.load_pct), level: levelFor(s.cpu?.temp_c, limits.cpu_temp) },
     { id: 'gpu', name: 'Graphics', color: 'var(--c2)', value: g?.load_pct ?? 0, label: g ? percent(g.load_pct) : '—', level: levelFor(g?.temp_c, limits.gpu_temp) },

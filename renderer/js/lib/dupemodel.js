@@ -10,8 +10,28 @@ export function groupTitle(group) {
   return `${group.copies.length} identical files, ${bytes(group.size)} each`;
 }
 
+/** What removing the extras gives back: nothing when all copies are the same blocks on the drive. */
+function couldFree(what, size, atMost) {
+  if (!size) return `${what} would free no space: the copies share it.`;
+  return `${what} could free ${atMost ? 'up to ' : ''}${bytes(size)}.`;
+}
+
+export const groupSpace = (g) => couldFree('Removing the extras', g.wasted, g.at_most);
+
+/** The confirm dialog's sentence about the space of the ticked copies. */
+export function spaceSentence(groups, picked) {
+  const mine = groups.filter((g) => tickedIn(g, picked) > 0);
+  if (mine.length && mine.every((g) => !g.wasted)) return 'They share their space with the copies that stay, so no space is freed.';
+  return mine.some((g) => g.at_most || !g.wasted) ? 'Up to that much space is freed when the trash is emptied.' : 'The space is freed when the trash is emptied.';
+}
+
 export function copyView(c, nowS) {
-  return { name: c.name, folder: c.folder, path: c.path, changed: `changed ${agoText(c.mtime_s, nowS)}`, opened: `opened ${agoText(c.atime_s, nowS)}` };
+  return { name: c.name, folder: c.folder, path: c.path, changed: `changed ${agoText(c.mtime_s, nowS)}`, opened: c.opened_known === false ? 'last opened: not known' : `opened ${agoText(c.atime_s, nowS)}` };
+}
+
+/** Said once above the groups when a copy is on a drive that keeps no opening times (empty otherwise). */
+export function openedNote(groups) {
+  return groups.some((g) => g.copies.some((c) => c.opened_known === false)) ? 'Where it says "last opened: not known", the drive does not note when files are opened.' : '';
 }
 
 // Every copy but one: the newest (by the time it was last changed). Equal times keep the first one listed.
@@ -70,7 +90,7 @@ export function progressLine(s) {
 export function finishedLine(s, shown = s.groups, total = s.groups) {
   if (s.note && s.groups === 0) return s.note;
   const n = s.groups;
-  let t = `Found ${n} ${n === 1 ? 'group' : 'groups'} of identical files in ${s.folder}. Removing the extra copies could free ${bytes(s.wasted_bytes)}.`;
+  let t = `Found ${n} ${n === 1 ? 'group' : 'groups'} of identical files in ${s.folder}. ${couldFree('Removing the extra copies', s.wasted_bytes, s.at_most)}`;
   if (total > shown) t += ` Showing the ${shown} with the most to free.`;
   if (s.unreadable) t += ` ${files(s.unreadable)} could not be read and were left out.`;
   if (s.note) t += ` ${s.note}`;

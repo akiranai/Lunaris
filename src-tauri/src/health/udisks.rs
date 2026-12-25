@@ -7,6 +7,7 @@ use super::verdict::{verdict, DriveKind, RawDrive};
 use super::DriveHealth;
 use crate::runner::Runner;
 use serde_json::Value;
+use std::path::Path;
 
 pub(crate) const BUS: &str = "org.freedesktop.UDisks2";
 pub(crate) const ROOT: &str = "/org/freedesktop/UDisks2";
@@ -85,6 +86,51 @@ fn whole_disk_device(objects: &serde_json::Map<String, Value>, drive_path: &str)
         .collect();
     found.sort();
     found.into_iter().next().map(|(_, d)| d).unwrap_or_default()
+}
+
+/// The kernel's own serial number (`None` where it gives none) and model name of a physical disk under `block`
+/// (`/sys/block`); `None` for anything that is not one.
+pub(crate) fn kernel_disk(block: &Path, name: &str) -> Option<(Option<String>, String)> {
+    let read = |what: &str| std::fs::read_to_string(block.join(name).join(what)).map(|t| t.trim().to_string()).unwrap_or_default();
+    if !block.join(name).join("device").is_dir() || read("hidden") == "1" {
+        return None;
+    }
+    // Empty or only zeros is a maker's placeholder, not a serial.
+    let serial = Some(read("device/serial")).filter(|s| s.bytes().any(|b| b.is_ascii_alphanumeric() && b != b'0'));
+    Some((serial, read("device/model")))
+}
+
+/// Fills in the device of every card that has none: some versions of the disk service (2.12.1) do not say which block
+/// device is an NVMe drive. The kernel does, by the serial number; where it gives no serial, by the model. A match must be
+/// the only one on both sides; otherwise the card stays without a device.
+pub fn name_devices(drives: &mut [DriveHealth], block: &Path, salt: &str) {
+    if drives.iter().all(|d| !d.device.is_empty()) {
+        return;
+    }
+    let names = std::fs::read_dir(block).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok());
+    // (device, the id its serial gives, model)
+    let disks: Vec<(String, Option<String>, String)> = names
+        .filter_map(|n| kernel_disk(block, &n).map(|(serial, model)| (format!("/dev/{n}"), serial.map(|s| short_id(&s, "", salt)), model)))
+        .collect();
+    for i in 0..drives.len() {
+        let id = drives[i].id.clone();
+        let hits: Vec<_> = disks.iter().filter(|d| d.1.as_ref() == Some(&id)).collect();
+        if let ([hit], true, 1) = (hits.as_slice(), drives[i].device.is_empty(), drives.iter().filter(|d| d.id == id).count()) {
+            if drives.iter().all(|d| d.device != hit.0) {
+                drives[i].device = hit.0.clone();
+            }
+        }
+    }
+    let free: Vec<_> = disks.iter().filter(|d| drives.iter().all(|c| c.device != d.0)).collect();
+    let open: Vec<String> = drives.iter().filter(|d| d.device.is_empty()).map(|d| d.model.clone()).collect();
+    for card in drives.iter_mut().filter(|d| d.device.is_empty() && !d.model.is_empty()) {
+        let hits: Vec<_> = free.iter().filter(|d| d.2 == card.model).collect();
+        if let ([hit], 1) = (hits.as_slice(), open.iter().filter(|m| **m == card.model).count()) {
+            if hit.1.is_none() {
+                card.device = hit.0.clone();
+            }
+        }
+    }
 }
 
 fn nvme_numbers(runner: &dyn Runner, path: &str, raw: &mut RawDrive, h: &mut DriveHealth) {
@@ -462,5 +508,53 @@ mod tests {
         assert!(!safe_drive_path("/org/freedesktop/UDisks2/drives/x y"));
         assert!(!safe_drive_path("/org/freedesktop/UDisks2/drives/"));
         assert!(!safe_drive_path("/org/freedesktop/UDisks2/block_devices/sda"));
+    }
+
+    #[test]
+    fn a_card_without_a_device_gets_it_from_the_serial_number_or_not_at_all() {
+        let d = tempfile::tempdir().unwrap();
+        let put = |disk: &str, what: &str, text: &str| {
+            std::fs::create_dir_all(d.path().join(disk).join("device")).unwrap();
+            std::fs::write(d.path().join(disk).join(what), text).unwrap();
+        };
+        let clear = || std::fs::read_dir(d.path()).unwrap().flatten().for_each(|e| std::fs::remove_dir_all(e.path()).unwrap());
+        let card = |serial: &str, model: &str, device: &str| DriveHealth { id: short_id(serial, "/some/path", SALT), model: model.into(), device: device.into(), ..Default::default() };
+        let named = |cards: &[DriveHealth]| {
+            let mut v = cards.to_vec();
+            name_devices(&mut v, d.path(), SALT);
+            v.into_iter().map(|d| d.device).collect::<Vec<_>>()
+        };
+        // By serial number, padded as the kernel gives it, also for two drives of one model. A volume is no drive.
+        put("nvme0n1", "device/serial", "EXAMPLE1            \n");
+        put("nvme1n1", "device/serial", "EXAMPLE2            \n");
+        put("nvme0n1", "device/model", "Example SSD    \n");
+        put("nvme1n1", "device/model", "Example SSD    \n");
+        std::fs::create_dir_all(d.path().join("dm-0")).unwrap();
+        let two = [card("EXAMPLE2", "Example SSD", ""), card("EXAMPLE1", "Example SSD", "")];
+        assert_eq!(named(&two), ["/dev/nvme1n1", "/dev/nvme0n1"]);
+        // A serial that is there and is another one: not that drive, whatever the model says.
+        assert_eq!(named(&[card("EXAMPLE3", "Example SSD", "/dev/nvme1n1"), card("EXAMPLE4", "Example SSD", "")]), ["/dev/nvme1n1", ""]);
+        // The hidden path of a drive is not a second drive; two parts of one drive (or two drives that share a serial) are.
+        put("nvme0c0n1", "device/serial", "EXAMPLE1\n");
+        put("nvme0c0n1", "hidden", "1\n");
+        assert_eq!(named(&two), ["/dev/nvme1n1", "/dev/nvme0n1"]);
+        put("nvme0n2", "device/serial", "EXAMPLE1\n");
+        assert_eq!(named(&two), ["/dev/nvme1n1", ""]);
+        assert_eq!(named(&[card("EXAMPLE2", "Example SSD", ""), card("EXAMPLE2", "Example SSD", "")]), ["", ""], "two cards with one serial");
+        // Empty, all zeros, or none: no serial. Then the model, when only one card and one drive have it.
+        for blank in [Some("   \n"), Some("00000000\n"), None] {
+            clear();
+            put("sda", "device/model", "Example Disk\n");
+            put("sdb", "device/model", "Other Disk\n");
+            if let Some(b) = blank {
+                put("sda", "device/serial", b);
+                put("sdb", "device/serial", b);
+            }
+            assert_eq!(named(&[card("00000000", "Example Disk", ""), card("", "Third Disk", "")]), ["/dev/sda", ""], "{blank:?}");
+            assert_eq!(named(&[card("00000000", "Example Disk", ""), card("", "Example Disk", "")]), ["", ""], "two cards");
+            assert_eq!(named(&[card("", "Example Disk", "/dev/sda"), card("", "Example Disk", "")]), ["/dev/sda", ""], "that drive has its card");
+            put("sdc", "device/model", "Example Disk\n");
+            assert_eq!(named(&[card("", "Example Disk", "")]), [""], "two drives");
+        }
     }
 }

@@ -15,7 +15,7 @@ fn nothing(cfg: &Config) -> Sources<'_> {
 }
 
 fn full_drive(mount: &str, used: u64) -> crate::sample::disks::Drive {
-    crate::sample::disks::Drive { mount: mount.into(), device: "d".into(), fs: "ext4".into(), total_bytes: 100, used_bytes: used, model: None, temp_c: None, disk: None }
+    crate::sample::disks::Drive { mount: mount.into(), device: "d".into(), fs: "ext4".into(), total_bytes: 100, used_bytes: used, avail_bytes: 100 - used, model: None, temp_c: None, disk: None, disks: vec![] }
 }
 
 fn kinds(c: &[Card]) -> Vec<&'static str> {
@@ -93,6 +93,16 @@ fn older_looks_become_cards_and_do_not_repeat_what_a_visible_rule_already_says()
 }
 
 #[test]
+fn the_card_for_failed_file_checks_speaks_for_its_drives_look() {
+    use crate::health::{fscount, DriveHealth, Verdict};
+    let mut v = vec![DriveHealth { id: "abc".into(), verdict: Verdict::Healthy, files: vec![fscount::FsCount { parts: vec![("0123456789".into(), 7)], checks: 7, members: 1, ..Default::default() }], ..Default::default() }];
+    fscount::settle(&mut v, &Default::default());
+    let looks = [look("drive:abc", "Example Disk: keep an eye on it", "drives")];
+    let c = cards(&Facts { looks: &looks, verdicts: Some(&v), ..Default::default() }, &Hidden::default(), NOW);
+    assert_eq!(kinds(&c), vec!["file_errors"]);
+}
+
+#[test]
 fn hiding_a_covering_card_never_makes_the_item_behind_it_vanish() {
     let looks = [look("alert:DiskFull:/", "Main drive is 91% full", "overview"), look("drive:abc", "Example Disk: Replace", "drives"), look("leftovers", "About 1.4 GB of leftovers", "cleanup")];
     let d = [full_drive("/", 91)];
@@ -112,10 +122,13 @@ fn what_the_pages_saw_is_remembered_combined_and_goes_stale_after_an_hour() {
     let summary = crate::logs::Summary {
         crashes: vec![],
         failed: vec![
-            crate::logs::FailedUnit { name: "example-sync.service".into(), scope: "user".into(), description: String::new() },
-            crate::logs::FailedUnit { name: "example-other.service".into(), scope: "user".into(), description: String::new() },
+            crate::logs::FailedUnit { name: "example-sync.service".into(), scope: "user".into(), description: String::new(), past: None },
+            crate::logs::FailedUnit { name: "example-other.service".into(), scope: "user".into(), description: String::new(), past: None },
         ],
+        crashes_known: true,
+        failed_unread: vec![], past_cut: false,
         groups: vec![],
+        ignored: 0,
         truncated: false,
         readable: true,
         note: None,
@@ -236,7 +249,27 @@ fn the_hidden_list_has_labels_and_skips_expired_and_unknown() {
     let h = Hidden { until: [("cleanable".to_string(), NOW + 10), ("slow_start".to_string(), NOW - 1), ("alien".to_string(), i64::MAX)].into(), level: Default::default() };
     let v = hidden_list(&h, NOW);
     assert_eq!(v.len(), 1);
-    assert_eq!((v[0].kind.as_str(), v[0].label), ("cleanable", "Things Clean up can clear"));
+    assert_eq!((v[0].kind.as_str(), v[0].label.as_str()), ("cleanable", "Things Clean up can clear"));
+}
+
+#[test]
+fn one_fan_can_be_left_alone_for_good_and_brought_back_while_the_others_stay_watched() {
+    use fanwatch::{FanFact, StoppedFan};
+    let stopped = |id: &str, label: &str| StoppedFan { id: id.into(), label: label.into(), part: "the processor".into(), temp_c: 80.0, named: false, very_hot: false, at_top: false, long_rest: false, again: ("the processor", 92.0) };
+    let fact = FanFact { stopped: vec![stopped("nct6799/fan3", "Fan 3"), stopped("nct6799/fan6", "Fan 6")], loud: vec![] };
+    let mut st = crate::config::State::default();
+    leave_fan_alone(&mut st, "nct6799/fan3", Some("Fan 3".into())).unwrap();
+    assert!(leave_fan_alone(&mut st, "nct6799/fan9", None).is_err(), "only a fan Lunaris knows");
+    let left = fact.without(&st.fans_left_alone);
+    let c = rules::fan_stopped(&Facts { fans: Some(&left), ..Default::default() }).unwrap();
+    assert!(c.text.starts_with("The fan \"Fan 6\" reads 0") && c.fans.iter().map(|f| f.id.as_str()).eq(["nct6799/fan6"]), "{}", c.text);
+    let rows = quiet_fans(&st);
+    assert_eq!(rows.iter().map(|r| (r.kind.as_str(), r.label.as_str(), r.until)).collect::<Vec<_>>(), [("fan:nct6799/fan3", "The fan \"Fan 3\" standing still", i64::MAX)]);
+    let dir = tempfile::tempdir().unwrap();
+    let shared = crate::hub::Shared::new(crate::paths::Paths::under(dir.path()), crate::config::Config::default(), st, None);
+    show_again(&shared, "fan:nct6799/fan3", 5);
+    assert!(shared.state.lock().unwrap().fans_left_alone.is_empty());
+    show_again(&shared, "fan:nothing", 5);
 }
 
 
@@ -275,7 +308,10 @@ fn the_report_only_gets_what_the_pages_left_this_session_and_not_stale_notes() {
     let summary = crate::logs::Summary {
         crashes: vec![crate::crashes::Crash { id: "1-2".into(), time_s: NOW - 5, exe: "/home/me/Documents/tool/app".into(), signal: "SIGSEGV".into() }],
         failed: vec![],
+        crashes_known: true,
+        failed_unread: vec![], past_cut: false,
         groups: vec![],
+        ignored: 0,
         truncated: false,
         readable: true,
         note: None,
@@ -285,6 +321,10 @@ fn the_report_only_gets_what_the_pages_left_this_session_and_not_stale_notes() {
     assert!(boot.is_none() && log.is_some());
     assert_eq!(crashes, Some(vec![("app".to_string(), "SIGSEGV".to_string())]), "the program's file name only, not its folder");
     assert_eq!(seen.for_report(NOW + MAX_AGE_S + 1), (None, None, None));
+    // A list that could not be read is "not measured" in the report, never "none".
+    let unread = crate::logs::Summary { crashes: vec![], crashes_known: false, failed_unread: vec!["user"], ..summary };
+    seen.note_logs(crate::logs::Range::Today, &unread, NOW + 90);
+    assert_eq!(seen.for_report(NOW + 90), (None, None, None));
 }
 
 #[test]

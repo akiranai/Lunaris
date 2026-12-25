@@ -136,6 +136,10 @@ pub trait Runner: Send + Sync {
     fn run_timeout(&self, argv: &[String], _timeout: std::time::Duration) -> io::Result<Output> {
         self.run(argv)
     }
+    /// `run_c_locale` with the time limit of `run_timeout`.
+    fn run_c_timeout(&self, argv: &[String], timeout: std::time::Duration) -> io::Result<Output> {
+        self.run_with(argv, &RunOpts { stdin: &[], cwd: None, env: &[("LC_ALL", "C")], clear_env: false, timeout, cancel: None, max_output: DEFAULT_MAX_OUTPUT })
+    }
     /// Runs a command with `opts.stdin` on its standard input, in `opts.cwd`, with `opts.env` added.
     /// Stopped with its process group on timeout (TimedOut) or cancel (Interrupted).
     /// At most `opts.max_output` bytes are kept of each stream. A command that writes more is stopped there (with its
@@ -553,6 +557,26 @@ impl Runner for FakeRunner {
             return Err(io::Error::other(Capped(Output { status: -1, stdout, stderr })));
         }
         Ok(Output { status, stdout, stderr })
+    }
+}
+
+/// Test double: every command hangs until its time limit, and one without a limit fails the test.
+#[cfg(test)]
+pub struct Stuck;
+
+#[cfg(test)]
+impl Runner for Stuck {
+    fn run(&self, argv: &[String]) -> io::Result<Output> {
+        panic!("{argv:?} has no time limit");
+    }
+
+    fn stream(&self, argv: &[String]) -> io::Result<StreamHandle> {
+        panic!("{argv:?} has no time limit");
+    }
+
+    fn run_with(&self, argv: &[String], opts: &RunOpts) -> io::Result<Output> {
+        assert!(opts.timeout <= std::time::Duration::from_secs(60), "{argv:?}: {:?}", opts.timeout);
+        Err(io::Error::new(io::ErrorKind::TimedOut, "the command took too long"))
     }
 }
 

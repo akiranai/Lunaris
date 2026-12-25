@@ -17,6 +17,7 @@ export function ago(sec, nowMs = Date.now()) {
 /** The numbers behind the verdict, each with a few words of explanation. */
 export function numbers(d) {
   const rows = [];
+  if (d.plain) return rows; // no health reading at all: its card is there for what the file system counted
   rows.push(['Wear', or(d.wear_pct, (v) => `${v} % of its rated life used`), 'How much of the drive’s rated writing life is gone. Near 100 % it is at the end of that life.']);
   rows.push(['Data written', or(d.written_bytes, bytes), 'Everything ever written to it, in total.']);
   rows.push(['Time switched on', or(d.power_on_hours, (v) => duration(v * 3600)), 'How long the drive has been powered in all.']);
@@ -37,19 +38,43 @@ export function numbers(d) {
   return rows;
 }
 
-/** Which of the page's mounted filesystems sit on this drive. */
-export function partitionsOf(d, sample) {
-  if (!sample) return { mounted: [], unmounted: false };
-  const raw = /^\/dev\/(sd[a-z]+|nvme\d+n\d+|vd[a-z]+|mmcblk\d+)(p?\d*)$/;
-  const onThis = (dev) => {
-    if (!d.device || !dev?.startsWith(d.device)) return false;
-    const rest = dev.slice(d.device.length);
-    return rest === '' || /^p?\d+$/.test(rest);
+/**
+ * What the file systems on the drive counted (errors their own checks met), or null when they counted nothing.
+ * `parts` holds the counters the owner has not checked yet, with the totals on the screen: "I checked this drive" sends those.
+ */
+export function fileErrors(d) {
+  const counted = (d.files ?? []).filter((f) => f.line);
+  if (!counted.length) return null;
+  const open = (f) => f.level !== 'quiet';
+  return {
+    rows: counted.map((f) => ({ line: f.line, note: f.note ?? '', risen: f.level === 'risen', command: open(f) ? f.command ?? null : null })),
+    parts: counted.filter(open).flatMap((f) => f.parts),
   };
-  const mounted = (sample.drives ?? []).filter((p) => (raw.test(p.device) ? onThis(p.device) : p.model != null && p.model === d.model));
-  const unmounted = (sample.unmounted ?? []).some((u) => d.device === `/dev/${u.device}`);
-  return { mounted, unmounted };
 }
+
+/** What to say after "I checked this drive": nothing when it was remembered; `false` is a count that moved meanwhile. */
+export const checkedNote = (remembered) => (remembered === false ? 'The number above has just changed, so nothing was remembered yet. If you have checked the drive at this number, press the button again.' : '');
+
+/** The drives (kernel names) behind a mounted filesystem, as the backend traced them; none when it could not. */
+const disksOf = (p) => p.disks ?? (p.disk ? [p.disk] : []);
+
+/**
+ * Which of the page's mounted filesystems sit on this drive, matched by device (never by model: two drives may
+ * share one). `drives` on a mounted row says how many drives its volume spans. `unknown`: nothing was found, and
+ * it cannot be told whether something is there.
+ */
+export function partitionsOf(d, sample) {
+  if (!sample) return { mounted: [], unmounted: false, unknown: false };
+  const name = d.device ? d.device.replace(/^\/dev\//, '') : null;
+  const rows = sample.drives ?? [];
+  const mounted = rows.filter((p) => disksOf(p).includes(name)).map((p) => ({ ...p, drives: disksOf(p).length }));
+  const unknown = !mounted.length && (!name || rows.some((p) => !disksOf(p).length));
+  const unmounted = !unknown && (sample.unmounted ?? []).some((u) => name === u.device);
+  return { mounted, unmounted, unknown };
+}
+
+/** The mounted rows whose temperature is this drive's own (a row carries the reading of its first drive). */
+const ownReadings = (d, sample) => partitionsOf(d, sample).mounted.filter((p) => d.device === `/dev/${p.disk}` && p.temp_c != null);
 
 
 /** Whole days since the drive's health figures were taken, or null. */
@@ -64,16 +89,26 @@ export function oldReadingNote(d, nowMs = Date.now()) {
   return days != null && days > OLD_READING_DAYS ? `This reading is ${days} days old.` : '';
 }
 
+/**
+ * Names the drives that are there now (device and model). A change means one came, went or gave its name to
+ * another, and the health cards are out of date. Mounting changes nothing. `null` before the first reading.
+ */
+export function diskSetKey(sample) {
+  if (!sample) return null;
+  const seen = new Map();
+  for (const p of sample.drives ?? []) disksOf(p).forEach((d, i) => { if (i === 0) seen.set(d, p.model ?? ''); else if (!seen.has(d)) seen.set(d, ''); });
+  for (const u of sample.unmounted ?? []) seen.set(u.device, u.model ?? '');
+  return JSON.stringify([...seen].sort());
+}
+
 /** The temperature to graph for a drive: a mounted partition's reading when there is one, else the drive's own. */
 export function driveTemp(d, sample) {
-  const t = partitionsOf(d, sample).mounted.find((p) => p.temp_c != null)?.temp_c;
-  return t ?? d.temp_c ?? null;
+  return ownReadings(d, sample)[0]?.temp_c ?? d.temp_c ?? null;
 }
 
 /** Which reading `driveTemp` used: the live sample's time, or the drive's own health-reading time. */
 export function driveTempStamp(d, sample) {
-  const live = partitionsOf(d, sample).mounted.some((p) => p.temp_c != null);
-  return live ? `s:${sample.t_ms}` : `h:${d.updated_s ?? 'none'}`;
+  return ownReadings(d, sample).length ? `s:${sample.t_ms}` : `h:${d.updated_s ?? 'none'}`;
 }
 
 /**
@@ -97,14 +132,6 @@ export const READING_SLOW_TEXT = 'This is taking longer than usual. Still trying
 /** What to say while the first health reading is still under way. */
 export function readingText(tries, retries) {
   return tries > retries ? READING_SLOW_TEXT : READING_TEXT;
-}
-
-/** The charging words for a battery; '' when the state is not known. */
-export function batteryState(status) {
-  if (status === 'Charging') return 'Charging';
-  if (status === 'Full') return 'Full';
-  if (status == null || status === '' || status === 'Unknown') return '';
-  return 'Not charging';
 }
 
 // ---- Self-test (spec 6.3) ----

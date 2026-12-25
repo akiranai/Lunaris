@@ -1,6 +1,18 @@
 // The Overview's fan rows: the careful "next to" wording. The backend guesses which temperature a fan sits
-// next to from its name; the window never states it as a fact.
+// next to from its name; the window never states it as a fact. Also the buttons of Advice's "stopped" card.
 import { temp } from './format.js';
+
+/** One button for each fan of a "stopped" card that may be left alone for good, and what is asked before it is. */
+export function restButtons(card) {
+  const fans = card?.fans ?? [];
+  return fans.map((f) => ({
+    id: f.id,
+    label: fans.length === 1 ? 'This fan may stand still' : `"${f.name}" may stand still`,
+    tip: `Lunaris no longer mentions ${f.name} unless ${f.again}. You can bring it back in Settings.`,
+    title: `Leave ${f.name} alone?`,
+    question: `Lunaris will not warn about ${f.name} any more, even if it breaks, unless ${f.again}.`,
+  }));
+}
 
 const known = (f) => (f?.follows && Number.isFinite(f.follows.temp_c) ? f.follows : null);
 

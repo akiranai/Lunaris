@@ -19,11 +19,35 @@ pub struct Drive {
     pub fs: String,
     pub total_bytes: u64,
     pub used_bytes: u64,
+    /// Free for the owner's files. Some file systems keep a little back, so used and free can be less than the whole.
+    pub avail_bytes: u64,
     pub model: Option<String>,
     pub temp_c: Option<f32>,
     /// The whole disk this mount lives on ("nvme0n1"), also behind an encrypted or mapped device: the key that
-    /// ties it to the drive-health list.
+    /// ties it to the drive-health list. The first one, where there are several.
     pub disk: Option<String>,
+    /// Every whole disk behind it (LVM, RAID and btrfs can span several); empty when that cannot be told.
+    pub disks: Vec<String>,
+}
+
+/// The space of one mounted file system.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Space {
+    pub total: u64,
+    pub used: u64,
+    pub avail: u64,
+}
+
+impl Drive {
+    /// What files can use at most: the part in use and the part free for the owner.
+    pub fn usable_bytes(&self) -> u64 {
+        self.used_bytes.saturating_add(self.avail_bytes)
+    }
+
+    /// How full it is, counted as `df` does: used, of what files can use. `None` when it has no size.
+    pub fn used_pct(&self) -> Option<f64> {
+        (self.usable_bytes() > 0).then(|| self.used_bytes as f64 * 100.0 / self.usable_bytes() as f64)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -74,36 +98,60 @@ fn mounts(root: &Path) -> Vec<MountLine> {
         .collect()
 }
 
-/// Name of the whole disk under a block device or partition name. Mapper
-/// devices (encryption, LVM) are followed through `slaves` to their first member.
-fn disk_of_name(root: &Path, name: &str, depth: u8) -> Option<String> {
+/// Names of the whole disks under a block device or partition name. Mapper and RAID devices are followed
+/// through all their `slaves`; `None` when any part of the chain cannot be followed.
+fn disks_of_name(root: &Path, name: &str, depth: u8) -> Option<BTreeSet<String>> {
+    if depth > 6 {
+        return None;
+    }
     let block = root.join("sys/block");
     if block.join(name).is_dir() {
-        if name.starts_with("dm-") || name.starts_with("md") {
-            if depth >= 4 {
-                return None;
-            }
-            let first = fs::read_dir(block.join(name).join("slaves")).ok()?.flatten().map(|e| e.file_name()).min()?;
-            return disk_of_name(root, &first.to_string_lossy(), depth + 1);
+        if !(name.starts_with("dm-") || name.starts_with("md")) {
+            return Some(BTreeSet::from([name.to_string()]));
         }
-        return Some(name.to_string());
+        let mut out = BTreeSet::new();
+        for slave in fs::read_dir(block.join(name).join("slaves")).ok()?.flatten() {
+            out.extend(disks_of_name(root, &slave.file_name().to_string_lossy(), depth + 1)?);
+        }
+        return (!out.is_empty()).then_some(out);
     }
     // a partition lives inside its disk's directory
-    fs::read_dir(&block).ok()?.flatten().find(|e| e.path().join(name).is_dir()).map(|e| e.file_name().to_string_lossy().into_owned())
+    let disk = fs::read_dir(&block).ok()?.flatten().find(|e| e.path().join(name).is_dir())?.file_name().to_string_lossy().into_owned();
+    disks_of_name(root, &disk, depth + 1)
 }
 
-/// Whole disk behind a mount source such as `/dev/nvme0n1p1` or `/dev/mapper/luks-root`.
-fn disk_of_source(root: &Path, source: &str) -> Option<String> {
+/// The kernel's name for a mount source such as `/dev/nvme0n1p1` or `/dev/mapper/luks-root`.
+fn kernel_name(root: &Path, source: &str) -> Option<String> {
     let rest = source.strip_prefix("/dev/")?;
-    if let Some(mapper) = rest.strip_prefix("mapper/") {
-        let dm = fs::read_dir(root.join("sys/block"))
-            .ok()?
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("dm-"))
-            .find(|e| read_trim(&e.path().join("dm/name")).as_deref() == Some(mapper))?;
-        return disk_of_name(root, &dm.file_name().to_string_lossy(), 0);
+    let Some(mapper) = rest.strip_prefix("mapper/") else { return Some(rest.to_string()) };
+    let dm = fs::read_dir(root.join("sys/block"))
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("dm-"))
+        .find(|e| read_trim(&e.path().join("dm/name")).as_deref() == Some(mapper))?;
+    Some(dm.file_name().to_string_lossy().into_owned())
+}
+
+/// The devices of the btrfs volume that `name` belongs to (the mount table names only one of them).
+fn btrfs_members(root: &Path, name: &str) -> Vec<String> {
+    let volumes = fs::read_dir(root.join("sys/fs/btrfs")).into_iter().flatten().flatten();
+    let found = volumes.map(|v| v.path().join("devices")).find(|d| d.join(name).exists());
+    found.and_then(|d| fs::read_dir(d).ok()).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default()
+}
+
+/// Every whole disk behind a mount source; empty when that cannot be told.
+fn disks_of_source(root: &Path, source: &str) -> Vec<String> {
+    let Some(name) = kernel_name(root, source) else { return Vec::new() };
+    let mut names = btrfs_members(root, &name);
+    if names.is_empty() {
+        names.push(name);
     }
-    disk_of_name(root, rest, 0)
+    let mut out = BTreeSet::new();
+    for n in &names {
+        let Some(disks) = disks_of_name(root, n, 0) else { return Vec::new() };
+        out.extend(disks);
+    }
+    out.into_iter().collect()
 }
 
 fn model_of(root: &Path, disk: &str) -> Option<String> {
@@ -121,9 +169,9 @@ fn disk_temp(root: &Path, disk: &str) -> Option<f32> {
 
 /// Real filesystems, one row per source device (the shortest mount point that
 /// can be measured wins, so a btrfs volume with many subvolumes shows once).
-/// `statvfs` maps a mount point to `(total_bytes, used_bytes)`; a device none of
+/// `statvfs` maps a mount point to its space; a device none of
 /// whose mounts it can measure is left out.
-pub fn mounted_drives(root: &Path, statvfs: &dyn Fn(&Path) -> Option<(u64, u64)>) -> Vec<Drive> {
+pub fn mounted_drives(root: &Path, statvfs: &dyn Fn(&Path) -> Option<Space>) -> Vec<Drive> {
     let mut by_device: HashMap<String, Vec<MountLine>> = HashMap::new();
     for m in mounts(root).into_iter().filter(|m| m.device.starts_with("/dev/") && REAL_FS.contains(&m.fs.as_str())) {
         by_device.entry(m.device.clone()).or_default().push(m);
@@ -133,17 +181,20 @@ pub fn mounted_drives(root: &Path, statvfs: &dyn Fn(&Path) -> Option<(u64, u64)>
         list.into_iter().find_map(|m| statvfs(&m.mount).map(|sizes| (m, sizes)))
     });
     let mut out: Vec<Drive> = best
-        .map(|(m, (total_bytes, used_bytes))| {
-            let disk = disk_of_source(root, &m.device);
+        .map(|(m, space)| {
+            let disks = disks_of_source(root, &m.device);
+            let disk = disks.first().cloned();
             Drive {
                 model: disk.as_deref().and_then(|d| model_of(root, d)),
                 temp_c: disk.as_deref().and_then(|d| disk_temp(root, d)),
                 disk,
+                disks,
                 mount: m.mount,
                 device: m.device,
                 fs: m.fs,
-                total_bytes,
-                used_bytes,
+                total_bytes: space.total,
+                used_bytes: space.used,
+                avail_bytes: space.avail,
             }
         })
         .collect();
@@ -167,7 +218,7 @@ pub fn unmounted_disks(root: &Path) -> Vec<Unmounted> {
         .iter()
         .map(|m| m.device.clone())
         .chain(swap_devices(root))
-        .filter_map(|dev| disk_of_source(root, &dev))
+        .flat_map(|dev| disks_of_source(root, &dev))
         .collect();
     let Ok(rd) = fs::read_dir(root.join("sys/block")) else { return Vec::new() };
     let mut out: Vec<Unmounted> = rd
@@ -204,10 +255,14 @@ mod tests {
     use super::*;
     use crate::sample::testutil::*;
 
-    fn fake_statvfs(p: &Path) -> Option<(u64, u64)> {
+    fn space(total: u64, used: u64, avail: u64) -> Option<Space> {
+        Some(Space { total, used, avail })
+    }
+
+    fn fake_statvfs(p: &Path) -> Option<Space> {
         match p.to_str()? {
-            "/" => Some((2_000_000, 500_000)),
-            "/boot" => Some((1_000, 100)),
+            "/" => space(2_000_000, 500_000, 1_400_000),
+            "/boot" => space(1_000, 100, 900),
             _ => None,
         }
     }
@@ -216,7 +271,7 @@ mod tests {
     fn a_non_utf8_mount_point_still_serialises() {
         use std::os::unix::ffi::OsStrExt;
         let mount = PathBuf::from(std::ffi::OsStr::from_bytes(b"/mnt/usb\xff"));
-        let d = Drive { mount, device: "sdb1".into(), fs: "ext4".into(), total_bytes: 10, used_bytes: 5, model: None, temp_c: None, disk: None };
+        let d = Drive { mount, device: "sdb1".into(), fs: "ext4".into(), total_bytes: 10, used_bytes: 5, avail_bytes: 5, model: None, temp_c: None, disk: None, disks: vec![] };
         let v = serde_json::to_value(&d).unwrap();
         assert_eq!(v["mount"], "/mnt/usb\u{fffd}");
         // and so does the whole config with such a protected folder in it
@@ -237,9 +292,11 @@ mod tests {
                     fs: "btrfs".into(),
                     total_bytes: 2_000_000,
                     used_bytes: 500_000,
+                    avail_bytes: 1_400_000,
                     model: model.clone(),
                     temp_c: Some(41.85),
                     disk: Some("nvme0n1".into()),
+                    disks: vec!["nvme0n1".into()],
                 },
                 Drive {
                     mount: "/boot".into(),
@@ -247,19 +304,56 @@ mod tests {
                     fs: "vfat".into(),
                     total_bytes: 1_000,
                     used_bytes: 100,
+                    avail_bytes: 900,
                     model,
                     temp_c: Some(41.85),
                     disk: Some("nvme0n1".into()),
+                    disks: vec!["nvme0n1".into()],
                 },
             ]
         );
     }
 
+    /// A 1000 GB ext4 drive that keeps 50 GB back: `df` says 53 % full with 450 GB free, not 50 % with 500 GB.
+    fn reserved() -> Drive {
+        let gib = 1u64 << 30;
+        Drive { mount: "/".into(), device: "sda1".into(), fs: "ext4".into(), total_bytes: 1000 * gib, used_bytes: 500 * gib, avail_bytes: 450 * gib, model: None, temp_c: None, disk: None, disks: vec![] }
+    }
+
+    #[test]
+    fn how_full_a_drive_is_counts_as_df_does() {
+        let d = reserved();
+        assert_eq!(d.usable_bytes(), 950 << 30);
+        assert!((d.used_pct().unwrap() - 52.631).abs() < 0.001);
+        // Nothing left for the owner is full, whatever is kept back.
+        assert_eq!(Drive { used_bytes: 950 << 30, avail_bytes: 0, ..reserved() }.used_pct(), Some(100.0));
+        assert_eq!(Drive { total_bytes: 0, used_bytes: 0, avail_bytes: 0, ..reserved() }.used_pct(), None);
+    }
+
+    #[test]
+    fn every_place_that_speaks_of_the_free_space_says_the_same() {
+        let root = fixture("sysroot-minimal");
+        let mut s = crate::sample::Collector::new(root, vec![]).collect(1);
+        s.drives = vec![reserved()];
+        let full = |k: &crate::alerts::Metric| k.kind == crate::alerts::Kind::DiskFull;
+        assert_eq!(crate::alerts::metrics(&s).into_iter().find(full).unwrap().value.round(), 53.0);
+        assert!(crate::tray::menu_lines(&s).contains(&"Main drive  450 GB free".to_string()));
+        assert_eq!(crate::history::values(&s)[crate::history::Metric::MainDriveUsed.index()].unwrap().round(), 53.0);
+        // The same drive at 86 % by `df` (81 % of the whole): advice speaks up, with the same free space.
+        let nearly = Drive { used_bytes: 817 << 30, avail_bytes: 133 << 30, ..reserved() };
+        let c = crate::advice::rules::drive_full(&crate::advice::Facts { drives: Some(std::slice::from_ref(&nearly)), ..Default::default() }).expect("over 85 %");
+        assert!(c.text.starts_with("Main drive is 86% full, with 133 GB free."), "{}", c.text);
+        s.drives = vec![nearly];
+        let snap = crate::ready::collect(&crate::ready::Known { sample: Some(&s), drive_limit_pct: None, jobs: vec![] }, Path::new("/nonexistent"), 1000, &|| {});
+        let m = snap.main_drive.unwrap();
+        assert_eq!((m.used_pct.round(), m.free_bytes), (86.0, 133 << 30));
+    }
+
     #[test]
     fn unmeasurable_mount_is_left_out_and_minimal_root_has_no_model() {
-        let d = mounted_drives(&fixture("sysroot-desktop"), &|p| (p == Path::new("/boot")).then_some((10, 1)));
+        let d = mounted_drives(&fixture("sysroot-desktop"), &|p| space(10, 1, 9).filter(|_| p == Path::new("/boot")));
         assert_eq!(d.len(), 1);
-        let m = mounted_drives(&fixture("sysroot-minimal"), &|_| Some((10, 5)));
+        let m = mounted_drives(&fixture("sysroot-minimal"), &|_| space(10, 5, 5));
         assert_eq!(m.len(), 1);
         assert_eq!((m[0].model.clone(), m[0].temp_c, m[0].fs.as_str()), (None, None, "ext4"));
     }
@@ -268,12 +362,31 @@ mod tests {
     fn first_measurable_mount_wins_for_a_device() {
         let t = tempfile::tempdir().unwrap();
         put(t.path(), "proc/mounts", "/dev/sdb1 /a btrfs rw 0 0\n/dev/sdb1 /data/long btrfs rw 0 0\n/dev/sdb1 /data btrfs rw 0 0\n");
-        let d = mounted_drives(t.path(), &|p| (p == Path::new("/data")).then_some((7, 3)));
+        let d = mounted_drives(t.path(), &|p| space(7, 3, 4).filter(|_| p == Path::new("/data")));
         assert_eq!(d.len(), 1);
         assert_eq!((d[0].mount.clone(), d[0].total_bytes), (PathBuf::from("/data"), 7));
-        let d = mounted_drives(t.path(), &|p| (p != Path::new("/a")).then_some((7, 3)));
+        let d = mounted_drives(t.path(), &|p| space(7, 3, 4).filter(|_| p != Path::new("/a")));
         assert_eq!(d[0].mount, PathBuf::from("/data"));
         assert!(mounted_drives(t.path(), &|_| None).is_empty());
+    }
+
+    /// A volume over several drives (LVM or md, encrypted on top, or btrfs itself) is on all of them.
+    #[test]
+    fn a_volume_over_several_drives_names_every_one_and_says_nothing_when_it_cannot() {
+        let t = tempfile::tempdir().unwrap();
+        for p in ["sys/block/sda/sda1", "sys/block/sdb/sdb1", "sys/block/sdc", "sys/block/md0/md0p1", "sys/block/md0/slaves/sda1", "sys/block/md0/slaves/sdb1", "sys/block/dm-0/slaves/md0p1", "sys/block/dm-1/slaves/nothing", "sys/fs/btrfs/abc/devices/sdc", "sys/fs/btrfs/abc/devices/sdb1"] {
+            std::fs::create_dir_all(t.path().join(p)).unwrap();
+        }
+        put(t.path(), "sys/block/dm-0/dm/name", "vault\n");
+        put(t.path(), "sys/block/dm-1/dm/name", "broken\n");
+        put(t.path(), "proc/mounts", "/dev/mapper/vault /v ext4 rw 0 0\n/dev/mapper/broken /x ext4 rw 0 0\n/dev/sdc /pool btrfs rw 0 0\n");
+        let d = mounted_drives(t.path(), &|_| space(10, 5, 5));
+        let by = |m: &str| d.iter().find(|d| d.mount == Path::new(m)).unwrap();
+        assert_eq!((by("/v").disks.clone(), by("/v").disk.as_deref()), (vec!["sda".to_string(), "sdb".to_string()], Some("sda")));
+        assert_eq!(by("/pool").disks, ["sdb", "sdc"]);
+        assert_eq!((by("/x").disks.len(), by("/x").disk.clone()), (0, None), "cannot be told: no guess");
+        // none of them is a drive nobody uses
+        assert!(unmounted_disks(t.path()).is_empty(), "{:?}", unmounted_disks(t.path()));
     }
 
     #[test]
@@ -289,7 +402,7 @@ mod tests {
     fn mount_paths_with_spaces_are_unescaped() {
         let t = tempfile::tempdir().unwrap();
         put(t.path(), "proc/mounts", "/dev/sdb1 /run/media/me/My\\040Disk ntfs3 rw 0 0\n");
-        let d = mounted_drives(t.path(), &|_| Some((1, 1)));
+        let d = mounted_drives(t.path(), &|_| space(1, 1, 0));
         assert_eq!(d[0].mount, PathBuf::from("/run/media/me/My Disk"));
     }
 

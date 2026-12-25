@@ -103,14 +103,6 @@ pub fn package_runs(text: &str, from: i64, to: i64) -> Vec<Event> {
     out
 }
 
-fn money(n: u64) -> String {
-    if n >= 1_000_000_000 {
-        format!("{:.1} GB", n as f64 / 1e9)
-    } else {
-        format!("{} MB", (n as f64 / 1e6).round() as u64)
-    }
-}
-
 /// The action log's lines in a window as events: alerts raised, and what Lunaris itself did.
 pub fn action_events(entries: &[ActionEntry], from: i64, to: i64) -> Vec<Event> {
     entries
@@ -121,13 +113,20 @@ pub fn action_events(entries: &[ActionEntry], from: i64, to: i64) -> Vec<Event> 
                 return Event { t: e.time, kind: K_ALERTS.into(), title: cut(&e.message, 120), detail: "An alert Lunaris raised.".into(), page: "history".into(), arg: None };
             }
             let what = match e.action.as_str() {
-                "trash" => "Moved to the trash",
+                "trash" | "leftover-trash" => "Moved to the trash",
                 "clean" => "Cleaned",
                 a => &cut(a, 30),
             };
-            let (what, page) = (what.to_string(), if matches!(e.action.as_str(), "trash" | "clean") { "cleanup" } else { "logs" });
+            let (what, page) = (what.to_string(), if matches!(e.action.as_str(), "trash" | "leftover-trash" | "clean") { "cleanup" } else { "logs" });
             let title = if e.ok { format!("{what}: {}", base(&e.target)) } else { format!("{what} failed: {}", base(&e.target)) };
-            let detail = if e.ok && e.freed_bytes > 0 { format!("Freed {}.", money(e.freed_bytes)) } else if e.ok { String::new() } else { cut(&e.message, 160) };
+            let trashed = matches!(e.action.as_str(), "trash" | "leftover-trash");
+            let detail = if e.ok && trashed {
+                // An older version wrote the size of what it moved as if that was free.
+                if e.freed_bytes > 0 { crate::actionlog::moved_text(e.freed_bytes) } else { e.message.split_once(". ").map_or(String::new(), |(_, size)| cut(size, 160)) }
+            } else if e.ok && e.action == "clean" && e.freed_bytes == 0 && !e.message.starts_with("Done.") {
+                // Nothing came back yet, or not known: the line says why.
+                cut(&e.message, 160)
+            } else if e.ok && e.freed_bytes > 0 { format!("Freed {}.", crate::size::bytes(e.freed_bytes)) } else if e.ok { String::new() } else { cut(&e.message, 160) };
             Event { t: e.time, kind: K_ACTIONS.into(), title, detail, page: page.into(), arg: None }
         })
         .collect()

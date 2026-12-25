@@ -17,6 +17,35 @@ pub fn builtin_protected(home: &Path) -> Vec<PathBuf> {
     .collect()
 }
 
+/// The settings that say where a model program keeps its files, and the folders of programs that may not be there.
+const NAMED_BY: [&str; 3] = ["HF_HOME", "HF_HUB_CACHE", "OLLAMA_MODELS"];
+const WHEN_THERE: [&str; 3] = [".local/share/nomic.ai", ".local/share/Jan", "jan"];
+
+/// `named` are the values of `NAMED_BY` that are set. One that is not a plain full path, or that is the home folder
+/// or lies above it, says nothing useful and is left out: it would protect everything.
+fn also_protected(home: &Path, named: &[std::ffi::OsString], there: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for v in named {
+        let p: PathBuf = match Path::new(v).strip_prefix("~") {
+            Ok(rest) => home.join(rest).components().collect(),
+            Err(_) => Path::new(v).components().collect(),
+        };
+        if p.is_absolute() && !p.components().any(|c| c == Component::ParentDir) && !home.starts_with(&p) && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out.extend(WHEN_THERE.iter().map(|p| home.join(p)).filter(|p| there(p)));
+    out
+}
+
+/// Everything that is protected on this computer now, without the owner's own additions.
+pub fn protected_here(home: &Path) -> Vec<PathBuf> {
+    let named: Vec<std::ffi::OsString> = NAMED_BY.iter().filter_map(std::env::var_os).collect();
+    let mut v = builtin_protected(home);
+    v.extend(also_protected(home, &named, &|p| p.is_dir()).into_iter().filter(|p| !v.contains(p)).collect::<Vec<_>>());
+    v
+}
+
 /// Purely lexical clean-up: drops `.`, resolves `..` against the preceding
 /// component, ignores trailing slashes. Never touches the file system.
 fn normalise(p: &Path) -> Vec<Component<'_>> {
@@ -80,6 +109,16 @@ mod tests {
         assert_eq!(p.len(), 6);
         assert!(p.contains(&PathBuf::from("/h/u/.cache/huggingface")));
         assert!(p.contains(&PathBuf::from("/h/u/.lmstudio")));
+    }
+
+    #[test]
+    fn folders_named_by_model_programs_and_the_ones_that_are_there_count_too() {
+        let home = Path::new("/h/u");
+        let list = |named: &[&str], there: &[&str]| also_protected(home, &named.iter().map(std::ffi::OsString::from).collect::<Vec<_>>(), &|p| there.iter().any(|t| Path::new(t) == p));
+        assert_eq!(list(&["/data/hf", "~/models/ollama", "/h/u/hub/"], &[]), ["/data/hf", "/h/u/models/ollama", "/h/u/hub"].map(PathBuf::from));
+        assert!(list(&["", "relative/hf", "/data/../hf", "/", "/h", "/h/u", "/h/u/", "~", "~/"], &[]).is_empty());
+        assert_eq!(list(&[], &["/h/u/.local/share/nomic.ai", "/h/u/.local/share/Jan", "/h/u/jan"]), ["/h/u/.local/share/nomic.ai", "/h/u/.local/share/Jan", "/h/u/jan"].map(PathBuf::from));
+        assert_eq!(list(&[], &["/h/u/jan"]), [PathBuf::from("/h/u/jan")]);
     }
 
     #[test]

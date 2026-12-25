@@ -10,7 +10,7 @@ import { startRemove } from './apps-remove.js';
 import { mountNews } from './apps-news.js';
 import { rememberApps } from '../lib/appnames.js';
 import { copyField } from '../lib/copyfield.js';
-import { NEVER_INSTALLS, checkedText, commandNote, kindText, lastUpdateText, summaryLine } from '../lib/updatesmodel.js';
+import { NEVER_INSTALLS, checkTitle, checkedText, commandNote, errorLine, kindText, lastUpdateText, sharedText, summaryLine, versionText } from '../lib/updatesmodel.js';
 import { ORIGINS, originLabel, sortApps, filterApps, notUsedChip, applyUnusedArg, originCounts, totalSize, lastUsedText, basisText, sizeText } from '../lib/appsmodel.js';
 
 let S = null;
@@ -61,21 +61,22 @@ function updatesBox(me) {
   const check = h('button', 'btn btn-tiny', me.checking ? 'Checking…' : 'Check now');
   check.type = 'button';
   check.disabled = me.checking;
-  check.title = v?.paru ? 'Checks the repositories and the community packages.' : 'Checks the repositories.';
+  check.title = checkTitle(v);
   check.addEventListener('click', () => checkNow(me));
   top.append(check);
   box.append(top);
   box.append(h('p', 'ap-up-summary', summaryLine(v)));
   const meta = [lastUpdateText(v), checkedText(v)].filter(Boolean).join(' · ');
   box.append(h('p', 'muted ap-up-meta', meta));
-  for (const t of [me.checkError, v?.checked_at != null ? v.error : null, v?.community_note]) if (t) box.append(h('p', 'ap-up-warn', t));
-  if (v?.updates?.length) {
+  for (const t of [me.checkError, errorLine(v), v?.community_note]) if (t) box.append(h('p', 'ap-up-warn', t));
+  if (v?.updates?.length || v?.shared_parts) {
     const list = h('div', 'ap-up-list');
     for (const u of v.updates) {
       const r = h('div', 'ap-up-row');
-      r.append(h('span', 'ap-up-name', u.name), h('span', 'ap-up-ver num', `${u.old} → ${u.new}`), h('span', `ap-up-kind muted${u.kind === 'community' ? ' ap-up-community' : ''}`, kindText(u)));
+      r.append(h('span', 'ap-up-name', u.name), h('span', 'ap-up-ver num', versionText(u)), h('span', `ap-up-kind muted${u.kind === 'community' ? ' ap-up-community' : ''}`, kindText(u)));
       list.append(r);
     }
+    if (v.shared_parts) list.append(h('div', 'ap-up-row', sharedText(v)));
     box.append(list, h('p', 'muted ap-up-note', commandNote(v)), copyField(v.command));
   }
   box.append(h('p', 'muted ap-up-never', NEVER_INSTALLS));

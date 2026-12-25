@@ -265,6 +265,8 @@ button.ov-gauge:focus-visible { outline: 2px solid color-mix(in srgb, var(--part
 .ov-model { font-size: calc(13px * var(--fs)); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ov-chip { flex: none; font-size: calc(12px * var(--fs)); font-weight: 600; padding: 4px 10px; border-radius: 999px; white-space: nowrap; background: color-mix(in srgb, var(--tone) 14%, transparent); color: var(--tone-text); }
 .ov-chip[hidden] { display: none; }
+/* A long verdict ("Keep an eye on it") takes two lines on a narrow card, instead of lying over the card's name. */
+.ov-gauge-head .ov-chip { max-width: calc(100% - 92px * var(--fs)); white-space: normal; text-wrap: balance; text-align: center; line-height: 1.25; border-radius: 13px; }
 .ov-ring { width: var(--ring); height: var(--ring); align-self: center; flex: none; }
 .ov-ring .dial { width: 100%; height: 100%; display: block; overflow: visible; }
 .ov-ring .dial-track { stroke: var(--track); stroke-width: 9; }
@@ -358,8 +360,14 @@ button.ov-gauge:focus-visible { outline: 2px solid color-mix(in srgb, var(--part
 .ov-meter.is-low i { background: var(--hot); }
 .ov-bat-line { display: flex; justify-content: space-between; gap: 10px; font-size: calc(13px * var(--fs)); color: var(--text-soft); }
 .ov-bat-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-bat-last { display: flex; min-width: 0; font-size: calc(12px * var(--fs)); }
+.ov-bat-last[hidden] { display: none; }
+.ov-bat-rest { flex: none; white-space: pre; }
+.ov-bat-name:empty + .ov-bat-rest { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .ov-bat-pct { flex: none; font-weight: 600; color: var(--text); }
+.ov-bat-pct.is-low, .ov-big.is-low, .hist-bat-row .is-low, .bat-pick-level.is-low, .dr-bpct.is-low { color: var(--c4-text); }
 .ov-upd { display: none; color: inherit; text-decoration: none; }
+.ov-upd .ov-small { white-space: normal; }
 .ov-upd:hover, .ov-upd:focus-visible { outline: none; }
 @container tiles (min-width: 880px) { .ov-upd { display: flex; } }
 @container tiles (min-width: 650px) { .no-bat > .ov-upd { display: flex; } }
@@ -810,6 +818,11 @@ button.log-row:hover, button.log-row:focus-visible { background: color-mix(in sr
 .dr-link { color: var(--accent); font-size: calc(12.5px * var(--fs)); }
 .dr-selftest { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 10px; font-size: calc(13px * var(--fs)); }
 .dr-selftest h4 { margin: 0 0 6px; font-family: var(--font-serif); font-weight: 400; font-size: calc(16px * var(--fs)); color: var(--accent); }
+.dr-files { margin: 0 0 14px; border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px 12px; font-size: calc(13px * var(--fs)); }
+.dr-files h4 { margin: 0 0 6px; font-family: var(--font-serif); font-weight: 400; font-size: calc(16px * var(--fs)); color: var(--accent); }
+.dr-files p { margin: 0 0 8px; max-width: 80ch; }
+.dr-files .adv-copy { margin-bottom: 12px; }
+.dr-files .dr-st-note { margin-top: 8px; }
 .dr-st-line { margin: 0 0 6px; }
 .dr-st-bad { color: var(--danger); }
 .dr-st-bar { max-width: 360px; margin: 4px 0 8px; }
@@ -818,9 +831,10 @@ button.log-row:hover, button.log-row:focus-visible { background: color-mix(in sr
 .dr-st-why, .dr-st-note { margin: 8px 0 0; max-width: 80ch; }
 .drives h2 { margin: 26px 0 10px; font-family: var(--font-serif); font-weight: 400; font-size: calc(22px * var(--fs)); }
 .dr-batts { display: flex; flex-direction: column; gap: 4px; }
-.dr-batt { display: grid; grid-template-columns: minmax(150px, 1.2fr) minmax(100px, 2fr) 54px 110px; align-items: center; gap: 12px; font-size: calc(13.5px * var(--fs)); }
+.dr-batt { display: grid; grid-template-columns: minmax(150px, 1.2fr) minmax(80px, 2fr) calc(86px * var(--fs)) calc(92px * var(--fs)); align-items: center; gap: 12px; font-size: calc(13.5px * var(--fs)); }
 .dr-batt .bar { margin: 0; }
 .dr-bpct { text-align: right; }
+.dr-nobatt { margin: 0; }
 
 /* ---------- Startup ---------- */
 .su-strip { margin-bottom: 8px; }
@@ -1410,7 +1424,7 @@ body.mini { background: transparent; overflow: hidden; user-select: none; -webki
 .net-remotes p { margin: 0 0 4px; }
 .net-remotes ul { margin: 0; padding: 0; list-style: none; display: flex; flex-wrap: wrap; gap: 4px 18px; }
 .net-weeknote { margin: 0 0 14px; font-size: calc(13px * var(--fs)); }
-.net-bars { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 14px; align-items: end; }
+.net-bars { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 14px; align-items: start; } /* from the top: the bars share one line, however the words under them wrap */
 .net-day { display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 0; }
 .net-day-bars { height: calc(150px * var(--fs)); width: 100%; display: flex; align-items: flex-end; justify-content: center; gap: 6px; border-bottom: 1px solid var(--divider); }
 .net-day-bars i { display: block; width: min(34%, 38px); min-height: 2px; border-radius: 6px 6px 0 0; }
@@ -1587,6 +1601,20 @@ body.mini { background: transparent; overflow: hidden; user-select: none; -webki
 .hist-bats p { margin: 0; font-size: calc(13px * var(--fs)); }
 .hist-bat-row { display: flex; gap: 14px; align-items: center; justify-content: space-between; padding: 6px 0; border-top: 1px solid var(--divider); font-size: calc(14px * var(--fs)); }
 
+.hist-bat-none { text-align: right; font-size: calc(12.5px * var(--fs)); }
+
+/* The headsets' switch under the "Unlock more sensors" button */
+.set-panel .btn + .switch { margin-top: 14px; }
+
+/* "Connected, but it does not say": under the batteries on History, Drives and in the dialog */
+.bat-unlisted { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--divider); max-width: 760px; color: var(--muted); font-size: calc(13px * var(--fs)); line-height: 1.5; }
+.bat-unlisted[hidden] { display: none; }
+.bat-unlisted p { margin: 0; font-size: inherit; }
+.bat-unlisted .bat-unlisted-head { margin-bottom: 4px; }
+.bat-unlisted-row { display: flex; flex-direction: column; gap: 4px; padding: 4px 0; }
+.bat-dialog .bat-unlisted { margin-bottom: 14px; }
+.bat-unlisted-name { color: var(--text-soft); overflow-wrap: anywhere; }
+
 /* ---------- Version 5, stage 2: battery history dialog ---------- */
 .ov-bat.is-click { cursor: pointer; }
 .ov-bat.is-click:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -1594,6 +1622,7 @@ body.mini { background: transparent; overflow: hidden; user-select: none; -webki
 .bat-dialog h2 { font-family: var(--font-serif); font-weight: 400; margin: 0 0 10px; color: var(--accent); }
 .bat-chooser { margin-bottom: 8px; }
 .bat-chooser[hidden] { display: none; }
+.bat-pick-level { margin-left: 8px; font-weight: 600; }
 .bat-line { margin: 0 0 6px; font-size: calc(15px * var(--fs)); }
 .bat-chart { min-height: 30px; }
 .bat-svg { display: block; width: 100%; height: auto; }
@@ -1677,6 +1706,7 @@ body.mini { background: transparent; overflow: hidden; user-select: none; -webki
 .cv-cmds { margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 12px; }
 .cv-cmd { display: flex; flex-direction: column; gap: 4px; }
 .cv-cmd.danger b { color: var(--danger); }
+.cv-expect { margin: 0; padding: 8px 12px; border-left: 2px solid var(--divider); white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: calc(12px * var(--fs)); line-height: 1.45; }
 .cv-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 4px; }
 .cv-quiet { margin-left: auto; }
 .cv-progress { display: flex; flex-direction: column; gap: 4px; }

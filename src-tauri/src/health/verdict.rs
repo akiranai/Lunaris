@@ -8,17 +8,20 @@ use serde::Serialize;
 pub enum Verdict {
     Healthy,
     Watch,
+    /// The files on the drive are in trouble (see `fscount`); a drive's own report never gives this one.
+    Attention,
     Replace,
     Unknown,
 }
 
 impl Verdict {
-    /// 0 healthy, 1 watch, 2 replace. `Unknown` has no place in the order.
+    /// 0 healthy, 1 watch, 2 attention, 3 replace. `Unknown` has no place in the order.
     pub fn rank(self) -> Option<u8> {
         match self {
             Verdict::Healthy => Some(0),
             Verdict::Watch => Some(1),
-            Verdict::Replace => Some(2),
+            Verdict::Attention => Some(2),
+            Verdict::Replace => Some(3),
             Verdict::Unknown => None,
         }
     }
@@ -28,6 +31,7 @@ impl Verdict {
         match self {
             Verdict::Healthy => "healthy",
             Verdict::Watch => "watch",
+            Verdict::Attention => "attention",
             Verdict::Replace => "replace",
             Verdict::Unknown => "unknown",
         }
@@ -37,6 +41,7 @@ impl Verdict {
         match s {
             "healthy" => Verdict::Healthy,
             "watch" => Verdict::Watch,
+            "attention" => Verdict::Attention,
             "replace" => Verdict::Replace,
             _ => Verdict::Unknown,
         }
@@ -47,6 +52,7 @@ impl Verdict {
         match self {
             Verdict::Healthy => "healthy",
             Verdict::Watch => "keep an eye on it",
+            Verdict::Attention => "needs attention",
             Verdict::Replace => "replace soon, back up now",
             Verdict::Unknown => "unknown",
         }
@@ -58,7 +64,8 @@ impl Verdict {
             Verdict::Healthy => 0,
             Verdict::Unknown => 1,
             Verdict::Watch => 2,
-            Verdict::Replace => 3,
+            Verdict::Attention => 3,
+            Verdict::Replace => 4,
         }
     }
 }
@@ -384,7 +391,7 @@ mod tests {
 
     #[test]
     fn saved_names_round_trip_and_unknown_has_no_rank() {
-        for x in [Verdict::Healthy, Verdict::Watch, Verdict::Replace, Verdict::Unknown] {
+        for x in [Verdict::Healthy, Verdict::Watch, Verdict::Attention, Verdict::Replace, Verdict::Unknown] {
             assert_eq!(Verdict::from_saved(x.saved()), x);
         }
         assert_eq!(Verdict::from_saved("junk"), Verdict::Unknown);

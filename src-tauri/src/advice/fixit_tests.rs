@@ -9,14 +9,14 @@ const DAY: i64 = 86_400;
 fn full() -> Gathered {
     use crate::games::summary::{HotFact, Hotter, SlowFact, Slower};
     Gathered {
-        drives: Some(vec![crate::sample::disks::Drive { mount: "/".into(), device: "d".into(), fs: "ext4".into(), total_bytes: 1000, used_bytes: 920, model: None, temp_c: None, disk: None }]),
+        drives: Some(vec![crate::sample::disks::Drive { mount: "/".into(), device: "d".into(), fs: "ext4".into(), total_bytes: 1000, used_bytes: 920, avail_bytes: 80, model: None, temp_c: None, disk: None, disks: vec![] }]),
         cleanable: Some(7_000_000_000),
         log: Some(LogFact { repeated: Some(("example-source".into(), 120)), failed: vec!["example-sync.service".into()] }),
         boot: Some(BootFact { measured_ms: 45_000, slowest: Some(("example-unit".into(), 9_000)) }),
         failed_owner: Some(vec!["example-sync.service".into()]),
         history: Some(HistoryFact { cpu_level: Some(80.0), cpu_hours: 3.0, cpu_last_s: Some(NOW - 600), covers_days: 6.0, cpu_typical: Some(80.0), cpu_baseline: Some(60.0), ..Default::default() }),
         pressure: Some(PressureFact { days: 4, top: vec!["example-browser".into()] }),
-        updates: Some(crate::updates::UpdateFact { count: 5, community: 0, waiting_since: Some(NOW - 20 * DAY), last_update_s: Some(NOW - 30 * DAY) }),
+        updates: Some(crate::updates::UpdateFact { count: 5, community: 0, waiting_since: Some(NOW - 20 * DAY), last_update_s: Some(NOW - 30 * DAY), command: "sudo pacman -Syu".into() }),
         game_hot: Some(HotFact { key: "steam:7".into(), name: "Example Racer".into(), hotter: Hotter { part: "graphics card", recent: 78.0, usual: 69.0, earlier: 8 }, others: 0 }),
         game_slow: Some(SlowFact { key: "steam:7".into(), name: "Example Racer".into(), slower: Slower { last: 50.0, usual: 70.0, previous: 5, below_pct: 28.6 } }),
         battery: Some(vec![crate::batterylog::Evening { key: "hidpp_battery_0".into(), label: "Example Mouse".into(), level: 28, t_low_s: NOW + 3600, per_day: 31.0, cycle_s: NOW - DAY }]),
@@ -165,8 +165,8 @@ fn the_update_step_copies_the_same_command_the_card_shows() {
     let mut g = full();
     let cmd = |g: &Gathered| guide_for("updates_waiting", &g.facts(), NOW).unwrap().steps.iter().find_map(|s| if let Step::CopyCommand { text, .. } = s { Some(text.clone()) } else { None }).unwrap();
     assert_eq!(cmd(&g), crate::updates::COMMAND_REPO);
-    g.updates.as_mut().unwrap().community = 2;
-    assert_eq!(cmd(&g), crate::updates::COMMAND_COMMUNITY);
+    g.updates.as_mut().unwrap().command = "paru && flatpak update".into();
+    assert_eq!(cmd(&g), "paru && flatpak update");
     // not waiting long enough: the card is silent, so the guide is too
     g.updates.as_mut().unwrap().waiting_since = Some(NOW - DAY);
     g.updates.as_mut().unwrap().last_update_s = Some(NOW - DAY);
@@ -190,6 +190,10 @@ fn ctx() -> ScrubCtx {
     ScrubCtx::new(Path::new("/home/jdoe"), &["jdoe"], &["Starlight.local", "pc"])
 }
 
+fn line(source: &str, message: &str) -> LogLine {
+    LogLine { time: "21:04:55".into(), source: source.into(), message: message.into() }
+}
+
 fn hostile_guide() -> Guide {
     Guide { kind: "service_failed", title: "A service failed".into(), explanation: "It stopped.".into(), facts: vec!["jdoe's service example@jdoe.service failed in /home/jdoe/Documents/secret plans/x.log on Starlight.local at 192.168.1.5".into()], steps: vec![] }
 }
@@ -197,10 +201,10 @@ fn hostile_guide() -> Guide {
 #[test]
 fn the_copied_text_has_the_problem_the_facts_and_log_lines_and_nothing_private() {
     let lines = [
-        "Dec 10 21:04:55 pc example[4242]: jdoe opened /home/jdoe/Pictures/holiday/a b.png (uid=1000)".to_string(),
-        "Dec 10 21:04:56 Starlight.local systemd[1]: user@1000.service: Failed at /run/user/1000/bus, mac aa:bb:cc:dd:ee:ff".to_string(),
-        "dev-disk-by\\x2duuid-0a1b2c3d\\x2d4e5f\\x2d6a7b\\x2d8c9d\\x2d0e1f2a3b4c5d.device timed out; /dev/disk/by-uuid/0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d".to_string(),
-        "-- Boot 0123456789abcdef0123456789abcdef --".to_string(),
+        line("example-app", "Dec 10 21:04:55 pc example[4242]: jdoe opened /home/jdoe/Pictures/holiday/a b.png (uid=1000)"),
+        line("example-app", "Dec 10 21:04:56 Starlight.local systemd[1]: user@1000.service: Failed at /run/user/1000/bus, mac aa:bb:cc:dd:ee:ff"),
+        line("example-app", "dev-disk-by\\x2duuid-0a1b2c3d\\x2d4e5f\\x2d6a7b\\x2d8c9d\\x2d0e1f2a3b4c5d.device timed out; /dev/disk/by-uuid/0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d"),
+        line("example-app", "-- Boot 0123456789abcdef0123456789abcdef --"),
     ];
     let t = explain_text(&hostile_guide(), &lines, &ctx(), Some("Example Linux"));
     assert!(t.starts_with("Problem: A service failed"), "{t}");
@@ -213,7 +217,7 @@ fn the_copied_text_has_the_problem_the_facts_and_log_lines_and_nothing_private()
 
 #[test]
 fn the_text_is_cut_to_the_bound_after_scrubbing_and_still_ends_with_the_question() {
-    let many: Vec<String> = (0..400).map(|i| format!("Dec 10 21:{:02}:00 pc example[{i}]: line number {i} of a long, repeated error from /home/jdoe/x", i % 60)).collect();
+    let many: Vec<LogLine> = (0..400).map(|i| line("example", &format!("line number {i} of a long, repeated error from /home/jdoe/x"))).collect();
     let t = explain_text(&hostile_guide(), &many, &ctx(), Some("Example Linux"));
     assert!(t.len() <= EXPLAIN_MAX, "{} bytes", t.len());
     assert!(t.contains("left out to keep this short") && t.contains("Could you tell me"), "{t}");
@@ -223,7 +227,7 @@ fn the_text_is_cut_to_the_bound_after_scrubbing_and_still_ends_with_the_question
     let t = explain_text(&g, &[], &ctx(), None);
     assert!(t.len() <= EXPLAIN_MAX && t.ends_with("(cut off)"), "{}", t.len());
     // control characters in a log line are dropped
-    let t = explain_text(&hostile_guide(), &["bad\u{7}\u{1b}[31m line".to_string()], &ctx(), None);
+    let t = explain_text(&hostile_guide(), &[line("example", "bad\u{7}\u{1b}[31m line")], &ctx(), None);
     assert!(!t.contains('\u{7}') && !t.contains('\u{1b}'));
 }
 
@@ -243,12 +247,10 @@ fn a_name_that_would_be_split_by_the_line_cut_is_removed_before_the_cut_not_left
     // the user name starts just before character 300 of the message
     let c = ScrubCtx::new(Path::new("/home/jdoe"), &["Johannes-Albrecht-Example"], &[]);
     let filler = "x".repeat(285);
-    let line = format!("Dec 10 21:04:55 pc app[1]: {filler} Johannes-Albrecht-Example tail");
-    let t = explain_text(&hostile_guide(), &[line], &c, None);
+    let t = explain_text(&hostile_guide(), &[line("app", &format!("{filler} Johannes-Albrecht-Example tail"))], &c, None);
     assert!(!t.contains("Johannes") && !t.contains("Albrecht"), "{t}");
     // and a line that is longer than the cut is cut, after the scrub
-    let long = format!("Dec 10 21:04:55 pc app[1]: {}", "word ".repeat(200));
-    let t = explain_text(&hostile_guide(), &[long], &c, None);
+    let t = explain_text(&hostile_guide(), &[line("app", &"word ".repeat(200))], &c, None);
     let kept = t.lines().find(|l| l.contains("word word")).unwrap();
     assert!(kept.chars().count() <= LINE_CHARS + 1, "{}", kept.chars().count());
 }
@@ -272,13 +274,38 @@ fn what_the_text_says_it_removed_is_what_the_scrubber_does_and_the_distribution_
 #[test]
 fn every_line_of_the_copied_text_is_scrubbed_including_e_mail_ssid_and_disk_ids() {
     let lines = [
-        "Dec 10 21:04:55 pc smartd[1]: Device: /dev/sda, Samsung SSD 850 EVO, S/N:S3Z9NB0K123456X, WWN:5-002538-e40a1b2c3".to_string(),
-        "Dec 10 21:04:56 pc NetworkManager[2]: <info> starting connection 'Smith Family' for anna.example@mail.test".to_string(),
+        line("example-app", "Dec 10 21:04:55 pc smartd[1]: Device: /dev/sda, Samsung SSD 850 EVO, S/N:S3Z9NB0K123456X, WWN:5-002538-e40a1b2c3"),
+        line("example-app", "Dec 10 21:04:56 pc NetworkManager[2]: <info> starting connection 'Smith Family' for anna.example@mail.test"),
     ];
     let t = explain_text(&hostile_guide(), &lines, &ctx(), None);
     for private in ["S3Z9NB0K", "002538", "Smith", "anna.example@mail.test"] {
         assert!(!t.contains(private), "{private} left in {t}");
     }
+}
+
+#[test]
+fn a_log_line_in_the_copied_text_is_what_a_question_would_show() {
+    // The name of the network is only known as one because of the program that wrote the line; the owner's real name
+    // and the deeper folders go as in a question.
+    let c = ctx().with_names(&["Jane Doe"]);
+    let lines = [
+        line("NetworkManager", "device (wlan0): no secrets for 'Smith Family'"),
+        line("example-app", "Jane Doe cannot read /opt/example/acme-corp/offer.odt"),
+        line("jdoe-sync", "stopped"),
+        line("example-app", "password:\nhunter2"),
+    ];
+    let t = explain_text(&hostile_guide(), &lines, &c, None);
+    for l in &lines {
+        let want = format!("\n21:04:55 {}: {}\n", crate::report::scrub::scrub_for_claude(&l.source, &c), crate::report::scrub::message_for_claude(&l.source, &l.message, &c).after);
+        assert!(t.contains(&want), "{want} not in {t}");
+    }
+    for private in ["Smith", "Jane", "acme", "jdoe", "hunter2"] {
+        assert!(!t.contains(private), "{private} left in {t}");
+    }
+    let mut g = hostile_guide();
+    g.facts = vec!["Jane Doe's /opt/example/acme-corp/run stopped".into()];
+    let t = explain_text(&g, &[], &c, None);
+    assert!(!t.contains("Jane") && !t.contains("acme") && t.contains("/opt/example/"), "{t}");
 }
 
 #[test]

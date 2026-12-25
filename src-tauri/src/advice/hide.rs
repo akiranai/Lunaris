@@ -14,13 +14,14 @@ pub const NOT_NOW_S: i64 = 30 * DAY_S;
 pub const FOR_GOOD: i64 = i64::MAX;
 
 /// Never hidden for good; "Not now" lasts a day.
-pub const SAFETY: [&str; 5] = ["look_alert", "look_drive", "drive_verdict", "drive_full", "fan_stopped"];
+pub const SAFETY: [&str; 6] = ["look_alert", "look_drive", "drive_verdict", "file_errors", "drive_full", "fan_stopped"];
 
 /// Every kind of card, with the words Settings shows for it.
-pub const KINDS: [(&str, &str); 30] = [
+pub const KINDS: [(&str, &str); 31] = [
     ("drive_full", "A drive is getting full"),
     ("cleanable", "Things Clean up can clear"),
     ("drive_verdict", "A drive's health"),
+    ("file_errors", "Errors counted by a drive's file system"),
     ("apps_unused", "Apps you have not used in a while"),
     ("log_errors", "Repeating errors or a failed service"),
     ("slow_start", "Slow start-up"),

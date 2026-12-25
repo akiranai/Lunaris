@@ -59,6 +59,11 @@ fn library_paths(steamapps: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Whether a library Steam knows of cannot be seen just now (a drive that is not mounted).
+pub fn library_missing(steam_roots: &[PathBuf]) -> bool {
+    steam_roots.iter().any(|root| (root.is_symlink() && !root.exists()) || library_paths(&root.join("steamapps")).iter().any(|d| !d.is_dir()))
+}
+
 /// Every installed game under the given Steam folders (and the libraries they list). Absent folders give none.
 pub fn games(steam_roots: &[PathBuf]) -> Vec<Game> {
     let mut apps_dirs: Vec<PathBuf> = Vec::new();
@@ -138,6 +143,19 @@ mod tests {
     fn absent_steam_gives_no_rows() {
         assert!(games(&[PathBuf::from("/nonexistent-steam-for-test")]).is_empty());
         assert!(games(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_listed_library_that_is_not_there_is_told() {
+        let d = tempfile::tempdir().unwrap();
+        let apps = d.path().join("steam/steamapps");
+        std::fs::create_dir_all(&apps).unwrap();
+        let list = |p: &Path| std::fs::write(apps.join("libraryfolders.vdf"), format!("\t\"path\"\t\t\"{}\"\n", p.display())).unwrap();
+        list(&d.path().join("steam"));
+        let roots = [d.path().join("steam"), d.path().join("no-steam")];
+        assert!(!library_missing(&roots), "a root that was never there is not a missing library");
+        list(&d.path().join("drive-not-there"));
+        assert!(library_missing(&roots));
     }
 
     #[test]

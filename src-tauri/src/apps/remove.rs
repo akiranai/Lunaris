@@ -16,6 +16,7 @@ use crate::elevate::{self, Outcome};
 use crate::gate::{self, GateRefusal, PromptGate};
 use crate::paths::Paths;
 use crate::runner::{Output, Runner};
+use crate::scan::models::{has_model_name, model_at, Models};
 use crate::scan::NodeKind;
 use crate::trashcan::{Env as TrashEnv, Trasher};
 use serde::Serialize;
@@ -220,8 +221,8 @@ pub fn parse_print(o: &Output) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-/// Fresh facts about the package database, for the protection rules.
-struct Facts {
+/// Fresh facts about the package database, for the protection rules (this page's, and the package row of Clean up).
+pub(crate) struct Facts {
     db: pacdb::Db,
     required_by: HashMap<String, Vec<String>>,
     base: BTreeSet<String>,
@@ -231,7 +232,7 @@ struct Facts {
 }
 
 impl Facts {
-    fn read(env: &Env, running: &[PathBuf]) -> Facts {
+    pub(crate) fn read(env: &Env, running: &[PathBuf]) -> Facts {
         let mut db = pacdb::read(&env.pacman_db);
         let mut wanted: HashSet<String> = env.desktop_programs.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         wanted.extend(running.iter().map(|p| p.to_string_lossy().into_owned()));
@@ -248,10 +249,27 @@ impl Facts {
         }
     }
 
+    /// Every record was read: only then can the rules be relied on.
+    pub(crate) fn trusted(&self) -> bool {
+        self.db.unreadable == 0 && !self.db.pkgs.is_empty()
+    }
+
+    /// There is a record of a package of this name.
+    pub(crate) fn knows(&self, name: &str) -> bool {
+        self.db.pkgs.contains_key(name)
+    }
+
+    /// Whether the package put an AI model file on the computer (one that is gone by now does not count).
+    pub(crate) fn models(&self, name: &str) -> Models {
+        let gone = |f: &PathBuf| std::fs::symlink_metadata(f).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        let seen: Vec<Models> = self.db.files_of(name).iter().filter(|f| has_model_name(f) && !gone(f)).map(|f| model_at(f)).collect();
+        *[Models::Some, Models::CannotTell].iter().find(|m| seen.contains(m)).unwrap_or(&Models::None)
+    }
+
     /// Why this one package may not be removed, if so. A helper is by definition not needed by
     /// other software once the app is gone, so for helpers only the "needed by" rule is skipped
     /// (the package manager's own list already left out anything something else needs).
-    fn refusal(&self, name: &str, is_helper: bool) -> Option<&'static str> {
+    pub(crate) fn refusal(&self, name: &str, is_helper: bool) -> Option<&'static str> {
         if name == "lunaris" || self.lunaris_pkg.as_deref() == Some(name) {
             return Some(protect::LUNARIS_ITSELF);
         }

@@ -6,11 +6,12 @@ import { troubleBanner } from '../lib/trouble.js';
 import { call } from '../api.js';
 import { bytes } from '../lib/format.js';
 import { confirm } from '../lib/dialog.js';
-import { selections, summarise, itemsText, promptSentence, actionLabel, isGameRow, gameGroup } from '../lib/cleanplan.js';
+import { selections, summarise, itemsText, promptSentence, actionLabel, isGameRow, gameGroup, carryOver, forgetDone, keptText, clickPackage, packageTicked, sayAndDetail, heldLine, resultHead, resultWhat } from '../lib/cleanplan.js';
 
 const SECTIONS = [
   { tier: 'leftover', title: 'Leftovers', note: 'Safe to clear. Ticked for you.' },
   { tier: 'optional', title: 'Comes back by itself (costs a re-download)', note: 'Never ticked for you. Programs fetch these again when they need them.' },
+  { tier: 'choice', title: 'Only you can tell', note: 'Never ticked for you. What you clear here does not come back by itself, so look through it first.' },
   { tier: 'protected', title: 'Protected', note: 'Kept safe. Lunaris never removes these.' },
 ];
 
@@ -55,7 +56,7 @@ export async function mount(el) {
   root.append(intro, msg, result, status, list, bar);
   el.append(root);
 
-  const me = (S = { alive: true, root, msg, result, status, list, go, summary, again, preview: null, ticked: new Set(), excluded: new Set(), open: new Set(), gameAll: false, busy: false });
+  const me = (S = { alive: true, root, msg, result, status, list, go, summary, again, preview: null, own: new Map(), ticked: new Set(), excluded: new Set(), open: new Set(), gameAll: false, busy: false });
   go.addEventListener('click', () => start(me));
   again.addEventListener('click', () => load(me));
   // Settings that could not be read: the note shows here too (the backend also refuses to clean).
@@ -63,19 +64,18 @@ export async function mount(el) {
   await load(me);
 }
 
-async function load(me) {
+async function load(me, say = '') {
   if (me.busy) return;
   me.busy = true;
-  me.msg.textContent = '';
+  me.msg.textContent = say;
   me.status.textContent = 'Measuring…';
   me.go.disabled = true;
   me.again.disabled = true;
   try {
     const p = await call('clean_preview');
     if (S !== me) return;
+    Object.assign(me, carryOver(me.preview?.items, me, p.items));
     me.preview = p;
-    me.ticked = new Set(p.items.filter((i) => i.ticked_by_default).map((i) => i.id));
-    me.excluded = new Set();
     me.open = new Set();
     me.gameAll = false;
     me.status.textContent = '';
@@ -153,6 +153,7 @@ function row(me, it) {
     box.disabled = !!it.disabled_reason || me.busy;
     box.addEventListener('change', () => {
       if (box.checked) me.ticked.add(it.id); else me.ticked.delete(it.id);
+      me.own.set(it.id, box.checked);
       update(me);
     });
     head.append(box);
@@ -160,11 +161,14 @@ function row(me, it) {
     main.htmlFor = box.id;
   }
   main.append(h('span', 'cl-label', it.label), h('span', 'cl-explain muted', it.explain));
+  if (heldLine(it) && it.size !== 0 && !it.disabled_reason) main.append(h('span', 'cl-explain muted', heldLine(it)));
+  if (keptText(it)) main.append(h('span', 'cl-explain muted', keptText(it)));
   if (it.disabled_reason) main.append(h('span', 'cl-why', it.disabled_reason));
   head.append(main);
   if (it.tier !== 'protected') head.append(h('span', 'cl-size num', sizeText(it)));
   r.append(head);
-  if (it.details.length) {
+  const kept = it.kept ?? [];
+  if (it.details.length || kept.length) {
     const more = button('Show what would go', 'btn btn-tiny cl-more');
     const detail = h('ul', 'cl-detail');
     detail.hidden = !me.open.has(it.id);
@@ -177,6 +181,7 @@ function row(me, it) {
     });
     if (!detail.hidden) more.textContent = 'Hide the list';
     for (const d of it.details) detail.append(detailRow(me, it, d));
+    for (const k of kept) detail.append(keptRow(k));
     r.append(more, detail);
   }
   return r;
@@ -188,9 +193,14 @@ function detailRow(me, it, d) {
     const lab = h('label', 'cl-dname');
     const box = h('input');
     box.type = 'checkbox';
-    box.checked = !me.excluded.has(d.name);
+    box.dataset.pkg = d.name;
+    box.checked = packageTicked(it, me.ticked, me.excluded, d.name);
+    box.disabled = !!it.disabled_reason || me.busy;
     box.addEventListener('change', () => {
-      if (box.checked) me.excluded.delete(d.name); else me.excluded.add(d.name);
+      const next = clickPackage(it, me.ticked, me.excluded, d.name, box.checked);
+      me.ticked = next.ticked;
+      me.excluded = next.excluded;
+      me.own.set(it.id, me.ticked.has(it.id));
       update(me);
     });
     lab.append(box, h('span', null, d.name));
@@ -199,6 +209,15 @@ function detailRow(me, it, d) {
     li.append(h('span', 'cl-dname', d.name));
   }
   if (d.size) li.append(h('span', 'cl-dsize num muted', bytes(d.size)));
+  return li;
+}
+
+/** A package that stays, with the reason. */
+function keptRow(k) {
+  const li = h('li', 'cl-d cl-kept');
+  const name = h('span', 'cl-dname');
+  name.append(lockIcon(), h('span', null, k.name));
+  li.append(name, h('span', 'muted', `Kept: ${k.reason}`));
   return li;
 }
 
@@ -214,6 +233,12 @@ function update(me) {
   for (const c of me.list.querySelectorAll('.cl-head > input[type=checkbox]')) {
     const it = me.preview.items.find((i) => i.id === c.closest('.cl-row').dataset.id);
     c.disabled = me.busy || !!it?.disabled_reason;
+    c.checked = me.ticked.has(it?.id) && !it?.disabled_reason;
+  }
+  const orphans = me.preview.items.find((i) => i.id === 'orphans');
+  for (const c of me.list.querySelectorAll('input[data-pkg]')) {
+    c.disabled = me.busy || !!orphans?.disabled_reason;
+    c.checked = !!orphans && packageTicked(orphans, me.ticked, me.excluded, c.dataset.pkg);
   }
 }
 
@@ -237,7 +262,7 @@ async function confirmAndRun(me, sum) {
   try {
     described = await call('clean_describe', { token: me.preview.token, selections: sum.selections });
   } catch (e) {
-    if (S === me) { me.msg.textContent = String(e); await load(me); }
+    if (S === me) await load(me, measuredAgain(e));
     return;
   }
   if (S !== me) return;
@@ -254,16 +279,25 @@ async function confirmAndRun(me, sum) {
     ? 'Cleaning… A password window will appear. Answer it or close it; Lunaris waits for you.'
     : 'Cleaning…';
   let results = null;
+  let say = '';
   try {
     results = await call('clean_execute', { token: me.preview.token, selections: sum.selections });
   } catch (e) {
-    if (S === me) me.msg.textContent = String(e);
+    say = measuredAgain(e);
   }
   if (S !== me) return;
   me.busy = false;
   me.status.textContent = '';
-  if (results) showResult(me, results);
-  await load(me);
+  if (results) {
+    showResult(me, results);
+    me.own = forgetDone(me.preview.items, me.own, results);
+  }
+  await load(me, say);
+}
+
+/** Why nothing was cleaned, and what happened to the list. */
+function measuredAgain(e) {
+  return `${e} Lunaris measured the list again and kept your ticks.`;
 }
 
 function dialogBody(me, sum, described, prompts) {
@@ -282,6 +316,7 @@ function dialogBody(me, sum, described, prompts) {
     top.append(h('b', null, it.label), h('span', 'num muted', shown));
     li.append(top);
     for (const c of d?.commands ?? []) li.append(h('code', 'log-cmd cl-cmd', c));
+    if (heldLine(it)) li.append(h('p', 'muted', heldLine(it)));
     if (it.id === 'trash') li.append(h('p', 'cl-warn', 'This empties every trash folder for good.'));
     ul.append(li);
   }
@@ -294,17 +329,16 @@ function dialogBody(me, sum, described, prompts) {
 
 function showResult(me, results) {
   const card = me.result;
-  const total = results.reduce((a, r) => a + (r.freed || 0), 0);
   const label = (id) => me.preview.items.find((i) => i.id === id)?.label ?? id;
   const ul = h('ul', 'cl-res');
   for (const r of results) {
     const li = h('li', r.ok ? 'ok' : r.skipped || (r.freed > 0) ? 'skip' : 'bad');
-    const partial = !r.ok && !r.skipped && r.freed > 0;
-    const what = r.ok ? `Freed ${bytes(r.freed)}` : r.skipped ? 'Skipped' : partial ? `Partly done, freed ${bytes(r.freed)}` : 'Failed';
-    li.append(h('b', null, label(r.id)), h('span', 'cl-res-what', what));
-    if (r.message && !(r.ok && r.message === 'Done.')) li.append(h('span', 'cl-res-msg muted', r.message));
+    li.append(h('b', null, label(r.id)), h('span', 'cl-res-what', resultWhat(r)));
+    const [say, detail] = sayAndDetail(r.message);
+    if (say && !(r.ok && say === 'Done.')) li.append(h('span', 'cl-res-msg muted', say));
+    if (detail) li.append(h('code', 'cl-res-msg muted', detail));
     ul.append(li);
   }
-  card.replaceChildren(h('h3', null, total > 0 ? `Freed ${bytes(total)}` : 'Done'), ul);
+  card.replaceChildren(h('h3', null, resultHead(results)), ul);
   card.hidden = false;
 }

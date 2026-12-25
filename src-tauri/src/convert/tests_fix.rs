@@ -146,7 +146,7 @@ fn important_3_continue_after_a_partial_copy_on_a_tight_place_counts_only_what_i
 #[test]
 fn important_4_after_the_reformat_cancel_is_a_pause_and_stopping_needs_its_own_words() {
     for s in [State::Reformatted, State::CopyingBack, State::VerifyingBack, State::VerifyBackFailed] {
-        let mut j = Job::new("j".into(), Identity { uuid: "U".into(), size_bytes: 1, drive_key: "k".into(), part_number: 1, part_offset: 1, fs_type: "ntfs".into(), weak_serial: false }, "G".into(), "D".into(), 1);
+        let mut j = Job::new("j".into(), Identity { uuid: "U".into(), size_bytes: 1, drive_key: "k".into(), part_number: 1, part_offset: 1, fs_type: "ntfs".into(), ..Identity::default() }, "G".into(), "D".into(), 1);
         j.state = s;
         let conn = Connection::Connected { mounted: true, read_only: false };
         let idle: Vec<&str> = offered(&j, &conn, Run::Idle).iter().map(|a| a.name()).collect();
@@ -705,7 +705,7 @@ fn rr2_important_1_the_cap_never_drops_a_note_that_says_it_may_be_the_only_copy(
     let state = tmp_disk();
     let paths = Paths::under(state.path());
     let mk = |i: usize, erased: bool| {
-        let mut j = Job::new(format!("j{i}"), Identity { uuid: "u".into(), size_bytes: 1, drive_key: "k".into(), part_number: 1, part_offset: 0, fs_type: "ntfs".into(), weak_serial: false }, format!("Drive {i}"), "Model".into(), 1);
+        let mut j = Job::new(format!("j{i}"), Identity { uuid: "u".into(), size_bytes: 1, drive_key: "k".into(), part_number: 1, part_offset: 0, fs_type: "ntfs".into(), ..Identity::default() }, format!("Drive {i}"), "Model".into(), 1);
         j.holding = Some(Holding { folder: format!("/nowhere/h{i}"), on_mount: "/nowhere".into(), verified: None });
         j.erase_unsure = erased;
         j

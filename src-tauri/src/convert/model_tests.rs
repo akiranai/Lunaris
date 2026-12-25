@@ -3,7 +3,7 @@ use crate::convert::store;
 use crate::paths::Paths;
 
 fn ident() -> Identity {
-    Identity { uuid: "AAAA".into(), size_bytes: 1000, drive_key: "k1".into(), part_number: 2, part_offset: 4096, fs_type: "ntfs".into(), weak_serial: false }
+    Identity { uuid: "AAAA".into(), size_bytes: 1000, drive_key: "k1".into(), part_number: 2, part_offset: 4096, fs_type: "ntfs".into(), ..Identity::default() }
 }
 
 fn job_in(state: State) -> Job {

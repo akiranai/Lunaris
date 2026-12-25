@@ -343,12 +343,19 @@ pub fn distro_of_system() -> Option<String> {
     distro_name(&s)
 }
 
-/// The text to copy: the problem, what was measured and the log lines, passed through the report's scrubber
+/// One line of the log for the copied text: when, which program, and what it wrote.
+pub struct LogLine {
+    pub time: String,
+    pub source: String,
+    pub message: String,
+}
+
+/// The text to copy: the problem, what was measured and the log lines, scrubbed exactly as a question to Claude is,
 /// and cut to `EXPLAIN_MAX` bytes. A log line is scrubbed whole and only then cut to `LINE_CHARS` characters,
 /// and the whole text is cut last, so a name is never left half-removed by a cut. The closing words say only what
 /// the scrubber does: it removes what it recognises, and the owner is asked to read the text first.
-pub fn explain_text(g: &Guide, log_lines: &[String], ctx: &crate::report::scrub::ScrubCtx, distro: Option<&str>) -> String {
-    use crate::report::scrub::scrub_explain as scrub;
+pub fn explain_text(g: &Guide, log_lines: &[LogLine], ctx: &crate::report::scrub::ScrubCtx, distro: Option<&str>) -> String {
+    use crate::report::scrub::{message_for_claude, scrub_for_claude as scrub};
     let mut head = format!("Problem: {}\n{}\n\nWhat my computer's health tool measured:\n", g.title, g.explanation);
     for f in &g.facts {
         head.push_str(&format!("- {f}\n"));
@@ -360,7 +367,7 @@ pub fn explain_text(g: &Guide, log_lines: &[String], ctx: &crate::report::scrub:
     if !log_lines.is_empty() {
         out.push_str("\nRelevant log lines:\n");
         for l in log_lines {
-            let whole = scrub(&l.chars().filter(|c| !c.is_control() || *c == '\t').collect::<String>(), ctx);
+            let whole = format!("{} {}: {}", l.time, scrub(&l.source, ctx), message_for_claude(&l.source, &l.message, ctx).after);
             let line: String = if whole.chars().count() > LINE_CHARS { whole.chars().take(LINE_CHARS).chain(std::iter::once('…')).collect() } else { whole };
             if out.len() + line.len() + 1 + tail.len() > EXPLAIN_MAX {
                 out.push_str("(more lines were left out to keep this short)\n");

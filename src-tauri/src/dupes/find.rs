@@ -5,7 +5,7 @@
 //! The hash is SHA-256 (the `sha2` crate was already in the dependency tree through Tauri; no new
 //! crate is downloaded).
 
-use crate::scan::is_protected;
+use crate::scan::{is_in_trash, is_protected, models, Trashes};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -71,6 +71,8 @@ pub struct Copy {
     pub ino: u64,
     /// How many names the file has (more than one: another name exists outside the checked folder).
     pub nlink: u64,
+    /// Where it lies on its drive, when that could be told.
+    pub on_disk: Option<super::blocks::OnDisk>,
 }
 
 #[derive(Clone, Debug)]
@@ -82,9 +84,17 @@ pub struct Group {
 }
 
 impl Group {
-    /// What removing every copy but one would free.
+    /// What removing every copy but one would free. Copies that are the same blocks count as one.
     pub fn wasted(&self) -> u64 {
-        self.size * (self.copies.len() as u64 - 1)
+        let places: HashSet<u64> = self.copies.iter().filter_map(|c| c.on_disk).map(|d| d.place).collect();
+        let unknown = self.copies.iter().filter(|c| c.on_disk.is_none()).count();
+        self.size * (places.len() + unknown).saturating_sub(1) as u64
+    }
+
+    /// `wasted` is a ceiling: something else (a snapshot, another file or name) may use the same blocks, or they are
+    /// packed smaller than the file.
+    pub fn at_most(&self) -> bool {
+        self.wasted() > 0 && self.copies.iter().any(|c| c.nlink > 1 || !c.on_disk.is_some_and(|d| d.alone))
     }
 }
 
@@ -160,12 +170,15 @@ pub fn hash_file(path: &Path, limit: Option<usize>, expect_len: u64, id: Option<
 }
 
 /// Every plain file of at least `min_size` under `root` (links are never followed, hard links are one
-/// file, protected folders are skipped). Stops when `max_files` are found.
-fn walk(root: &Path, protected: &[PathBuf], limits: &Limits, cancel: &AtomicBool, progress: &Progress) -> (Vec<Copy>, bool) {
+/// file, protected folders, the trash and AI model files are skipped). Stops when `max_files` are found.
+fn walk(root: &Path, protected: &[PathBuf], trashes: &Trashes, limits: &Limits, cancel: &AtomicBool, progress: &Progress) -> (Vec<Copy>, bool) {
     let mut out: Vec<Copy> = Vec::new();
     let mut seen: HashSet<(u64, u64)> = HashSet::new();
-    let mut stack = vec![root.to_path_buf()];
+    let mut stack = if models::in_store(root) { vec![] } else { vec![root.to_path_buf()] };
     while let Some(dir) = stack.pop() {
+        if models::is_store(&dir) {
+            continue;
+        }
         if cancel.load(Ordering::Relaxed) {
             break;
         }
@@ -184,7 +197,7 @@ fn walk(root: &Path, protected: &[PathBuf], limits: &Limits, cancel: &AtomicBool
                 continue;
             }
             if ft.is_dir() {
-                if !is_protected(&path, protected) {
+                if !is_protected(&path, protected) && !is_in_trash(&path, trashes) {
                     stack.push(path);
                 }
                 continue;
@@ -193,7 +206,7 @@ fn walk(root: &Path, protected: &[PathBuf], limits: &Limits, cancel: &AtomicBool
                 continue;
             }
             let Ok(md) = entry.metadata() else { continue };
-            if md.len() < limits.min_size || is_protected(&path, protected) {
+            if md.len() < limits.min_size || is_protected(&path, protected) || models::is_model_file(&path, models::size_of(&md)) {
                 continue;
             }
             if !seen.insert((md.dev(), md.ino())) {
@@ -202,7 +215,7 @@ fn walk(root: &Path, protected: &[PathBuf], limits: &Limits, cancel: &AtomicBool
             if out.len() >= limits.max_files {
                 return (out, true);
             }
-            out.push(Copy { path, size: md.len(), mtime_s: md.mtime(), atime_s: md.atime(), dev: md.dev(), ino: md.ino(), nlink: md.nlink() });
+            out.push(Copy { path, size: md.len(), mtime_s: md.mtime(), atime_s: md.atime(), dev: md.dev(), ino: md.ino(), nlink: md.nlink(), on_disk: None });
             progress.found.store(out.len() as u64, Ordering::Relaxed);
         }
     }
@@ -220,9 +233,9 @@ fn split<K: std::hash::Hash + Eq>(files: Vec<Copy>, mut key: impl FnMut(&Copy) -
     Some(map.into_iter().filter(|(_, g)| g.len() >= 2).collect())
 }
 
-pub fn find(root: &Path, protected: &[PathBuf], limits: &Limits, cancel: &AtomicBool, progress: &Progress) -> Found {
+pub fn find(root: &Path, protected: &[PathBuf], trashes: &Trashes, limits: &Limits, cancel: &AtomicBool, progress: &Progress) -> Found {
     progress.reset();
-    let (files, capped) = walk(root, protected, limits, cancel, progress);
+    let (files, capped) = walk(root, protected, trashes, limits, cancel, progress);
     let stopped = || Found { cancelled: true, ..Default::default() };
     if cancel.load(Ordering::Relaxed) {
         return stopped();
@@ -273,6 +286,9 @@ pub fn find(root: &Path, protected: &[PathBuf], limits: &Limits, cancel: &Atomic
             groups.push(Group { size, hash, copies });
         }
     }
+    // The biggest first: they get the time there is.
+    groups.sort_by_key(|g| std::cmp::Reverse(g.wasted()));
+    super::blocks::note(groups.iter_mut().flat_map(|g| g.copies.iter_mut()), || cancel.load(Ordering::Relaxed));
     groups.sort_by(|a, b| b.wasted().cmp(&a.wasted()).then_with(|| a.copies[0].path.cmp(&b.copies[0].path)));
     Found { groups, capped, cancelled: false, unreadable: progress.unreadable.load(Ordering::Relaxed) }
 }

@@ -90,8 +90,10 @@ pub fn stored_keys(lines: &[Line], key: &str) -> Vec<String> {
     let mut mine: Vec<&Line> = lines.iter().filter(|l| l.key == key || wanted.contains(&canon.of(l))).collect();
     mine.sort_by_key(|l| std::cmp::Reverse(l.start_s));
     let mut out: Vec<String> = Vec::new();
+    // What was filed under a shortcut's number that several games share belongs to none of them.
+    let shared = |k: &str| shortcut_key(k) && lines.iter().filter(|l| l.key == k && !super::is_launcher(&l.name)).map(|l| canon.of(l)).collect::<std::collections::BTreeSet<_>>().len() > 1;
     for l in mine {
-        if !out.contains(&l.key) {
+        if !out.contains(&l.key) && (l.key == key || !shared(&l.key)) {
             out.push(l.key.clone());
         }
     }
@@ -154,6 +156,23 @@ fn is_number(t: &str) -> bool {
     (!t.is_empty() && t.len() <= 9 && t.bytes().all(|b| b.is_ascii_digit())) || matches!(t, "i" | "ii" | "iii" | "iv" | "v" | "vi" | "vii" | "viii" | "ix" | "x")
 }
 
+/// A frame counter at the end of a title ("- 60 fps", "(59.9 FPS)", "60fps", "- FPS: 60"), which changes all the time.
+fn drop_frame_counter(toks: &mut Vec<String>) {
+    let rate = |t: &str| !t.is_empty() && t.len() <= 6 && t.chars().all(|c| c.is_ascii_digit() || c == '.') && t.chars().any(|c| c.is_ascii_digit());
+    let n = toks.len();
+    let cut = if n >= 3 && ((toks[n - 1] == "fps" && rate(&toks[n - 2])) || (toks[n - 2] == "fps" && rate(&toks[n - 1]))) {
+        2
+    } else if n >= 2 && toks[n - 1].strip_suffix("fps").is_some_and(rate) {
+        1
+    } else {
+        return;
+    };
+    toks.truncate(n - cut);
+    while toks.len() > 1 && toks.last().is_some_and(|t| is_sep(t)) {
+        toks.pop();
+    }
+}
+
 /// The title without the tails that change inside one game, normalised. The pattern list, from the end of the
 /// title: a dash or bar; a version (`v1.4`, `1.4.2`); a word of `TAIL_WORDS` with its number ("Chapter 2",
 /// "build 12345"); and a whole " - Chapter 2" or " - v1.4" tail (everything from there on). A bare number
@@ -173,15 +192,32 @@ pub fn title_base(title: &str) -> String {
             break;
         }
     }
+    drop_frame_counter(&mut toks);
     let base = normalise(&toks.join(" "));
     if base.is_empty() { normalise(title) } else { base }
+}
+
+/// A number a non-Steam shortcut gets (2147483648 and above), or none at all (0): shared by everything started
+/// through it, so it names no game.
+pub fn is_shortcut_number(n: &str) -> bool {
+    !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u64>().is_ok_and(|v| v == 0 || v >= 1 << 31)
+}
+
+/// A key kept by an earlier version under a shortcut's number: such a session is told apart by its name.
+fn shortcut_key(key: &str) -> bool {
+    key.strip_prefix("steam:").is_some_and(is_shortcut_number)
+}
+
+/// Whether a session counts by its title rather than by its stored key.
+fn by_title(l: &Line) -> bool {
+    l.key.starts_with("title:") || (shortcut_key(&l.key) && !title_base(&l.name).is_empty())
 }
 
 /// A key that stays the same for one game. `id` is what the session tracker called the game: the window class
 /// (`steam_app_1234`), a shared class (`steam_proton`, `gamescope`) or `name:<game>` for a game the Apps page
 /// knows. A Steam game is told apart by its app id; anything else by its title (a shared class names no game).
 pub fn game_key(id: &str, title: &str) -> String {
-    if let Some(n) = id.strip_prefix("steam_app_").filter(|n| !n.is_empty() && n.len() <= 10 && n.bytes().all(|b| b.is_ascii_digit())) {
+    if let Some(n) = id.strip_prefix("steam_app_").filter(|n| !n.is_empty() && n.len() <= 10 && n.bytes().all(|b| b.is_ascii_digit()) && !is_shortcut_number(n)) {
         return format!("steam:{n}");
     }
     if let Some(n) = id.strip_prefix("name:") {
@@ -295,8 +331,8 @@ struct Canon {
 }
 
 fn title_part(l: &Line) -> String {
-    let n = title_base(&l.name);
-    if l.key.starts_with("title:") && !n.is_empty() && l.key != "title:unknown" { n } else { l.key.strip_prefix("title:").unwrap_or("").to_string() }
+    let n = if l.name == super::UNNAMED { String::new() } else { title_base(&l.name) };
+    if by_title(l) && !n.is_empty() && l.key != "title:unknown" { n } else { l.key.strip_prefix("title:").unwrap_or("").to_string() }
 }
 
 /// The only words that may follow a title for it to be the same game: edition packaging. A sequel (a number or
@@ -314,13 +350,13 @@ fn word_prefix(short: &str, long: &str) -> bool {
 impl Canon {
     fn new(lines: &[Line]) -> Canon {
         let mut by_name: std::collections::BTreeMap<String, (i64, String)> = Default::default();
-        for l in lines.iter().filter(|l| !l.key.starts_with("title:")) {
+        for l in lines.iter().filter(|l| !by_title(l)) {
             let e = by_name.entry(title_base(&l.name)).or_insert((l.start_s, l.key.clone()));
             if l.start_s >= e.0 {
                 *e = (l.start_s, l.key.clone());
             }
         }
-        let mut titles: Vec<String> = lines.iter().filter(|l| l.key.starts_with("title:")).map(title_part).collect();
+        let mut titles: Vec<String> = lines.iter().filter(|l| by_title(l)).map(title_part).collect();
         titles.sort_by(|a, b| a.chars().count().cmp(&b.chars().count()).then_with(|| a.cmp(b)));
         titles.dedup();
         let mut prefix = std::collections::BTreeMap::new();
@@ -333,7 +369,7 @@ impl Canon {
     }
 
     fn of(&self, l: &Line) -> String {
-        if !l.key.starts_with("title:") {
+        if !by_title(l) {
             return l.key.clone();
         }
         let mut t = title_part(l);

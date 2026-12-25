@@ -19,42 +19,116 @@ export function shortUpdateText(v) {
   return d === 1 ? 'Updated 1 day ago' : `Updated ${d} days ago`;
 }
 
-/** How many updates wait, in words ("12 updates are waiting"); the not-checked and failed states say so. */
-export function summaryLine(v) {
-  if (!v || (v.checked_at == null && v.community_at == null)) {
+const NAMES = { repo: 'System packages', community: 'Community packages', flatpak: 'Flatpak apps' };
+const nothingChecked = (v) => !v || (v.checked_at == null && v.community_at == null && !(v.kinds ?? []).some((k) => k.at != null));
+const waiting = (v) => v.updates.length + (v.shared_parts ?? 0);
+
+/** What could not be vouched for, one sentence per kind, without its full stop. */
+function gaps(v, nowMs) {
+  return (v.kinds ?? []).filter((k) => k.state !== 'fresh').map((k) => {
+    const name = NAMES[k.kind];
+    if (k.state === 'never') return `${name} not checked yet`;
+    if (k.state === 'failed') return `${name} could not be checked`;
+    if (k.state === 'changed') return `${name} changed since the last check`;
+    if (k.state === 'no_tool') return `${name} cannot be checked without paru or yay`;
+    const days = Math.max(1, Math.floor((nowMs / 1000 - k.at) / 86400));
+    return `${name} not checked for ${days} day${days === 1 ? '' : 's'}`;
+  });
+}
+
+/** What pacman's settings hold back is never looked at; '' when nothing is. */
+function heldNames(v) {
+  const held = v?.held ?? [];
+  return held.length > 5 ? `${held.slice(0, 5).join(', ')} and ${held.length - 5} more` : held.join(', ');
+}
+
+/** The reason the system check failed, when the summary does not already say it. */
+export function errorLine(v, nowMs = Date.now()) {
+  return v?.error && !summaryLine(v, nowMs).includes(v.error) ? v.error : null;
+}
+
+/** "System packages and Flatpak apps are up to date." for the kinds looked at lately; '' for none. */
+function upToDate(v) {
+  const names = (v.kinds ?? []).filter((k) => k.state === 'fresh').map((k, i) => (i === 0 || k.kind === 'flatpak' ? NAMES[k.kind] : NAMES[k.kind].toLowerCase()));
+  if (names.length === 0) return '';
+  const last = names.pop();
+  return `${names.length ? `${names.join(', ')} and ` : ''}${last} are up to date.`;
+}
+
+/**
+ * How many updates wait, in words ("12 updates are waiting"). "Everything is up to date" only when every
+ * kind this PC has was looked at lately; otherwise the kinds that were not are named.
+ */
+export function summaryLine(v, nowMs = Date.now()) {
+  if (nothingChecked(v)) {
     return v?.error ? `Lunaris could not check for updates: ${v.error}.` : 'Lunaris has not checked for updates yet.';
   }
-  const n = v.updates.length;
-  if (n === 0) return 'Everything is up to date.';
-  return `${n} update${n === 1 ? ' is' : 's are'} waiting.`;
+  const n = waiting(v);
+  const missing = gaps(v, nowMs).map((g) => `${g}.`);
+  const held = heldNames(v) ? [`Held back in pacman's settings, so not checked: ${heldNames(v)}.`] : [];
+  if (n > 0) return [`${n} update${n === 1 ? ' is' : 's are'} waiting.`, ...missing, ...held].join(' ');
+  if (held.length) return [missing.length ? 'Nothing waits in what was checked.' : 'Everything else is up to date.', ...missing, ...held].join(' ');
+  if (missing.length === 0) return 'Everything is up to date.';
+  return [upToDate(v), ...missing].filter(Boolean).join(' ');
 }
 
 /** The two lines of the Overview tile: a big one and a small one. */
-export function tileText(v) {
-  if (!v || (v.checked_at == null && v.community_at == null)) {
+export function tileText(v, nowMs = Date.now()) {
+  if (nothingChecked(v)) {
     return { big: v?.error ? 'Could not check' : 'Not checked yet', extra: shortUpdateText(v) };
   }
-  const n = v.updates.length;
-  return { big: n === 0 ? 'Up to date' : `${n} waiting`, extra: shortUpdateText(v) };
+  const n = waiting(v);
+  if (n > 0) return { big: `${n} waiting`, extra: shortUpdateText(v) };
+  const [gap] = gaps(v, nowMs);
+  const held = heldNames(v);
+  if (!gap) return held ? { big: 'Rest up to date', extra: `Held back: ${held}` } : { big: 'Up to date', extra: shortUpdateText(v) };
+  const system = !held && (v.kinds ?? []).some((k) => k.kind === 'repo' && k.state === 'fresh');
+  return { big: system ? 'System up to date' : 'Not all checked', extra: gap };
 }
 
-/** "Checked 12 min ago" from the time of the last good check (seconds since 1970). */
+function ago(at, nowMs) {
+  const s = Math.max(0, Math.round(nowMs / 1000 - at));
+  if (s < 90) return 'just now';
+  if (s < 5400) return `${Math.round(s / 60)} min ago`;
+  if (s < 129600) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} days ago`;
+}
+
+/** "Checked 12 min ago"; with more than one kind, how old each result is. */
 export function checkedText(v, nowMs = Date.now()) {
-  if (!v || v.checked_at == null) return '';
-  const s = Math.max(0, Math.round(nowMs / 1000 - v.checked_at));
-  if (s < 90) return 'Checked just now';
-  if (s < 5400) return `Checked ${Math.round(s / 60)} min ago`;
-  if (s < 129600) return `Checked ${Math.round(s / 3600)} h ago`;
-  return `Checked ${Math.round(s / 86400)} days ago`;
+  if (!v) return '';
+  if ((v.kinds ?? []).length > 1) {
+    return v.kinds.filter((k) => k.at != null).map((k) => `${NAMES[k.kind]} checked ${ago(k.at, nowMs)}`).join(' · ');
+  }
+  return v.checked_at == null ? '' : `Checked ${ago(v.checked_at, nowMs)}`;
+}
+
+/** The "Check now" button's hint: what it looks at on this PC. */
+export function checkTitle(v) {
+  const names = (v?.kinds ?? []).filter((k) => k.state !== 'no_tool').map((k) => (k.kind === 'flatpak' ? NAMES.flatpak : NAMES[k.kind].toLowerCase()));
+  if (names.length === 0) return 'Checks for updates.';
+  const last = names.pop();
+  return `Checks ${names.length ? `${names.join(', ')} and ` : ''}${last}.`;
 }
 
 export function kindText(u) {
+  if (u.kind === 'flatpak') return 'Flatpak app';
   return u.kind === 'community' ? 'community package' : 'repository package';
+}
+
+/** "1 → 2"; a Flatpak app only tells the new version, and not always that. */
+export function versionText(u) {
+  return u.kind === 'flatpak' ? u.new || 'new version' : `${u.old} → ${u.new}`;
+}
+
+/** Flatpak's runtimes and the like, in plain words; '' when none wait. */
+export function sharedText(v) {
+  return v?.shared_parts ? `Shared parts for apps: ${v.shared_parts}` : '';
 }
 
 /** The text above the command: which one to run and why. */
 export function commandNote(v) {
-  return v?.command === 'paru'
+  return v?.helper && v.command.startsWith(v.helper)
     ? 'Some of these are community packages, so the helper updates them along with the rest. Run this in a terminal:'
     : 'To install them, run this in a terminal:';
 }

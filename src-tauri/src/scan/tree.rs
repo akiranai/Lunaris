@@ -24,6 +24,8 @@ pub struct Node {
     pub mtime_s: i64,
     pub unreadable: bool,
     pub snapshot_stub: bool,
+    /// An AI model file, or a folder with one somewhere inside.
+    pub models: bool,
     pub children: Vec<Node>,
 }
 
@@ -53,6 +55,8 @@ pub struct Entry {
     pub protected: bool,
     /// A protected path lies strictly inside this one (removing it would take that too).
     pub holds_protected: bool,
+    /// An AI model file, or a folder with one somewhere inside.
+    pub models: bool,
     pub unreadable: bool,
     pub snapshot_stub: bool,
     /// Greater than 0 only for the "N smaller items" row.
@@ -127,6 +131,7 @@ impl TreeStore {
             mtime_s: 0,
             unreadable: false,
             snapshot_stub: false,
+            models: false,
             children: Vec::new(),
         };
         TreeStore { root_path: root, protected, view_only_outside: None, inner: Mutex::new(Inner { root: node, scanning: true }), big: Mutex::new(None) }
@@ -212,6 +217,7 @@ impl TreeStore {
                     mtime_s: k.mtime_s,
                     unreadable: k.unreadable,
                     snapshot_stub: k.snapshot_stub,
+                    models: k.models,
                     bucket_count: 0,
                 }
             })
@@ -228,6 +234,7 @@ impl TreeStore {
                 mtime_s: rest.iter().map(|k| k.mtime_s).max().unwrap_or(0),
                 protected: false,
                 holds_protected: false,
+                models: false,
                 unreadable: false,
                 snapshot_stub: false,
                 bucket_count: rest.len() as u32,
@@ -270,6 +277,7 @@ mod tests {
             mtime_s: 1,
             unreadable: false,
             snapshot_stub: false,
+            models: false,
             children,
         }
     }

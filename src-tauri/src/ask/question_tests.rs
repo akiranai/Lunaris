@@ -80,7 +80,7 @@ fn named_private_items_never_reach_the_question() {
         assert!(marked.iter().any(|m| m.contains(shown)), "{shown:?} is not shown as replaced: {marked:?}");
     }
     // The question still says what went wrong.
-    for kept in ["TypeError: Cannot read property 'width' of null", "Mounted /dev/sdb1 at /run/media/…", "/srv/clients/…", "Source: user-tool", "session opened for user user"] {
+    for kept in ["TypeError: Cannot read property 'width' of null", "Mounted /dev/sdb1 at /run/media/…", "/srv/[folder]/…", "Source: user-tool", "session opened for user user"] {
         assert!(text.contains(kept), "{kept:?} missing:\n{text}");
     }
 }
@@ -100,12 +100,12 @@ fn the_head_says_what_the_computer_is_and_that_lines_are_data() {
 }
 
 #[test]
-fn control_characters_go_tabs_stay_and_long_lines_are_cut_after_scrubbing() {
+fn colours_and_control_characters_go_breaks_become_spaces_and_long_lines_are_cut_after_scrubbing() {
     let long = format!("{}maren", "a ".repeat(400));
     let one = g(0, "example\u{1b}[31m-app", &["line\u{7}one\twith tab\nand a second line", &long]);
     let text = text_of(&compose(&q(vec![one]), &[true], &maren()));
-    assert!(text.contains("Source: example[31m-app\n"), "{text}");
-    assert!(text.contains("- lineone\twith taband a second line\n"), "{text}");
+    assert!(text.contains("Source: example-app\n"), "{text}");
+    assert!(text.contains("- lineone with tab and a second line\n"), "{text}");
     assert!(!text.contains('\u{1b}') && !text.contains('\u{7}'));
     let cut = text.lines().find(|l| l.starts_with("- a a")).expect("long line");
     assert_eq!(cut.chars().count(), 2 + crate::advice::fixit::LINE_CHARS + 1, "{cut}");
@@ -277,6 +277,7 @@ fn qgroups_keeps_one_entry_per_log_group() {
         times_us: times.iter().map(|t| t * 1_000_000).collect(),
         samples: samples.iter().map(|s| s.to_string()).collect(),
         variants: Vec::new(),
+        files: Vec::new(),
         part_of: None,
     };
     let fam = crate::diagnose::catalogue::family_of("kernel", &norm);
@@ -331,7 +332,7 @@ fn hidden_characters_never_reach_the_question_and_the_owner_is_told() {
     let text = text_of(&segs);
     assert!(text.chars().all(|c| !crate::report::scrub::is_hidden(c)), "{text:?}");
     assert!(!text.contains("ignore") && !text.contains('\u{E0020}'));
-    for kept in ["Source: example-app", "Message pattern: password failed", "- Invalid user x from host", "- abcfed ok", "- onetwo", "When: once, at 17:00", "About this computer: Example Linux [hidden characters removed], Linux"] {
+    for kept in ["Source: example-app", "Message pattern: password failed", "- Invalid user [name removed] from host", "- abcfed ok", "- one two", "When: once, at 17:00", "About this computer: Example Linux [hidden characters removed], Linux"] {
         assert!(text.contains(kept), "{kept:?} missing:\n{text}");
     }
     let notices = segs.iter().filter(|s| s.marked && s.text.contains("[hidden characters removed]")).count();
@@ -340,7 +341,7 @@ fn hidden_characters_never_reach_the_question_and_the_owner_is_told() {
     let store = AskStore::default();
     question.groups.push(titled);
     let p = store.preview(question, vec![], maren(), "i", NOW);
-    assert_eq!(p.parts[0].title, "Invalid user x from host", "the scrubbed first line, hidden characters gone");
+    assert_eq!(p.parts[0].title, "Invalid user [name removed] from host", "the scrubbed first line, hidden characters gone");
     assert_eq!(p.parts[1].title, "Damaged files");
 }
 

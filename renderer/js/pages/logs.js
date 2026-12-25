@@ -1,5 +1,6 @@
 import { call } from '../api.js';
 import { count } from '../lib/format.js';
+import { crashesEmpty, errorsEmpty, onlyNote, rawEmpty, serviceLine, servicesEmpty, servicesNote } from '../lib/logsmodel.js';
 import { mountCheck, refreshCheck, unmountCheck } from './logs-check.js';
 
 // Log text is untrusted: everything below is inserted with textContent only.
@@ -135,7 +136,7 @@ async function load(u) {
       const r = await fetchRaw(u, null);
       if (ui !== u || mine !== u.seq) return;
       if (!r.readable) { u.body.replaceChildren(unreadableBox()); return; }
-      u.raw = { entries: r.entries, next: r.next_cursor };
+      u.raw = { entries: r.entries, next: r.next_cursor, note: r.note };
       renderRaw(u);
     }
   } catch (e) {
@@ -158,20 +159,25 @@ function renderSummary(u, s) {
   if (!s.readable) { u.body.replaceChildren(unreadableBox()); return; }
   const parts = [];
   if (s.note) parts.push(h('p', 'muted', s.note));
+  if (onlyNote(s)) { u.body.replaceChildren(...parts); return; }
   const crashRows = s.crashes.map((c) => {
     const r = h('div', 'log-row static');
     r.append(h('span', 'log-main', program(c.exe)), h('span', 'muted', `stopped unexpectedly${c.signal ? ` (${c.signal})` : ''}`), h('span', 'muted num log-when', when(c.time_s * 1e6)));
     return r;
   });
-  parts.push(section('Programs that crashed', crashRows, 'Nothing has crashed in this time.'));
+  parts.push(section('Programs that crashed', crashRows, crashesEmpty(u.range, s)));
   const failRows = s.failed.map((f) => {
     const r = h('div', 'log-row static');
-    r.append(h('span', 'log-main', f.description || f.name), h('span', 'muted', `${f.name} · ${f.scope === 'user' ? 'your own services' : 'system service'}`));
+    r.append(h('span', 'log-main', f.description || f.name), h('span', 'muted', serviceLine(f)));
+    if (f.past) r.append(h('span', 'muted num log-when', when(f.past.last_us)));
     return r;
   });
-  parts.push(section('Services that failed to start', failRows, 'Every service started fine.'));
+  const services = section('Services that failed', failRows, servicesEmpty(u.range, s));
+  const now = servicesNote(u.range, s);
+  if (now) services.append(h('p', 'muted', now));
+  parts.push(services);
   const groupRows = s.groups.map((g) => groupRow(u, g));
-  const sec = section('Errors', groupRows, 'No errors were logged in this time.');
+  const sec = section('Errors', groupRows, errorsEmpty(u.range, s));
   sec.classList.add('log-wide');
   if (s.truncated) sec.append(h('p', 'muted', 'There were more messages than can be shown here; only the newest are included.'));
   parts.push(sec);
@@ -201,7 +207,7 @@ function entryRow(u, e) {
 
 function renderRaw(u) {
   const { entries, next } = u.raw;
-  const nodes = entries.length ? entries.map((e) => entryRow(u, e)) : [h('p', 'muted', 'Nothing matches these filters in this time.')];
+  const nodes = entries.length ? entries.map((e) => entryRow(u, e)) : [h('p', 'muted', rawEmpty(u.raw))];
   const list = h('div', 'log-list');
   list.append(...nodes);
   u.body.replaceChildren(list);

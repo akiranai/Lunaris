@@ -15,7 +15,9 @@ pub fn plain(s: &str, max: usize) -> String {
 }
 
 pub const WINDOWS_DIRTY: &str = "Windows did not shut this drive down cleanly (it may be hibernated, or Windows\u{2019} Fast Startup left it half-open). Start Windows once and shut it down fully \u{2014} not hibernate, not Fast Startup \u{2014} or run Windows\u{2019} disk check on the drive, then try again. Lunaris will not try to repair or force it.";
-pub const NOT_CONNECTED: &str = "The drive is not connected. Connect it and this page carries on from here. Nothing was changed.";
+/// What no file keeps on the way (the things Lunaris can list by name are listed).
+pub const LOSSES: &str = "For every file, Windows permissions, the hidden and read-only marks, the creation date and alternate data streams (extra data Windows can attach to a file) are not carried over. Files get your user as owner and keep the date they were last changed.";
+pub const NOT_CONNECTED: &str = "The drive is not connected, or it is in another dock or adapter than before. Connect it the way it was and this page carries on from here. Nothing was changed.";
 pub const NO_SERVICE: &str = "Lunaris could not ask the system\u{2019}s drive service, so it cannot tell whether the drive is connected. Nothing was changed.";
 
 #[derive(Clone, Debug, Serialize)]
@@ -359,7 +361,7 @@ fn blocked_text(conn: &Connection, state: State) -> Option<String> {
     match conn {
         Connection::Unknown => Some(NO_SERVICE.to_string()),
         Connection::NotConnected => Some(NOT_CONNECTED.to_string()),
-        Connection::Different { why } => Some(format!("{why} Lunaris will not use it. Nothing was changed.")),
+        Connection::Different { why } => Some(format!("{why} Lunaris will not go on like this. Nothing was changed.")),
         Connection::Connected { read_only: true, .. } if !matches!(state, State::VerifiedBack | State::Done) => Some(WINDOWS_DIRTY.to_string()),
         Connection::Connected { .. } => None,
     }
@@ -401,6 +403,8 @@ pub fn build(f: &Facts) -> View {
     let label = if plain(&job.label, 40).is_empty() { "the drive".to_string() } else { format!("\u{201c}{}\u{201d}", plain(&job.label, 40)) };
     let running = f.run != Run::Idle;
     let interrupted = s.is_working() && !running;
+    // (Known only while the drive is seen: a job from an older version learns it then.)
+    let lost = job.source.lost_by_erase().filter(|_| f.conn.usable());
     let mut p: Vec<String> = Vec::new();
     let title: String;
     let mut tick = false;
@@ -408,6 +412,9 @@ pub fn build(f: &Facts) -> View {
         State::Chosen => {
             title = "Open the drive".into();
             p.push(format!("You chose {label} ({drive}, {size}, {}). Lunaris will mount it so it can read it; the system may ask for your password. Nothing on the drive is changed.", job.source.fs_type));
+            if let Some(why) = lost {
+                p.push(format!("{why}, so Lunaris cannot recognise it any more once you erase it. Lunaris can copy and check your files and show the commands; you would then copy the files back yourself."));
+            }
         }
         State::SourceMounted | State::Measured => {
             title = if s == State::SourceMounted { "Measure what is on the drive".into() } else { "Choose where the copy goes".into() };
@@ -423,6 +430,7 @@ pub fn build(f: &Facts) -> View {
                     }
                 }
             }
+            p.push(LOSSES.into());
         }
         State::DestinationChosen => {
             title = "Ready to copy".into();
@@ -478,13 +486,16 @@ pub fn build(f: &Facts) -> View {
         }
         State::AwaitingReformat => {
             title = "Your turn: erase and format the drive".into();
-            p.push("Lunaris does not run any of these commands. Copy each one into a terminal yourself, in order, after checking the device name.".into());
+            p.push("Lunaris does not run any of these commands. Copy each one into a terminal yourself, in order, after checking that it is the right drive.".into());
+            if let Some(why) = lost {
+                p.push(format!("{why}, so Lunaris cannot recognise it once you erase it. Copy your files back yourself then, from {h}, and press \u{201c}Stop here\u{201d}."));
+            }
         }
         State::Reformatted => {
             title = "The drive has a new filesystem".into();
             let fs = job.new_fs.as_ref().map_or("a Linux filesystem", |x| x.fs_type.as_str());
             p.push(format!("Lunaris sees {fs} on the same partition. Next it opens the new drive and copies the files back from the holding copy, then checks them the same way."));
-            p.push("Windows permissions and alternate data streams are not carried over; files get your user as owner and their dates are kept.".into());
+            p.push(LOSSES.into());
         }
         State::CopyingBack => {
             title = if f.run == Run::Paused { "Copying back \u{2014} paused".into() } else if interrupted { "Copying back \u{2014} stopped".into() } else { "Copying the files back".into() };
@@ -601,6 +612,7 @@ pub fn reformat_view(job: &Job, plan: Result<Plan, String>, fs: &str, home: &Pat
     if let Some(r) = job.verify.as_ref().filter(|r| r.skipped.total() > 0) {
         summary.push(format!("{} that could not be copied are NOT in that copy; you accepted losing them.", n(r.skipped.total(), "thing", "things")));
     }
+    summary.push(LOSSES.to_string());
     let (plan, problem) = match plan {
         Ok(p) => (Some(p), None),
         Err(e) => (None, Some(e)),

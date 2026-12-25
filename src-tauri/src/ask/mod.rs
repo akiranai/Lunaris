@@ -7,6 +7,8 @@ pub mod remember;
 pub mod run;
 
 #[cfg(test)]
+mod private_tests;
+#[cfg(test)]
 mod probe_tests;
 #[cfg(test)]
 mod question_tests;

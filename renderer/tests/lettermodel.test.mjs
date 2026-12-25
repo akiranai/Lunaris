@@ -26,7 +26,7 @@ test('a full letter has plain sentences for every figure', () => {
   assert.match(text, /You played for 23 h in all\./);
   assert.match(text, /Example Racer \(10 h\), <b>Odd<\/b> \(2\.5 h\)/, 'a name stays text');
   assert.match(text, /graphics card's usual temperature under load that day was about 82 °C/);
-  assert.match(text, /Free space fell by about 50\.0 GB: 400 GB on .*, 350 GB on /);
+  assert.match(text, /Free space fell by about 46\.6 GB: 373 GB on .*, 326 GB on /);
   assert.match(text, /Packages were updated 2 times/);
   assert.match(text, /Lunaris raised no alerts\./);
   assert.match(text, /1 crash was noted/);

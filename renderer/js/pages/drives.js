@@ -1,22 +1,27 @@
 // Drives: one card per physical drive with its health verdict in plain words,
-// the numbers behind it, what is on it, and the batteries of wireless devices.
+// the numbers behind it, what is on it, and the batteries of the connected devices.
 // Everything that comes from the backend (model names, reasons, labels) is
 // inserted with textContent only.
 import { call } from '../api.js';
 import { bytes, duration, temp } from '../lib/format.js';
-import { NOT_REPORTED, SELFTEST_CONFIRM, SELFTEST_KINDS, addTempPoint, ago, batteryState, driveTemp, driveTempStamp, numbers, oldReadingNote, partitionsOf, readingText, selftestNotice, selftestView } from '../lib/drives-model.js';
+import { SELFTEST_CONFIRM, SELFTEST_KINDS, addTempPoint, ago, checkedNote, diskSetKey, driveTemp, driveTempStamp, fileErrors, numbers, oldReadingNote, partitionsOf, readingText, selftestNotice, selftestView } from '../lib/drives-model.js';
+import { NO_DEVICES, batteryName, batteryState, isLow, plainLevel, sortBatteries } from '../lib/batterymodel.js';
+import { drawUnlisted, unlistedBox } from '../lib/batteryrows.js';
+import { copyField } from '../lib/copyfield.js';
 import { confirm } from '../lib/dialog.js';
 import { lineChart } from '../lib/spark.js';
 import { everyWhileShown } from '../lib/visibility.js';
 
 const HEALTH_MS = 10 * 60 * 1000; // spec 6.1: refreshed every 10 minutes while open
 const LIVE_MS = 10 * 1000; // temperatures and the partition list
+const UNLISTED_MS = 60 * 1000; // wireless devices that do not tell their level
 const SLOW_RETRY_MS = 30 * 1000; // after the quick tries, while there is still no reading
 const TEMP_POINTS = 90;
 
 const VERDICT = {
   healthy: { title: 'Healthy', color: 'var(--c3)' },
   watch: { title: 'Keep an eye on it', color: 'var(--accent)' },
+  attention: { title: 'Needs attention', color: 'var(--danger)' },
   replace: { title: 'Replace soon — back up now', color: 'var(--danger)' },
   unknown: { title: 'Unknown', color: 'var(--muted)' },
 };
@@ -52,6 +57,8 @@ function card(d, sample) {
   c.append(head, verdict, reason);
   const old = oldReadingNote(d);
   if (old) c.append(h('p', 'dr-old', old));
+  const counted = filesBox(d);
+  if (counted) c.append(counted);
 
   const grid = h('div', 'dr-grid');
   for (const [l, val, why] of numbers(d)) grid.append(row(l, val, why));
@@ -62,25 +69,63 @@ function card(d, sample) {
   t.append(canvas);
   grid.append(t);
   grid.append(row('Last checked', ago(d.updated_s), 'When the drive last gave its health figures.'));
-  c.append(grid);
+  if (!d.plain) c.append(grid);
   const box = selftestBox(d);
   if (box) c.append(box);
 
   const on = h('div', 'dr-on');
   on.append(h('h4', null, 'What is on it'));
-  const { mounted, unmounted } = partitionsOf(d, sample);
+  const { mounted, unmounted, unknown } = partitionsOf(d, sample);
   if (mounted.length) {
     const ul = h('ul', 'dr-parts');
-    for (const p of mounted) ul.append(h('li', null, `${p.mount} — ${p.fs}, ${bytes(p.used_bytes)} of ${bytes(p.total_bytes)} used`));
+    for (const p of mounted) ul.append(h('li', null, `${p.mount} — ${p.fs}, ${bytes(p.used_bytes)} of ${bytes(p.total_bytes)} used${p.drives > 1 ? ` (one volume over ${p.drives} drives)` : ''}`));
     on.append(ul);
   } else {
-    on.append(h('p', 'muted', unmounted ? 'Nothing is mounted from this drive right now.' : 'Nothing to show for this drive.'));
+    const none = unmounted ? 'Nothing is mounted from this drive right now.' : 'Nothing to show for this drive.';
+    on.append(h('p', 'muted', unknown ? 'Lunaris cannot tell what on this drive is mounted.' : none));
   }
   const link = h('a', 'dr-link', 'Look at it in Storage');
   link.href = '#storage';
   on.append(link);
   c.append(on);
   return c;
+}
+
+// ---- What the file systems on the drive counted; the check is a line to copy, Lunaris never runs it ----
+
+function filesBox(d) {
+  const v = fileErrors(d);
+  if (!v) return null;
+  const box = h('div', 'dr-files');
+  box.append(h('h4', null, 'Errors its file system counted'));
+  for (const r of v.rows) {
+    box.append(h('p', r.risen ? 'dr-st-line dr-st-bad' : 'dr-st-line', r.line));
+    if (r.note) box.append(h('p', 'muted', r.note));
+    if (r.command) box.append(h('p', 'muted', 'To check it, copy this into a terminal. It only reads, and may take a while:'), copyField(r.command));
+  }
+  if (v.parts.length) {
+    const b = h('button', 'btn', 'I checked this drive');
+    b.type = 'button';
+    b.title = 'Lunaris remembers this count and speaks up again if it rises.';
+    b.addEventListener('click', () => checked(d, v.parts, b));
+    box.append(b);
+  }
+  const note = S.checkNotes.get(d.id);
+  if (note) box.append(h('p', 'dr-st-note', note));
+  return box;
+}
+
+async function checked(d, parts, button) {
+  const mine = S;
+  button.disabled = true;
+  mine.checkNotes.delete(d.id);
+  try {
+    const note = checkedNote(await call('drive_checked', { parts }));
+    if (note) mine.checkNotes.set(d.id, note);
+  } catch (err) {
+    mine.checkNotes.set(d.id, String(err));
+  }
+  if (S === mine) await readHealth();
 }
 
 // ---- Self-test: the system asks for the password in its own window; Lunaris only asks the drive service ----
@@ -177,14 +222,16 @@ async function readStatus() {
 
 function batteryRow(b) {
   const r = h('div', 'dr-batt');
-  const state = batteryState(b.status);
-  r.append(h('span', 'dr-bname', b.is_peripheral ? b.label : `${b.label} (this computer)`));
-  const bar = h('div', 'bar');
-  const fill = h('i');
-  fill.style.width = `${Math.min(100, Math.max(0, b.percent ?? 0))}%`;
-  if (b.percent != null && b.percent <= 15) fill.style.background = 'var(--danger)';
-  bar.append(fill);
-  r.append(bar, h('span', 'dr-bpct', b.percent == null ? NOT_REPORTED : `${b.percent} %`), h('span', 'muted', state));
+  const low = isLow(b);
+  // A device that gives only a word gets no bar: an empty one would read as 0%.
+  const bar = h('div', b.percent == null ? null : 'bar');
+  if (b.percent != null) {
+    const fill = h('i');
+    fill.style.width = `${Math.min(100, Math.max(0, b.percent))}%`;
+    if (low) fill.style.background = 'var(--danger)';
+    bar.append(fill);
+  }
+  r.append(h('span', 'dr-bname', batteryName(b)), bar, h('span', `dr-bpct${low ? ' is-low' : ''}`, plainLevel(b)), h('span', 'muted', batteryState(b.status)));
   return r;
 }
 
@@ -206,23 +253,39 @@ function noteTemps(drives, sample) {
 }
 
 function renderBatteries(el, sample) {
-  const list = (sample?.batteries ?? []).filter((b) => b.label);
-  el.replaceChildren(h('h2', null, 'Batteries'));
+  if (!sample) return;
+  const list = sortBatteries((sample.batteries ?? []).filter((b) => b.label));
   if (!list.length) {
-    el.append(h('p', 'muted', 'No wireless devices with a battery were found.'));
-    return;
+    el.replaceChildren(h('p', 'muted dr-nobatt', NO_DEVICES));
+  } else {
+    const box = h('div', 'dr-batts');
+    for (const b of list) box.append(batteryRow(b));
+    el.replaceChildren(box);
   }
-  const box = h('div', 'panel dr-batts');
-  for (const b of list) box.append(batteryRow(b));
-  el.append(box);
+  // A device came or went: it may have moved to or from the rows of those that do not say.
+  const names = JSON.stringify(list.map((b) => b.label));
+  if (names !== S.battNames) {
+    S.battNames = names;
+    readUnlisted();
+  }
+}
+
+async function readUnlisted() {
+  const mine = S;
+  try {
+    const rows = await call('battery_unlisted');
+    if (mine && S === mine) drawUnlisted(mine.unlisted, rows);
+  } catch (err) {
+    console.error(err);
+  }
 }
 
 const RETRY_MS = 3000;
 const RETRIES = 5;
 
-function unknownCard() {
+function unknownCard(others) {
   const c = h('section', 'panel dr-card dr-unknown');
-  c.append(h('h3', null, 'Your drives'), h('div', 'dr-verdict', 'Unknown'), h('p', 'dr-reason', 'No health figures could be read, so nothing can be said about them.'));
+  c.append(h('h3', null, 'Your drives'), h('div', 'dr-verdict', 'Unknown'), h('p', 'dr-reason', `No health figures could be read, so nothing ${others ? 'more ' : ''}can be said about them.`));
   c.style.setProperty('--dr-color', VERDICT.unknown.color);
   return c;
 }
@@ -236,7 +299,7 @@ function render() {
     cards.replaceChildren();
   } else if (state === 'unavailable') {
     status.textContent = 'Unknown: the system’s disk service did not answer. Lunaris will try again.';
-    cards.replaceChildren(unknownCard());
+    cards.replaceChildren(...report.drives.map((d) => card(d, sample)), unknownCard(report.drives.length > 0));
   } else if (!report.drives.length) {
     status.textContent = 'No drives were reported by the system.';
     cards.replaceChildren();
@@ -284,7 +347,14 @@ async function readLive() {
   try {
     const s = await call('get_latest');
     if (S !== mine || !s) return;
+    const was = diskSetKey(S.sample);
     S.sample = s;
+    // A drive came, went or changed: the old cards may be another drive's now.
+    if (was != null && diskSetKey(s) !== was) {
+      S.report = null;
+      render();
+      readHealth();
+    }
     noteTemps(S.report?.drives, s);
   } catch (err) {
     console.error(err);
@@ -308,11 +378,16 @@ export async function mount(el) {
   root.append(h('h1', null, 'Drives'));
   const status = h('p', 'muted dr-status');
   const cards = h('div', 'dr-cards');
-  const batts = h('div', 'dr-battwrap');
-  root.append(status, cards, batts);
+  const wrap = h('section', 'dr-battwrap');
+  const batts = h('div');
+  const unlisted = unlistedBox();
+  const panel = h('div', 'panel');
+  panel.append(batts, unlisted);
+  wrap.append(h('h2', null, 'Device batteries'), panel);
+  root.append(status, cards, wrap);
   el.replaceChildren(root);
-  S = { status, cards, batts, report: null, sample: null, at: 0, tries: 0, timers: [], prog: new Map(), busy: null, waiting: new Map(), notes: new Map() };
+  S = { status, cards, batts, unlisted, battNames: null, report: null, sample: null, at: 0, tries: 0, timers: [], prog: new Map(), busy: null, waiting: new Map(), notes: new Map(), checkNotes: new Map() };
   render();
-  S.timers.push(everyWhileShown(() => readHealth(), HEALTH_MS), everyWhileShown(readLive, LIVE_MS), everyWhileShown(slowRetry, SLOW_RETRY_MS));
+  S.timers.push(everyWhileShown(() => readHealth(), HEALTH_MS), everyWhileShown(readLive, LIVE_MS), everyWhileShown(slowRetry, SLOW_RETRY_MS), everyWhileShown(readUnlisted, UNLISTED_MS));
   await Promise.all([readHealth(), readLive()]);
 }

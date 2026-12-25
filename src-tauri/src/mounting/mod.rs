@@ -10,7 +10,8 @@
 //!   choices, no mount folder, never `force`) and the window never supplies any;
 //! - the object path used in a call comes from a fresh enumeration made at click time. The window sends only an
 //!   opaque id that this module issued in its last list, and it is checked against the fresh list;
-//! - what may be unmounted is decided here, never by the window (see `Kind`).
+//! - what may be unmounted is decided here, never by the window (see `Kind`); which drives the running system uses
+//!   is also asked from the kernel (see `system`), because the service does not name every block's drive.
 //!
 //! All access to the drive service is behind `MountBus`, with a fake for the tests.
 
@@ -23,7 +24,10 @@ use crate::runner::Runner;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
+
+pub mod system;
 
 /// The `action` of a line in the action log.
 pub const ACTION_MOUNT: &str = "mount";
@@ -40,6 +44,9 @@ pub const ENCRYPTED_NOTE: &str = "Encrypted \u{2014} unlock it with your file ma
 pub const STARTUP_NOTE: &str = "Mounted by the system at start-up";
 pub const SYSTEM_NOTE: &str = "Part of the running system";
 pub const BY_SYSTEM_NOTE: &str = "Mounted by the system";
+/// For a drive the kernel's answers could not be followed for: it counts as the system's, but is not called that.
+pub const UNSURE_NOTE: &str = "Lunaris cannot tell whether the running system uses this drive";
+pub const LAYERED_NOTE: &str = "Lunaris does not unmount encrypted volumes, LVM, RAID or disk images here.";
 pub const FSTAB_UNREADABLE: &str = "Could not read the system's mount list, so unmounting is switched off.";
 pub const BUSY_TEXT: &str = "Something is still using this drive. Close the programs or folders using it and try again.";
 
@@ -86,21 +93,73 @@ pub struct Block {
     /// Where the partition sits on its drive (the service's own numbers; 0 and 0 for a block that is no partition).
     pub part_number: u32,
     pub part_offset: u64,
+    /// The partition's own id in the drive's partition table. Unlike `uuid` it stays when the partition is formatted.
+    pub part_uuid: String,
+    /// The whole drives it lives on, as the kernel names them (see `system`); empty when that is not known.
+    pub drives: BTreeSet<String>,
+    /// It is a whole drive or a partition right on one: no encryption, LVM, RAID or disk image in between.
+    pub direct: bool,
+    /// The USB device the drive is a part of (the slots of one card reader share it); empty for any other drive.
+    pub usb: String,
+    /// Whether the running system uses one of those drives.
+    pub system: SystemUse,
 }
 
-/// True when `b` lives on the same physical drive as the filesystem that holds `/`, or when that cannot be
-/// traced (fail closed). Used by the drive conversion helper, which never touches the system's drive.
-pub fn on_root_drive(b: &Block, all: &[Block]) -> bool {
-    let holds_root = |o: &Block| o.mount_points.iter().any(|m| norm(m).as_deref() == Some("/"));
+/// The kernel's answer to "does the running system use this drive?".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SystemUse {
+    /// The kernel was not asked (made-up blocks): the drive service's own words decide.
+    #[default]
+    NotAsked,
+    No,
+    Yes,
+    /// It could not be followed. Counts as the system's.
+    NotKnown,
+}
+
+/// A folder that is the running system itself, not just below one (`/home`, but not `/home/maren/Games`).
+pub fn is_core_mount(m: &str) -> bool {
+    norm(m).is_none_or(|n| SYSTEM_MOUNTS.contains(&n.as_str()))
+}
+
+fn holds_root(b: &Block) -> bool {
+    b.mount_points.iter().any(|m| norm(m).as_deref() == Some("/"))
+}
+
+/// True when the running system uses the physical drive `b` lives on, or when that cannot be traced (fail closed).
+/// The drive service and the kernel are both asked, and one of them saying so is enough: the service leaves out the
+/// drive of some blocks, and the kernel shows only the mounts this program can see.
+fn on_system_drive(b: &Block, all: &[Block]) -> bool {
     let mine = parent_drive(b, all);
-    let roots: Vec<&Block> = all.iter().filter(|o| holds_root(o)).collect();
-    if roots.is_empty() {
-        return true;
+    // Same device, or the same physical drive, as the one that holds `/`.
+    let on_root = |not_named: bool| {
+        all.iter().filter(|o| holds_root(o)).any(|o| o.path == b.path || (!o.device.is_empty() && o.device == b.device) || match (mine, parent_drive(o, all)) {
+            (Some(x), Some(y)) => x == y,
+            _ => not_named,
+        })
+    };
+    match b.system {
+        SystemUse::Yes | SystemUse::NotKnown => true,
+        SystemUse::No => b.drives.is_empty() || on_root(false) || all.iter().any(|o| !o.drives.is_disjoint(&b.drives) && o.mount_points.iter().any(|m| is_system_mount(m))),
+        SystemUse::NotAsked => mine.is_none() || on_root(true),
     }
-    roots.iter().any(|o| o.path == b.path || (!o.device.is_empty() && o.device == b.device) || match (mine, parent_drive(o, all)) {
-        (Some(x), Some(y)) => x == y,
-        _ => true,
-    })
+}
+
+/// The same for the drive conversion helper, which never touches the system's drive: also true when the service
+/// lists nothing at `/`.
+pub fn on_root_drive(b: &Block, all: &[Block]) -> bool {
+    !all.iter().any(holds_root) || on_system_drive(b, all)
+}
+
+/// Encryption, LVM, RAID or a disk image on a drive the service does not name. Not the system's, but Lunaris never had
+/// a button for these.
+fn is_layered(b: &Block, all: &[Block]) -> bool {
+    b.system == SystemUse::No && !b.direct && parent_drive(b, all).is_none()
+}
+
+/// A drive in a place an owner's drive goes that is refused only because its use could not be followed.
+fn is_unsure(b: &Block) -> bool {
+    b.system == SystemUse::NotKnown && !b.hint_ignore && !b.mount_points.is_empty() && b.mount_points.iter().all(|m| is_allowed_mount(m))
 }
 
 /// What can be done with a block, in the words the window shows it.
@@ -205,7 +264,6 @@ pub fn offer(b: &Block, all: &[Block], fstab: &Fstab) -> Option<Kind> {
     if !b.has_filesystem || b.md_member {
         return None;
     }
-    let holds_root = |o: &Block| o.mount_points.iter().any(|m| norm(m).as_deref() == Some("/"));
     let roots: Vec<&Block> = all.iter().filter(|o| holds_root(o)).collect();
     if b.mount_points.is_empty() {
         // Another device of the filesystem that holds `/` is never mounted a second time.
@@ -215,13 +273,7 @@ pub fn offer(b: &Block, all: &[Block], fstab: &Fstab) -> Option<Kind> {
         return (!b.hint_ignore).then_some(Kind::Mount);
     }
     // Mounted from here on.
-    let mine = parent_drive(b, all);
-    // Same device, or the same physical drive, as the one that holds `/`; and when either cannot be traced, fail closed.
-    let on_root_drive = roots.iter().any(|o| o.path == b.path || (!o.device.is_empty() && o.device == b.device) || match (mine, parent_drive(o, all)) {
-        (Some(x), Some(y)) => x == y,
-        _ => true,
-    });
-    if b.hint_ignore || mine.is_none() || on_root_drive || b.mount_points.iter().any(|m| is_system_mount(m)) {
+    if b.hint_ignore || on_system_drive(b, all) || is_layered(b, all) || b.mount_points.iter().any(|m| is_system_mount(m)) {
         return Some(Kind::System);
     }
     let in_table = |m: &String| norm(m).is_some_and(|n| fstab.dirs.contains(&n));
@@ -279,7 +331,7 @@ pub fn block_id(path: &str, salt: &str) -> String {
 
 /// A drive as the action log names it: its label or filesystem, and its size.
 fn describe(b: &Block) -> String {
-    format!("{}, {:.0} GB", title_of(b), b.size_bytes as f64 / 1e9)
+    format!("{}, {}", title_of(b), crate::size::bytes(b.size_bytes))
 }
 
 fn id_ok(id: &str) -> bool {
@@ -416,16 +468,36 @@ pub fn parse_blocks(objects: &serde_json::Map<String, Value>) -> Vec<Block> {
             drive_serial: other_object("Drive").and_then(|d| drive_serials.get(&d).cloned()).unwrap_or_default(),
             part_number: udisks::prop(i, PARTITION, "Number").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
             part_offset: udisks::non_neg(udisks::prop(i, PARTITION, "Offset")).unwrap_or(0),
+            part_uuid: udisks::text(udisks::prop(i, PARTITION, "UUID")),
+            ..Block::default()
         });
     }
     out.sort_by(|a, b| a.device.cmp(&b.device).then_with(|| a.path.cmp(&b.path)));
     out
 }
 
+/// The disk service names no drive for some blocks (NVMe, with version 2.12.1). The kernel knows the model and
+/// serial number of the disk such a partition sits on; `drive` stays as the service gave it.
+pub fn name_from_kernel(blocks: &mut [Block], sys_block: &Path) {
+    for b in blocks.iter_mut().filter(|b| b.drive.is_none() && b.drive_model.is_empty() && b.drive_serial.is_empty()) {
+        let Some(name) = b.device.strip_prefix("/dev/").filter(|n| !n.is_empty() && !n.contains('/')) else { continue };
+        // A partition lives inside its disk's folder; a whole disk has its own.
+        let disks = std::fs::read_dir(sys_block).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok());
+        let Some(disk) = disks.into_iter().find(|d| d == name || sys_block.join(d).join(name).is_dir()) else { continue };
+        if let Some((serial, model)) = udisks::kernel_disk(sys_block, &disk) {
+            b.drive_serial = serial.unwrap_or_default();
+            b.drive_model = model;
+        }
+    }
+}
+
 impl MountBus for BusctlMountBus {
     fn blocks(&self) -> Option<Vec<Block>> {
         let all = udisks::call(&*self.runner, &["call", udisks::BUS, udisks::ROOT, "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"])?;
-        Some(parse_blocks(all.as_object()?))
+        let mut blocks = parse_blocks(all.as_object()?);
+        name_from_kernel(&mut blocks, Path::new("/sys/block"));
+        system::mark(&mut blocks, Path::new("/"));
+        Some(blocks)
     }
 
     fn fstab(&self) -> Fstab {
@@ -467,6 +539,8 @@ pub struct Detailed {
     pub kind: Option<Kind>,
     pub id: String,
     pub on_root_drive: bool,
+    /// False when `on_root_drive` is only true because the drives of the running system could not be told.
+    pub system_known: bool,
     pub fstab_readable: bool,
 }
 
@@ -513,6 +587,8 @@ impl Mounting {
             issued.insert(id.clone(), describe(b));
             if kind != Kind::System {
                 rows.push(row_of(b, kind, id));
+            } else if is_unsure(b) {
+                rows.push(Row { note: UNSURE_NOTE.into(), ..row_of(b, Kind::BySystem, id) });
             }
         }
         *self.issued() = issued;
@@ -533,7 +609,7 @@ impl Mounting {
             if kind.is_some() {
                 issued.insert(id.clone(), describe(b));
             }
-            out.push(Detailed { block: b.clone(), kind, id, on_root_drive: on_root_drive(b, &blocks), fstab_readable: fstab.readable });
+            out.push(Detailed { block: b.clone(), kind, id, on_root_drive: on_root_drive(b, &blocks), system_known: b.system != SystemUse::NotKnown && blocks.iter().any(holds_root), fstab_readable: fstab.readable });
         }
         *self.issued() = issued;
         Some(out)
@@ -575,6 +651,8 @@ impl Mounting {
             (Do::Unmount, Some(Kind::Mount)) => return refuse(Outcome::new("unmounted", "It is not mounted."), &name),
             (Do::Unmount, Some(Kind::Startup)) => return refuse(Outcome::new("not_allowed", format!("{STARTUP_NOTE}, so Lunaris will not unmount it.")), &name),
             (Do::Unmount, Some(Kind::BySystem)) => return refuse(Outcome::new("not_allowed", format!("{BY_SYSTEM_NOTE}, so Lunaris will not unmount it.")), &name),
+            (Do::Unmount, Some(Kind::System)) if is_unsure(b) => return refuse(Outcome::new("not_allowed", format!("{UNSURE_NOTE}, so it was not unmounted.")), &name),
+            (Do::Unmount, Some(Kind::System)) if is_layered(b, &blocks) && b.mount_points.iter().all(|m| is_allowed_mount(m)) => return refuse(Outcome::new("not_allowed", LAYERED_NOTE), &name),
             (Do::Unmount, Some(Kind::System)) => return refuse(Outcome::new("not_allowed", format!("{SYSTEM_NOTE}, so Lunaris will not unmount it.")), &name),
             _ => return refuse(Outcome::new("gone", "That drive is not offered any more. Look at the list again."), &name),
         }

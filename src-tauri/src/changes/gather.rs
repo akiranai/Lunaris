@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 /// How many crashes of the last 90 days are kept in one look (the newest).
 const MAX_CRASHES: usize = 100;
+const PACKAGE_LOG: &str = "/var/log/pacman.log";
 
 /// The apps, but only when the whole list was read: a list built with a failed package or Flatpak read is
 /// partial, and a partial list would read as "apps gone".
@@ -31,14 +32,17 @@ pub fn startup_checked(paths: &crate::paths::Paths, runner: &dyn Runner) -> Opti
 }
 
 pub fn observe(paths: &crate::paths::Paths, runner: &dyn Runner, apps: Option<&crate::apps::AppsCache>, points: Vec<Point>, total_bytes: Option<u64>, now_s: i64) -> Observed {
-    let apps = apps.and_then(|c| c.get()).and_then(|inv| apps_checked(&inv));
+    let (apps, installed, away) = match apps.and_then(|c| c.get()) {
+        Some(inv) => (apps_checked(&inv), (!inv.installed.is_empty()).then(|| (*inv.installed).clone()), inv.away.clone()),
+        None => (None, None, Default::default()),
+    };
     let startup = startup_checked(paths, runner);
     // `None` unless both scopes were read: "could not look" must never read as "nothing is failing".
     let failed = crate::logs::failed_units_checked(runner).map(|v| v.into_iter().map(|u| u.name).collect::<Vec<_>>());
     let mut crashes: Vec<_> = crate::crashes::list_crashes(runner).into_iter().filter(|c| c.time_s >= now_s - super::KEEP_S).collect();
     crashes.sort_by_key(|c| std::cmp::Reverse(c.time_s));
     crashes.truncate(MAX_CRASHES);
-    Observed { apps, startup, failed, crashes, points, total_bytes }
+    Observed { apps, startup, failed, installed, away, package_log: Some(PACKAGE_LOG.into()), crashes, points, total_bytes }
 }
 
 #[cfg(test)]
@@ -93,7 +97,7 @@ mod tests {
     #[test]
     fn a_partial_app_list_is_unknown_and_writes_no_notes() {
         let app = |id: &str| crate::apps::App { id: id.into(), name: id.into(), entries: vec![], origin: crate::apps::Origin::System, package: None, flatpak_id: None, flatpak_install: None, size: None, last_used: crate::apps::LastUsed::NotSeenSince(0), known_since: 0, basis: String::new(), locked: None, programs: vec![] };
-        let whole = crate::apps::Inventory { apps: vec![app("pkg:a"), app("pkg:b")], read_at: 1, notes: vec![], trust_removal: true };
+        let whole = crate::apps::Inventory { apps: vec![app("pkg:a"), app("pkg:b")], read_at: 1, notes: vec![], trust_removal: true, installed: Default::default(), away: Default::default() };
         assert_eq!(apps_checked(&whole).unwrap().len(), 2);
         let partial = crate::apps::Inventory { apps: vec![app("pkg:a")], notes: vec!["The Flatpak list could not be read.".into()], ..whole.clone() };
         assert!(apps_checked(&partial).is_none());

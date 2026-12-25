@@ -35,14 +35,29 @@ pub async fn drives_health(reader: State<'_, Arc<crate::health::Reader>>, tests:
     tauri::async_runtime::spawn_blocking(move || match reader.read() {
         crate::health::Read::Fresh(drives) => {
             tests.note_drives(&drives, now_s());
-            DrivesReport { state: "ok", age_s: None, drives }
+            DrivesReport { state: "ok", age_s: None, drives: crate::health::shown(drives) }
         }
-        crate::health::Read::Stale(drives, age) => DrivesReport { state: "stale", age_s: Some(age.as_secs()), drives },
+        crate::health::Read::Stale(drives, age) => DrivesReport { state: "stale", age_s: Some(age.as_secs()), drives: crate::health::shown(drives) },
         crate::health::Read::StillReading => DrivesReport { state: "reading", age_s: None, drives: Vec::new() },
-        crate::health::Read::Unavailable => DrivesReport { state: "unavailable", age_s: None, drives: Vec::new() },
+        crate::health::Read::Unavailable(drives) => DrivesReport { state: "unavailable", age_s: None, drives: crate::health::shown(drives) },
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+/// "I checked this drive": the totals of the file systems' error counters the owner had on the screen are remembered,
+/// and only more than that is spoken of again. The counters are read again first: `false` when one is not what the page
+/// showed any more, and then nothing is remembered. Nothing on the drive is touched.
+#[tauri::command]
+pub async fn drive_checked(parts: Vec<(String, u64)>, reader: State<'_, Arc<crate::health::Reader>>, hub: State<'_, Arc<AlertHub>>) -> Result<bool, String> {
+    let (reader, hub) = (reader.inner().clone(), hub.inner().clone());
+    tauri::async_runtime::spawn_blocking(move || match hub.drive_checked(&parts, &reader.counts_now()) {
+        crate::health::fscount::Checked::Remembered => Ok(true),
+        crate::health::fscount::Checked::Moved => Ok(false),
+        crate::health::fscount::Checked::Gone => Err("The count could not be found any more. Open the page again and try once more.".to_string()),
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Starts a drive self-test (`kind` is "short" or "long"). The system asks for the password in its own
@@ -135,35 +150,16 @@ fn mini_rule_status(paths: &crate::paths::Paths) -> Option<crate::mini::RuleStat
     Some(crate::mini::rule_status(&text, lua, includes))
 }
 
-/// One line of the Overview's headline. `alarm` is true for an alert at its "not good" level
-/// (the same signal as the tray's warning icon); the window's logo turns red for it.
-#[derive(serde::Serialize, Debug)]
-pub struct WorthItem {
-    pub id: String,
-    pub text: String,
-    pub page: String,
-    pub alarm: bool,
-}
-
-fn worth_items(cards: Vec<crate::advice::Card>) -> Vec<WorthItem> {
-    cards.into_iter().map(|c| WorthItem { alarm: c.kind == "look_alert" && c.severity >= 2, id: c.kind.to_string(), text: c.text, page: c.page.to_string() }).collect()
-}
-
-/// The Overview's headline: the Advice cards, in the old shape, so the count matches the Advice page.
-#[tauri::command]
-pub async fn worth_a_look(app: tauri::AppHandle) -> Result<Vec<WorthItem>, String> {
-    blocking(move || worth_items(crate::advice::current(&app))).await
-}
-
 #[tauri::command]
 pub async fn advice_list(app: tauri::AppHandle) -> Result<Vec<crate::advice::Card>, String> {
     blocking(move || crate::advice::current(&app)).await
 }
 
 /// "Not now" (a day for the kinds about safety, otherwise 30 days) or, with `for_good`, "Don't suggest this" (refused for the safety kinds).
+/// `for_good` with a `fan`: that one fan may stand still.
 #[tauri::command]
-pub async fn advice_hide(kind: String, for_good: bool, app: tauri::AppHandle) -> Result<(), String> {
-    blocking(move || crate::advice::hide_now(&app, &kind, for_good)).await?
+pub async fn advice_hide(kind: String, for_good: bool, fan: Option<String>, app: tauri::AppHandle) -> Result<(), String> {
+    blocking(move || crate::advice::hide_now(&app, &kind, for_good, fan.as_deref())).await?
 }
 
 #[tauri::command]
@@ -172,7 +168,9 @@ pub async fn advice_hidden(shared: State<'_, Arc<crate::hub::Shared>>) -> Result
     blocking(move || {
         let now = now_s();
         let hidden = crate::advice::change_hidden(&shared, |h, _| h.clone(), now);
-        crate::advice::hidden_list(&hidden, now)
+        let mut rows = crate::advice::hidden_list(&hidden, now);
+        rows.extend(crate::advice::quiet_fans(&shared.state.lock().unwrap_or_else(|e| e.into_inner())));
+        rows
     })
     .await
 }
@@ -180,7 +178,7 @@ pub async fn advice_hidden(shared: State<'_, Arc<crate::hub::Shared>>) -> Result
 #[tauri::command]
 pub async fn advice_show_again(kind: String, shared: State<'_, Arc<crate::hub::Shared>>) -> Result<(), String> {
     let shared = shared.inner().clone();
-    blocking(move || crate::advice::change_hidden(&shared, |h, _| h.show_again(&kind), now_s())).await
+    blocking(move || crate::advice::show_again(&shared, &kind, now_s())).await
 }
 
 fn now_s() -> i64 {
@@ -435,7 +433,7 @@ pub fn set_autostart(on: bool, shared: State<'_, Arc<crate::hub::Shared>>) -> Re
 }
 
 pub(crate) fn protected_list(shared: &crate::hub::Shared) -> Vec<std::path::PathBuf> {
-    let mut v = crate::scan::builtin_protected(&shared.paths.home);
+    let mut v = crate::scan::protected_here(&shared.paths.home);
     v.extend(shared.config.read().unwrap_or_else(|e| e.into_inner()).protected_paths.iter().cloned());
     v
 }
@@ -487,7 +485,8 @@ pub async fn logs_summary(range: crate::logs::Range, shared: State<'_, Arc<crate
     let seen = seen.inner().clone();
     blocking(move || {
         let now = now_s();
-        let s = crate::logs::summary(&crate::runner::RealRunner, range, &ignored, now, crate::logs::boot_time_s(now));
+        let limited = crate::diagnose::facts::WithTimeout { inner: &crate::runner::RealRunner, limit: std::time::Duration::from_secs(30) };
+        let s = crate::logs::summary(&limited, range, &ignored, now, crate::logs::boot_time_s(now));
         seen.note_logs(range, &s, now);
         s
     })
@@ -555,14 +554,17 @@ pub struct SettingsInfo {
     pub version: String,
     /// Plain-English note when the settings file could not be read at start-up (None otherwise).
     pub settings_trouble: Option<String>,
+    /// HeadsetControl is installed, so its switch means something.
+    pub headset_tool: bool,
 }
 
 #[tauri::command]
-pub fn get_settings_info(shared: State<'_, Arc<crate::hub::Shared>>) -> SettingsInfo {
+pub fn get_settings_info(shared: State<'_, Arc<crate::hub::Shared>>, devices: State<'_, Arc<crate::devbat::Devices>>) -> SettingsInfo {
     SettingsInfo {
-        builtin_protected: crate::scan::builtin_protected(&shared.paths.home).iter().map(|p| p.to_string_lossy().into_owned()).collect(),
+        builtin_protected: crate::scan::protected_here(&shared.paths.home).iter().map(|p| p.to_string_lossy().into_owned()).collect(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         settings_trouble: shared.trouble(),
+        headset_tool: devices.has_tool(),
     }
 }
 
@@ -601,6 +603,8 @@ pub fn validate_config(mut c: crate::config::Config, home: &std::path::Path) -> 
     if !(0.0..=1.0).contains(&c.sound_volume) {
         return Err("The volume must be between 0 and 100%.".to_string());
     }
+    // Only the ones that are always there: a folder that is protected today because a setting names it would lose
+    // its place on the owner's own list, and its protection with the setting.
     let builtin = crate::scan::builtin_protected(home);
     if c.protected_paths.len() > MAX_PROTECTED {
         return Err(format!("You can protect at most {MAX_PROTECTED} folders."));
@@ -898,9 +902,10 @@ fn running_programs() -> Vec<String> {
 
 /// Measures everything (can take a while on big caches, so off the UI thread).
 #[tauri::command]
-pub async fn clean_preview(store: State<'_, Arc<crate::clean::PreviewStore>>, shared: State<'_, Arc<crate::hub::Shared>>, games: State<'_, Arc<crate::games::Games>>) -> Result<crate::clean::Preview, String> {
+pub async fn clean_preview(store: State<'_, Arc<crate::clean::PreviewStore>>, shared: State<'_, Arc<crate::hub::Shared>>, games: State<'_, Arc<crate::games::Games>>, snaps: State<'_, Arc<SnapStore>>) -> Result<crate::clean::Preview, String> {
     let (store, shared) = (store.inner().clone(), shared.inner().clone());
     store.set_game_open(games.is_open());
+    store.set_snapshots(crate::clean::known_snapshots(snaps.cached().as_ref(), crate::now_s()));
     blocking(move || {
         let cfg = shared.config.read().unwrap_or_else(|e| e.into_inner()).clone();
         crate::clean::preview(&shared.paths, &cfg, &crate::runner::RealRunner, &running_programs(), &store)
@@ -916,18 +921,14 @@ pub fn clean_describe(token: String, selections: Vec<crate::clean::Selection>, s
 
 /// Only the token and the ticks come from the window.
 #[tauri::command]
-pub async fn clean_execute(token: String, selections: Vec<crate::clean::Selection>, store: State<'_, Arc<crate::clean::PreviewStore>>, shared: State<'_, Arc<crate::hub::Shared>>, games: State<'_, Arc<crate::games::Games>>) -> Result<Vec<crate::clean::ItemResult>, String> {
+pub async fn clean_execute(token: String, selections: Vec<crate::clean::Selection>, store: State<'_, Arc<crate::clean::PreviewStore>>, shared: State<'_, Arc<crate::hub::Shared>>, games: State<'_, Arc<crate::games::Games>>, snaps: State<'_, Arc<SnapStore>>) -> Result<Vec<crate::clean::ItemResult>, String> {
     let (store, shared) = (store.inner().clone(), shared.inner().clone());
     store.set_game_open(games.is_open());
+    store.set_snapshots(crate::clean::known_snapshots(snaps.cached().as_ref(), crate::now_s()));
     shared.removal_gate()?;
     blocking(move || {
         let cfg = shared.config.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let done = crate::clean::execute(&token, &selections, &store, &shared.paths, &cfg, &crate::runner::RealRunner, &running_programs());
-        // What was just freed no longer counts as clearable (the figure Advice and the Overview read).
-        if let Ok(results) = &done {
-            store.note_freed(results.iter().map(|r| r.freed).fold(0u64, u64::saturating_add));
-        }
-        done
+        crate::clean::execute(&token, &selections, &store, &shared.paths, &cfg, &crate::runner::RealRunner, &running_programs())
     })
     .await?
 }
@@ -1068,9 +1069,9 @@ pub async fn history_summary(history: State<'_, Arc<crate::history::History>>) -
 pub async fn week_summary(history: State<'_, Arc<crate::history::History>>, shared: State<'_, Arc<crate::hub::Shared>>, sampler: State<'_, Arc<Sampler>>, cache: State<'_, Arc<crate::history::WeekCache>>, hub: State<'_, Arc<AlertHub>>) -> Result<crate::history::summary::WeekSummary, String> {
     let (history, shared, cache) = (history.inner().clone(), shared.inner().clone(), cache.inner().clone());
     let seen = hub.alerts_logged();
-    let total = sampler.latest().and_then(|s| s.drives.iter().find(|d| d.mount == std::path::Path::new("/")).map(|d| d.total_bytes));
+    let main = sampler.latest().and_then(|s| s.drives.iter().find(|d| d.mount == std::path::Path::new("/")).cloned());
     // Kept for ten minutes (or until a new alert), so the Overview asking now and then costs nothing.
-    blocking(move || cache.get(now_s(), seen, || crate::history::week_summary(&history, &shared.paths, total, now_s()))).await
+    blocking(move || cache.get(now_s(), seen, || crate::history::week_summary(&history, &shared.paths, main.as_ref(), shared.space_since(now_s()), now_s()))).await
 }
 
 // ---- Health report (version 4) ----
@@ -1098,15 +1099,14 @@ pub async fn report_preview(
         let now = now_s();
         let (boot, log, crashes) = seen.for_report(now);
         let points = history.range(crate::history::Span::Week);
-        let total = sample.as_ref().and_then(|s| s.drives.iter().find(|d| d.mount == std::path::Path::new("/")).map(|d| d.total_bytes));
-        let alerts = crate::history::marks_since(&shared.paths, now - crate::history::WEEK_SECS).len();
+        let main = sample.as_ref().and_then(|s| s.drives.iter().find(|d| d.mount == std::path::Path::new("/")).cloned());
         let input = crate::report::ReportInput {
             version: env!("CARGO_PKG_VERSION").to_string(),
             now_s: now,
             sample,
             drives,
             peaks: crate::report::peaks(&points),
-            week: Some(crate::history::summary::week_summary(&points, total, alerts as u32, alerts >= crate::history::MARKS_CAP)),
+            week: Some(crate::history::week_summary(&history, &shared.paths, main.as_ref(), shared.space_since(now), now)),
             boot,
             log,
             crashes,
@@ -1250,25 +1250,6 @@ pub async fn apps_leftovers_confirm(token: String, store: State<'_, Arc<Leftover
         store.confirm(&token, &|| shared.removal_gate(), &others, &trash_env(&shared), &crate::trashcan::RealTrasher, &shared.paths)
     })
     .await?
-}
-
-#[cfg(test)]
-mod worth_tests {
-    use super::*;
-
-    fn card(kind: &'static str, severity: u8) -> crate::advice::Card {
-        crate::advice::Card { kind, text: format!("{kind} text"), why: String::new(), page: "overview", page_arg: None, button: "Open", copy: None, extra: None, can_hide_for_good: true, hide_days: 30, severity, covers: Vec::new(), help: false }
-    }
-
-    #[test]
-    fn only_an_alert_at_not_good_is_marked_as_an_alarm() {
-        let items = worth_items(vec![card("drive_full", 2), card("look_alert", 1), card("look_alert", 2)]);
-        let alarms: Vec<bool> = items.iter().map(|i| i.alarm).collect();
-        assert_eq!(alarms, [false, false, true]);
-        assert_eq!((items[0].id.as_str(), items[0].text.as_str(), items[0].page.as_str()), ("drive_full", "drive_full text", "overview"));
-        let json = serde_json::to_value(&items[2]).unwrap();
-        assert_eq!(json, serde_json::json!({ "id": "look_alert", "text": "look_alert text", "page": "overview", "alarm": true }));
-    }
 }
 
 // ---- Mounting drives (version 4): through the system's drive service, behind the one prompt gate ----

@@ -363,12 +363,19 @@ function reportPanel() {
   return p;
 }
 
+const HEADSETS_LABEL = 'Ask wireless headsets for their battery (with HeadsetControl)';
+
 function sensorsPanel() {
   const p = h('section', 'panel set-panel');
   p.dataset.section = 'sensors';
   p.append(h('h3', null, 'Unlock more sensors'));
   p.append(h('p', 'muted set-note', 'Fan speeds, motherboard voltages and processor power use are not readable on every computer. This helper shows what can be done, and tries the board\'s sensor driver until the next restart if you ask it to.'));
   p.append(button('Unlock more sensors…', 'btn', () => openUnlock()));
+  // Only when the tool is there: without it the switch would do nothing.
+  if (info.headset_tool) {
+    p.append(toggle(HEADSETS_LABEL, cfg.ask_headsets ?? true, (v) => edit((c) => { c.ask_headsets = v; })));
+    p.append(h('p', 'muted set-note', 'Every five minutes. Lunaris only asks how full the battery is; it changes nothing on the headset.'));
+  }
   return p;
 }
 
@@ -384,7 +391,7 @@ async function pickFolder() {
 function protectedPanel() {
   const p = h('section', 'panel set-panel');
   p.dataset.section = 'protected';
-  p.append(h('h3', null, 'Protected folders'), h('p', 'muted set-note', 'Lunaris will never offer to remove anything inside these folders.'));
+  p.append(h('h3', null, 'Protected folders'), h('p', 'muted set-note', 'Lunaris will never offer to remove anything inside these folders. AI model files of 100 MB or more (names ending in .safetensors, .gguf, .ggml, .ckpt, .pt, .pth or .onnx) are protected everywhere, whatever folder they are in.'));
   p.id = 'protected-panel';
   if (info.settings_trouble) {
     // Pressed only after looking at the list right below.

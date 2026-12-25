@@ -1,6 +1,7 @@
 //! Drive health: the verdict on every drive, read from the disk service with
 //! no password, and the alert when a verdict gets worse.
 
+pub mod fscount;
 pub mod selftest;
 pub mod udisks;
 pub mod verdict;
@@ -33,11 +34,25 @@ pub struct DriveHealth {
     pub updated_s: Option<u64>,
     /// The drive's self-test: `None` when the drive cannot run one (no buttons then).
     pub selftest: Option<selftest::SelfTestState>,
+    /// The error counters of the file systems on it (see `fscount`).
+    pub files: Vec<fscount::FsCount>,
+    /// No health reading: the disk service is absent or does not list it. The card is there for `files` alone.
+    pub plain: bool,
+    /// The drive's own verdict and reason, when `files` changed what `verdict` and `reason` say.
+    #[serde(skip)]
+    pub own: Option<(Verdict, String)>,
+}
+
+impl DriveHealth {
+    /// What the drive says of itself, whatever the file systems on it have counted.
+    pub fn own(&self) -> (Verdict, &str) {
+        self.own.as_ref().map_or((self.verdict, self.reason.as_str()), |(v, r)| (*v, r.as_str()))
+    }
 }
 
 impl Default for DriveHealth {
     fn default() -> Self {
-        DriveHealth { id: String::new(), model: String::new(), device: String::new(), kind: "Other".into(), verdict: Verdict::Unknown, reason: String::new(), wear_pct: None, written_bytes: None, power_on_hours: None, power_cycles: None, unsafe_shutdowns: None, media_errors: None, bad_sectors: None, spare_pct: None, spare_threshold_pct: None, temp_c: None, over_warning_temp_minutes: None, updated_s: None, selftest: None }
+        DriveHealth { id: String::new(), model: String::new(), device: String::new(), kind: "Other".into(), verdict: Verdict::Unknown, reason: String::new(), wear_pct: None, written_bytes: None, power_on_hours: None, power_cycles: None, unsafe_shutdowns: None, media_errors: None, bad_sectors: None, spare_pct: None, spare_threshold_pct: None, temp_c: None, over_warning_temp_minutes: None, updated_s: None, selftest: None, files: Vec::new(), plain: false, own: None }
     }
 }
 
@@ -74,8 +89,25 @@ pub enum Read {
     Stale(Vec<DriveHealth>, Duration),
     /// A first reading is still under way and nothing is known yet: ask again shortly.
     StillReading,
-    /// The disk service cannot be asked (absent or refused).
-    Unavailable,
+    /// The disk service cannot be asked (absent or refused). The drives are the plain ones: what their file systems
+    /// counted is known all the same.
+    Unavailable(Vec<DriveHealth>),
+}
+
+impl Read {
+    /// The drives of a reading that finished just now, for what may raise an alert; an older one never does.
+    pub fn current(&self) -> Option<&[DriveHealth]> {
+        match self {
+            Read::Fresh(v) | Read::Unavailable(v) => Some(v),
+            Read::Stale(..) | Read::StillReading => None,
+        }
+    }
+}
+
+/// What the owner is shown: a drive without a health reading only when a file system on it counted something.
+pub fn shown(mut v: Vec<DriveHealth>) -> Vec<DriveHealth> {
+    v.retain(|d| !d.plain || d.files.iter().any(|f| f.total() > 0));
+    v
 }
 
 /// The usual wait between two health checks.
@@ -95,13 +127,19 @@ pub fn next_check(read: &Read, was_retry: bool) -> (Duration, bool) {
     }
 }
 
+/// Gives what is remembered of the file systems' counters.
+pub type Remember = Arc<dyn Fn() -> BTreeMap<String, fscount::Remembered> + Send + Sync>;
+
+/// Every drive, or (`Err`: the service is absent) only the plain ones.
+type Outcome = Result<Vec<DriveHealth>, Vec<DriveHealth>>;
+
 struct Slot {
     /// A reading thread is running.
     running: bool,
     /// Number of the reading in flight, or the last one finished.
     gen: u64,
-    /// The outcome of the latest finished reading, with its number (`None` inside: service absent).
-    done: Option<(u64, Option<Vec<DriveHealth>>)>,
+    /// The outcome of the latest finished reading, with its number.
+    done: Option<(u64, Outcome)>,
     /// The last good reading.
     good: Option<(Vec<DriveHealth>, std::time::Instant)>,
 }
@@ -112,6 +150,7 @@ struct Slot {
 /// by itself; these are plain reads, nothing is killed). A good earlier reading is
 /// kept, with its age, when a later try fails to finish.
 pub struct Reader {
+    counts: Option<(fscount::Places, Remember)>,
     runner: Arc<dyn Runner>,
     salt: String,
     limit: Duration,
@@ -122,18 +161,15 @@ pub struct Reader {
 struct Finish {
     slot: Arc<(Mutex<Slot>, Condvar)>,
     gen: u64,
-    outcome: Option<Option<Vec<DriveHealth>>>,
+    outcome: Option<Outcome>,
 }
 impl Drop for Finish {
     fn drop(&mut self) {
         let (m, cv) = &*self.slot;
         let mut st = m.lock().unwrap_or_else(|e| e.into_inner());
-        let outcome = self.outcome.take().unwrap_or(None);
-        match &outcome {
-            Some(v) => st.good = Some((v.clone(), std::time::Instant::now())),
-            // The service itself is gone: an older reading says nothing about now.
-            None => st.good = None,
-        }
+        let outcome = self.outcome.take().unwrap_or(Err(Vec::new()));
+        // Without the service an older reading says nothing about now.
+        st.good = outcome.as_ref().ok().map(|v| (v.clone(), std::time::Instant::now()));
         st.done = Some((self.gen, outcome));
         st.running = false;
         cv.notify_all();
@@ -142,28 +178,73 @@ impl Drop for Finish {
 
 impl Reader {
     pub fn new(runner: Arc<dyn Runner>, limit: Duration, salt: String) -> Reader {
-        Reader { runner, salt, limit, slot: Arc::new((Mutex::new(Slot { running: false, gen: 0, done: None, good: None }), Condvar::new())) }
+        Reader { counts: None, runner, salt, limit, slot: Arc::new((Mutex::new(Slot { running: false, gen: 0, done: None, good: None }), Condvar::new())) }
     }
 
-    /// The latest good reading (for "Worth a look"); empty until there is one.
+    /// The same reader, which also reads the counters of the file systems on the drives.
+    pub fn with_counts(mut self, places: fscount::Places, remembered: Remember) -> Reader {
+        self.counts = Some((places, remembered));
+        self
+    }
+
+    /// Weighs the counters with what is remembered now, so "I checked this drive" shows at once. Never called with the
+    /// slot locked: what is remembered has a lock of its own.
+    fn settled(&self, mut v: Vec<DriveHealth>) -> Vec<DriveHealth> {
+        if let Some((_, remembered)) = &self.counts {
+            fscount::settle(&mut v, &remembered());
+            sort_drives(&mut v);
+        }
+        v
+    }
+
+    /// The latest good reading (for "Worth a look"); empty until there is one. Without the disk service: the plain
+    /// drives of the latest try.
     pub fn latest(&self) -> Vec<DriveHealth> {
-        self.slot.0.lock().unwrap_or_else(|e| e.into_inner()).good.as_ref().map(|(v, _)| v.clone()).unwrap_or_default()
+        let v = {
+            let st = self.slot.0.lock().unwrap_or_else(|e| e.into_inner());
+            match (&st.good, &st.done) {
+                (Some((v, _)), _) | (None, Some((_, Err(v)))) => v.clone(),
+                _ => Vec::new(),
+            }
+        };
+        shown(self.settled(v))
+    }
+
+    /// The file systems' counters, read this moment.
+    pub fn counts_now(&self) -> Vec<fscount::FsCount> {
+        self.counts.as_ref().map(|(p, _)| fscount::read(p, &self.salt)).unwrap_or_default()
     }
 
     pub fn read(&self) -> Read {
+        match self.read_raw() {
+            Read::Fresh(v) => Read::Fresh(self.settled(v)),
+            Read::Stale(v, age) => Read::Stale(self.settled(v), age),
+            Read::Unavailable(v) => Read::Unavailable(self.settled(v)),
+            other => other,
+        }
+    }
+
+    fn read_raw(&self) -> Read {
         let (m, cv) = &*self.slot;
         let mut st = m.lock().unwrap_or_else(|e| e.into_inner());
         if !st.running {
             st.running = true;
             st.gen += 1;
             let (runner, salt, slot, gen) = (self.runner.clone(), self.salt.clone(), self.slot.clone(), st.gen);
+            let places = self.counts.as_ref().map(|(p, _)| p.clone());
             let spawned = std::thread::Builder::new().name("drive-health".into()).spawn(move || {
                 let mut fin = Finish { slot, gen, outcome: None };
-                fin.outcome = Some(read_all(&*runner, &salt));
+                let mut read = read_all(&*runner, &salt).ok_or_else(Vec::new);
+                if let Some(p) = &places {
+                    let (Ok(v) | Err(v)) = &mut read;
+                    udisks::name_devices(v, &p.block, &salt);
+                    fscount::attach(v, &fscount::read(p, &salt), &p.block, &salt);
+                }
+                fin.outcome = Some(read);
             });
             if spawned.is_err() {
                 st.running = false;
-                return Read::Unavailable;
+                return Read::Unavailable(Vec::new());
             }
         }
         let mine = st.gen;
@@ -172,8 +253,8 @@ impl Reader {
             if let Some((g, outcome)) = st.done.clone() {
                 if g >= mine {
                     return match outcome {
-                        Some(v) => Read::Fresh(v),
-                        None => Read::Unavailable,
+                        Ok(v) => Read::Fresh(v),
+                        Err(v) => Read::Unavailable(v),
                     };
                 }
             }
@@ -199,24 +280,26 @@ pub struct Worse {
 /// which drives got worse. A drive never seen before counts as having been
 /// healthy; "unknown" is neither saved nor announced. `true` when the saved map changed.
 /// While alerts are muted a worse verdict is not saved, so the first check after the mute
-/// announces it; a better or equal one is saved as usual.
+/// announces it; a better or equal one is saved as usual. Only the drive's own verdict counts here: the
+/// file systems' counters have a memory and a notice of their own (`fscount::observe`).
 pub fn worsening(saved: &mut BTreeMap<String, String>, drives: &[DriveHealth], muted: bool) -> (Vec<Worse>, bool) {
     let mut out = Vec::new();
     let mut changed = false;
     for d in drives {
-        let Some(now) = d.verdict.rank() else { continue };
+        let (verdict, reason) = d.own();
+        let Some(now) = verdict.rank() else { continue };
         let before = saved.get(&d.id).map_or(0, |s| Verdict::from_saved(s).rank().unwrap_or(0));
         if now > before {
-            let (level, body) = if d.verdict == Verdict::Replace { (Level::Alarm, "Back up your files now. The Drives page has the numbers.") } else { (Level::Notice, "The Drives page has the numbers.") };
+            let (level, body) = if verdict == Verdict::Replace { (Level::Alarm, "Back up your files now. The Drives page has the numbers.") } else { (Level::Notice, "The Drives page has the numbers.") };
             out.push(Worse {
-                event: AlertEvent { kind: Kind::Health, level, subject: d.model.clone(), value: f64::from(now), title: format!("{}: {} — {}", d.model, d.verdict.words(), d.reason), body: body.into() },
+                event: AlertEvent { kind: Kind::Health, level, subject: d.model.clone(), value: f64::from(now), title: format!("{}: {} — {reason}", d.model, verdict.words()), body: body.into() },
             });
         }
         if muted && now > before {
             continue;
         }
-        if saved.get(&d.id).map(String::as_str) != Some(d.verdict.saved()) {
-            saved.insert(d.id.clone(), d.verdict.saved().into());
+        if saved.get(&d.id).map(String::as_str) != Some(verdict.saved()) {
+            saved.insert(d.id.clone(), verdict.saved().into());
             changed = true;
         }
     }
@@ -227,7 +310,7 @@ pub fn worsening(saved: &mut BTreeMap<String, String>, drives: &[DriveHealth], m
 pub fn drive_looks(drives: &[DriveHealth]) -> Vec<Look> {
     drives
         .iter()
-        .filter(|d| matches!(d.verdict, Verdict::Watch | Verdict::Replace))
+        .filter(|d| matches!(d.verdict, Verdict::Watch | Verdict::Attention | Verdict::Replace))
         .map(|d| Look { id: format!("drive:{}", d.id), text: format!("{}: {} — {}", d.model, d.verdict.words(), d.reason), page: "drives".into() })
         .collect()
 }
@@ -239,8 +322,15 @@ pub fn battery_looks(batteries: &[Battery]) -> Vec<Look> {
     batteries
         .iter()
         // A device that is already charging will fix itself.
-        .filter(|b| b.is_peripheral && b.status != "Charging" && b.percent.is_some_and(|p| p <= LOW_BATTERY_PCT))
-        .map(|b| Look { id: format!("battery:{}", b.label), text: format!("{} is at {} %", b.label, b.percent.unwrap_or(0)), page: "drives".into() })
+        .filter(|b| b.is_peripheral && b.status != "Charging")
+        .filter_map(|b| {
+            let text = match (b.percent, b.level_word.as_deref()) {
+                (Some(p), _) if p <= LOW_BATTERY_PCT => format!("{} is at {p} %", b.label),
+                (None, Some(w @ ("Low" | "Critical"))) => format!("{} says its battery is {}", b.label, w.to_lowercase()),
+                _ => return None,
+            };
+            Some(Look { id: format!("battery:{}", b.label), text, page: "drives".into() })
+        })
         .collect()
 }
 
@@ -260,13 +350,136 @@ mod tests {
     }
 
     #[test]
+    fn the_saved_verdict_and_its_alert_follow_the_drives_own_word_only() {
+        // The counters of the file systems have their own memory and notice (`fscount`).
+        let mut saved = BTreeMap::from([("a".to_string(), "healthy".to_string())]);
+        let d = DriveHealth { own: Some((Verdict::Healthy, "no warnings, no errors".into())), ..drive("a", Verdict::Attention, "its file system has found damaged data again") };
+        let (w, changed) = worsening(&mut saved, std::slice::from_ref(&d), false);
+        assert!(w.is_empty() && !changed);
+        let looks = drive_looks(&[d]);
+        assert_eq!(looks.len(), 1);
+        assert_eq!(looks[0].text, "Samsung SSD 970 PRO: needs attention — its file system has found damaged data again");
+    }
+
+    #[test]
+    fn the_reader_weighs_the_counters_with_what_is_remembered_at_that_moment() {
+        use super::fscount::{Places, Remembered};
+        use super::*;
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        let put = |rel: &str, text: &str| {
+            std::fs::create_dir_all(r.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(r.join(rel), text).unwrap();
+        };
+        put("block/nvme0n1/nvme0n1p2/partition", "2\n");
+        put("btrfs/0f0e0d0c-1111-2222-3333-444455556666/devices/nvme0n1p2/x", "");
+        put("btrfs/0f0e0d0c-1111-2222-3333-444455556666/devinfo/1/error_stats", "write_errs 0\nread_errs 0\nflush_errs 0\ncorruption_errs 158\ngeneration_errs 0\n");
+        let places = Places { btrfs: r.join("btrfs"), ext4: r.join("ext4"), block: r.join("block"), by_uuid: r.join("by-uuid"), mountinfo: r.join("mountinfo") };
+        let memory: Arc<Mutex<BTreeMap<String, Remembered>>> = Arc::default();
+        let m = memory.clone();
+        let reader = Reader::new(Arc::new(working()), Duration::from_secs(20), "aabb".into()).with_counts(places, Arc::new(move || m.lock().unwrap().clone()));
+        let Read::Fresh(v) = reader.read() else { panic!("a reading") };
+        // Worst first, also when the files make it the worst (the drives' own readings are old ones here).
+        assert_eq!((v[0].device.as_str(), v[0].verdict), ("/dev/nvme0n1", Verdict::Watch));
+        assert_eq!(reader.counts_now(), fscount::read(&reader.counts.as_ref().unwrap().0, "aabb"));
+        assert_eq!(fscount::confirm(&mut memory.lock().unwrap(), &v[0].files[0].parts, &reader.counts_now()), fscount::Checked::Remembered);
+        let after = reader.latest();
+        let n = after.iter().find(|x| x.device == "/dev/nvme0n1").unwrap();
+        assert_eq!((n.verdict, n.files[0].level, n.files[0].total()), (n.own().0, fscount::Level::Quiet, 158), "at once, without another reading");
+    }
+
+    #[test]
+    fn a_drive_without_a_health_reading_still_shows_what_its_file_systems_counted() {
+        use super::fscount::{observe, Places};
+        use super::*;
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        let put = |rel: &str, text: &str| {
+            std::fs::create_dir_all(r.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(r.join(rel), text).unwrap();
+        };
+        put("block/vda/vda1/partition", "1\n");
+        put("block/vda/device/model", "Example Disk    \n");
+        put("block/vdb/vdb1/partition", "1\n");
+        put("btrfs/0f0e0d0c-1111-2222-3333-444455556666/devices/vda1/x", "");
+        put("btrfs/0f0e0d0c-1111-2222-3333-444455556666/devinfo/1/error_stats", "write_errs 0\nread_errs 0\nflush_errs 0\ncorruption_errs 5\ngeneration_errs 0\n");
+        put("ext4/vdb1/errors_count", "0\n");
+        let places = Places { btrfs: r.join("btrfs"), ext4: r.join("ext4"), block: r.join("block"), by_uuid: r.join("by-uuid"), mountinfo: r.join("mountinfo") };
+        let with = |runner: FakeRunner| Reader::new(Arc::new(runner), Duration::from_secs(20), "aabb".into()).with_counts(places.clone(), Arc::new(BTreeMap::new));
+        // The disk service does not list it; and there is no disk service at all.
+        for (service, runner, own) in [(true, working(), 3), (false, FakeRunner::new(), 0)] {
+            let reader = with(runner);
+            let read = reader.read();
+            assert_eq!(matches!(read, Read::Fresh(_)), service, "{read:?}");
+            assert_eq!(matches!(read, Read::Unavailable(_)), !service, "{read:?}");
+            // The hourly look gets every counter, so the first error on a clean drive is noticed as a rise.
+            let mut all = read.current().unwrap().to_vec();
+            assert_eq!(all.len(), own + 2);
+            let mut saved = BTreeMap::new();
+            observe(&mut saved, &all, false);
+            assert_eq!(saved.len(), 2);
+            all.iter_mut().filter(|d| d.device == "/dev/vdb").for_each(|d| d.files[0].parts[0].1 = 1);
+            assert_eq!(observe(&mut saved, &all, false).0[0].title, "Drive vdb: its file system counted 1 more error");
+            // Shown: only a drive with something counted.
+            let shown = reader.latest();
+            assert_eq!(shown.len(), own + 1);
+            let c = shown.iter().find(|d| d.device == "/dev/vda").unwrap();
+            assert_eq!((c.plain, c.model.as_str(), c.verdict, c.own().0), (true, "Example Disk", Verdict::Watch, Verdict::Unknown));
+            assert_eq!(c.reason, "its file system has found damaged data; Lunaris has no health reading for this drive");
+            assert!(c.files[0].line.contains("5 times") && c.id.len() == 10);
+            assert_eq!(drive_looks(&shown).iter().filter(|l| l.text.starts_with("Example Disk: ")).count(), 1);
+        }
+        assert!(Read::StillReading.current().is_none() && Read::Stale(vec![], Duration::ZERO).current().is_none(), "only a finished reading");
+    }
+
+    #[test]
+    fn a_disk_service_that_names_no_device_for_a_drive_does_not_make_two_cards_of_it() {
+        use super::fscount::Places;
+        use super::*;
+        // As version 2.12.1 answers for NVMe: the block devices belong to the drive "/".
+        let mut managed = String::from_utf8(fx("managed.json")).unwrap();
+        for drive in ["Samsung_SSD_980_1TB_SERIAL0002", "Samsung_SSD_980_PRO_2TB_SERIAL0003"] {
+            let named = format!("\"data\": \"/org/freedesktop/UDisks2/drives/{drive}\"");
+            assert_eq!(managed.matches(&named).count(), 1);
+            managed = managed.replace(&named, "\"data\": \"/\"");
+        }
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        let put = |rel: &str, text: &str| {
+            std::fs::create_dir_all(r.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(r.join(rel), text).unwrap();
+        };
+        put("block/nvme0n1/nvme0n1p2/partition", "2\n");
+        put("block/nvme0n1/device/serial", "SERIAL0003          \n");
+        put("block/nvme1n1/device/serial", "SERIAL0002          \n");
+        put("btrfs/0f0e0d0c-1111-2222-3333-444455556666/devices/nvme0n1p2/x", "");
+        put("btrfs/0f0e0d0c-1111-2222-3333-444455556666/devinfo/1/error_stats", "write_errs 0\nread_errs 0\nflush_errs 0\ncorruption_errs 158\ngeneration_errs 0\n");
+        let places = Places { btrfs: r.join("btrfs"), ext4: r.join("ext4"), block: r.join("block"), by_uuid: r.join("by-uuid"), mountinfo: r.join("mountinfo") };
+        let cards = || {
+            let reader = Reader::new(Arc::new(working_with(managed.clone().into_bytes())), Duration::from_secs(20), "aabb".into()).with_counts(places.clone(), Arc::new(BTreeMap::new));
+            reader.read();
+            reader.latest()
+        };
+        let v = cards();
+        let mut found: Vec<(&str, &str, usize, bool)> = v.iter().map(|d| (d.device.as_str(), d.model.as_str(), d.files.len(), d.plain)).collect();
+        found.sort();
+        assert_eq!(found, [("/dev/nvme0n1", "Samsung SSD 970 PRO 2TB", 1, false), ("/dev/nvme1n1", "Samsung SSD 970 1TB", 0, false), ("/dev/sda", "Samsung SSD 850 EVO 1TB", 0, false)]);
+        // Nothing tells which card it is: the count is still shown, and nothing untrue is said about its health.
+        std::fs::remove_file(r.join("block/nvme0n1/device/serial")).unwrap();
+        let v = cards();
+        let plain: Vec<&DriveHealth> = v.iter().filter(|d| d.plain).collect();
+        assert_eq!((v.len(), plain.len()), (4, 1));
+        assert_eq!(plain[0].reason, "its file system has found damaged data; Lunaris cannot tell which of the listed drives this is");
+    }
+
+    #[test]
     fn no_answer_is_retried_once_after_five_minutes_then_hourly() {
         use super::*;
         let stale = Read::Stale(vec![], Duration::from_secs(900));
         assert_eq!(next_check(&Read::Fresh(vec![]), false), (CHECK_EVERY, false));
         assert_eq!(next_check(&stale, false), (RETRY_AFTER, true));
         assert_eq!(next_check(&stale, true), (CHECK_EVERY, false), "only one quick retry");
-        assert_eq!(next_check(&Read::Unavailable, false), (RETRY_AFTER, true));
+        assert_eq!(next_check(&Read::Unavailable(vec![]), false), (RETRY_AFTER, true));
         assert_eq!(next_check(&Read::StillReading, false), (RETRY_AFTER, true));
         assert_eq!(next_check(&Read::Fresh(vec![]), true), (CHECK_EVERY, false), "a good retry returns to hourly");
         assert_eq!(RETRY_AFTER, Duration::from_secs(300));
@@ -326,7 +539,7 @@ mod tests {
     }
 
     fn battery(label: &str, pct: Option<u8>, peripheral: bool) -> Battery {
-        Battery { name: "x".into(), percent: pct, status: "Discharging".into(), is_peripheral: peripheral, model: None, maker: None, label: label.into() }
+        Battery { name: "x".into(), percent: pct, status: "Discharging".into(), is_peripheral: peripheral, label: label.into(), ..Default::default() }
     }
 
     #[test]
@@ -394,8 +607,15 @@ mod tests {
         }
     }
 
+    fn fx(n: &str) -> Vec<u8> {
+        std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/udisks").join(n)).unwrap()
+    }
+
     fn working() -> FakeRunner {
-        let fx = |n: &str| std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/udisks").join(n)).unwrap();
+        working_with(fx("managed.json"))
+    }
+
+    fn working_with(managed: Vec<u8>) -> FakeRunner {
         let head = ["/usr/bin/busctl", "--system", "--json=short", "--timeout=4", "--allow-interactive-authorization=no", "call", "org.freedesktop.UDisks2"];
         let with = |path: &str, body: Vec<u8>, f: FakeRunner| {
             let mut argv = head.to_vec();
@@ -403,7 +623,7 @@ mod tests {
             f.reply(&argv, 0, &body, b"")
         };
         let drive = |n: &str| format!("/org/freedesktop/UDisks2/drives/{n}");
-        let f = with("/org/freedesktop/UDisks2", fx("managed.json"), FakeRunner::new());
+        let f = with("/org/freedesktop/UDisks2", managed, FakeRunner::new());
         let f = with(&drive("Samsung_SSD_980_PRO_2TB_SERIAL0003"), fx("nvme-attrs-980pro.json"), f);
         let f = with(&drive("Samsung_SSD_980_1TB_SERIAL0002"), fx("nvme-attrs-980.json"), f);
         with(&drive("Samsung_SSD_860_EVO_1TB_SERIAL0001"), fx("sata-attrs-860evo.json"), f)
@@ -455,9 +675,17 @@ mod tests {
             }
         }
         let b = Reader::new(Arc::new(Boom), READ_LIMIT, "s".into());
-        assert_eq!(b.read(), Read::Unavailable);
+        assert_eq!(b.read(), Read::Unavailable(vec![]));
         // And the next try is not blocked by the dead one.
-        assert_eq!(b.read(), Read::Unavailable);
+        assert_eq!(b.read(), Read::Unavailable(vec![]));
+    }
+
+    #[test]
+    fn a_device_that_only_says_low_is_worth_a_look_too() {
+        let word = |w: &str, peripheral| Battery { level_word: Some(w.into()), ..battery("Pad", None, peripheral) };
+        assert_eq!(battery_looks(&[word("Low", true)])[0].text, "Pad says its battery is low");
+        assert_eq!(battery_looks(&[word("Critical", true)])[0].text, "Pad says its battery is critical");
+        assert!(battery_looks(&[word("Normal", true), word("Low", false)]).is_empty());
     }
 
     #[test]

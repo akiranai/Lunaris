@@ -38,12 +38,23 @@ pub fn temp_c(h: &Hwmon, index: u32) -> Option<f32> {
     Some(milli as f32 / 1000.0)
 }
 
-/// Processor temperature: AMD `k10temp`, else Intel `coretemp`; both use temp1.
-pub fn cpu_temp_c(root: &Path) -> Option<f32> {
+/// The processor's chip and temperature: AMD `k10temp`, else Intel `coretemp`; both use temp1.
+fn cpu_chip(root: &Path) -> Option<(Hwmon, f32)> {
     let all = hwmons(root);
     ["k10temp", "coretemp"]
         .iter()
-        .find_map(|want| all.iter().filter(|h| h.name == *want).find_map(|h| temp_c(h, 1)))
+        .find_map(|want| all.iter().filter(|h| h.name == *want).find_map(|h| Some((h.clone(), temp_c(h, 1)?))))
+}
+
+/// Processor temperature.
+pub fn cpu_temp_c(root: &Path) -> Option<f32> {
+    cpu_chip(root).map(|(_, c)| c)
+}
+
+/// The heat the processor's own sensor calls critical, if it names one (`coretemp` does, most AMD ones do not).
+pub fn cpu_crit_c(root: &Path) -> Option<f32> {
+    let milli = read_trim(&cpu_chip(root)?.0.dir.join("temp1_crit"))?.parse::<i64>().ok()?;
+    Some(milli as f32 / 1000.0)
 }
 
 /// One reading per memory module that has a temperature chip (`spd5118`).
@@ -51,11 +62,16 @@ pub fn ram_temps_c(root: &Path) -> Vec<f32> {
     hwmons(root).iter().filter(|h| h.name == "spd5118").filter_map(|h| temp_c(h, 1)).collect()
 }
 
-/// One fan that is turning. A header that reports 0 has nothing plugged in
-/// (or is stopped), so it is not listed.
+/// One fan. A header that reports 0 has nothing plugged in or its fan stands still: `fans` leaves it out.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Fan {
+    /// The chip and the number, "nct6799/fan2": what tells two fans apart (their labels can be the same).
+    #[serde(skip)]
+    pub id: String,
     pub label: String,
+    /// It sits on a graphics card. Those stop by themselves when the card is cool, or whenever its driver likes.
+    #[serde(skip)]
+    pub graphics: bool,
     pub rpm: u32,
     /// The fastest this fan has been seen since Lunaris started (filled in by the collector).
     pub max_rpm: u32,
@@ -94,7 +110,16 @@ fn label(h: &Hwmon, prefix: &str, n: u32) -> Option<String> {
 }
 
 /// Chips that are a graphics card; their voltages are not the board's.
-const GPU_CHIPS: [&str; 3] = ["amdgpu", "radeon", "nouveau"];
+const GPU_CHIPS: [&str; 5] = ["amdgpu", "radeon", "nouveau", "i915", "xe"];
+
+/// A chip's name; where two chips have the same one, also where each is connected.
+fn chip_id(h: &Hwmon, all: &[Hwmon]) -> String {
+    if all.iter().filter(|o| o.name == h.name).count() < 2 {
+        return h.name.clone();
+    }
+    let place = fs::read_link(h.dir.join("device")).ok().and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned()));
+    format!("{}@{}", h.name, place.unwrap_or_else(|| h.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()))
+}
 
 /// Readings outside these are a broken sensor or a wrong scale, not a measurement: never shown.
 pub const MAX_RPM: u32 = 30_000;
@@ -102,12 +127,20 @@ pub const MAX_VOLTS: f32 = 30.0;
 
 /// Every fan from 1 to 30000 rpm on any chip, named by its label file or "Fan N".
 pub fn fans(root: &Path) -> Vec<Fan> {
+    let mut out = all_fans(root);
+    out.retain(|f| f.rpm > 0);
+    out
+}
+
+/// The same with the ones that read 0: nothing is plugged in there, or the fan stands still.
+pub fn all_fans(root: &Path) -> Vec<Fan> {
     let mut out = Vec::new();
-    for h in hwmons(root) {
-        for n in indices(&h, "fan") {
+    let chips = hwmons(root);
+    for h in &chips {
+        for n in indices(h, "fan") {
             let Some(rpm) = read_trim(&h.dir.join(format!("fan{n}_input"))).and_then(|v| v.parse::<u32>().ok()) else { continue };
-            if (1..=MAX_RPM).contains(&rpm) {
-                out.push(Fan { label: label(&h, "fan", n).unwrap_or_else(|| format!("Fan {n}")), rpm, max_rpm: rpm, follows: None });
+            if rpm <= MAX_RPM {
+                out.push(Fan { id: format!("{}/fan{n}", chip_id(h, &chips)), label: label(h, "fan", n).unwrap_or_else(|| format!("Fan {n}")), graphics: GPU_CHIPS.contains(&h.name.as_str()), rpm, max_rpm: rpm, follows: None });
             }
         }
     }
@@ -170,7 +203,9 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         put(t.path(), "sys/class/hwmon/hwmon0/name", "coretemp\n");
         put(t.path(), "sys/class/hwmon/hwmon0/temp1_input", "55000\n");
-        assert_eq!(cpu_temp_c(t.path()), Some(55.0));
+        assert_eq!((cpu_temp_c(t.path()), cpu_crit_c(t.path())), (Some(55.0), None));
+        put(t.path(), "sys/class/hwmon/hwmon0/temp1_crit", "100000\n");
+        assert_eq!(cpu_crit_c(t.path()), Some(100.0));
     }
 
     #[test]
@@ -239,7 +274,7 @@ mod tests {
         put(t.path(), &format!("{c}/in0_label"), "Vcore\n"); // label but no input
         put(t.path(), &format!("{c}/in1_input"), "garbage\n");
         put(t.path(), &format!("{c}/in1_label"), "AVCC\n");
-        assert_eq!(fans(t.path()), vec![Fan { label: "Fan 3".into(), rpm: 700, max_rpm: 700, follows: None }]);
+        assert_eq!(fans(t.path()), vec![Fan { id: "nct6799/fan3".into(), label: "Fan 3".into(), graphics: false, rpm: 700, max_rpm: 700, follows: None }]);
         assert!(volts(t.path()).is_empty());
     }
 
@@ -268,6 +303,27 @@ mod tests {
         put(t.path(), "sys/class/hwmon/hwmon9/in0_label", "vddgfx\n");
         put(t.path(), "sys/class/hwmon/hwmon9/fan1_input", "900\n");
         assert!(volts(t.path()).is_empty());
-        assert_eq!(fans(t.path()), vec![Fan { label: "Fan 1".into(), rpm: 900, max_rpm: 900, follows: None }]);
+        assert_eq!(fans(t.path()), vec![Fan { id: "amdgpu/fan1".into(), label: "Fan 1".into(), graphics: true, rpm: 900, max_rpm: 900, follows: None }]);
+    }
+
+    #[test]
+    fn a_fan_is_known_by_its_chip_and_number_and_two_chips_of_one_kind_by_where_they_sit() {
+        let t = tempfile::tempdir().unwrap();
+        for (n, name, at) in [(0, "nct6799", "platform/nct6775.656"), (1, "examplehub", "usb1/1-2"), (2, "examplehub", "usb1/1-4"), (3, "xe", "pci/0000:03:00.0")] {
+            let c = format!("sys/class/hwmon/hwmon{n}");
+            put(t.path(), &format!("{c}/name"), &format!("{name}\n"));
+            put(t.path(), &format!("{c}/fan1_input"), "900\n");
+            put(t.path(), &format!("sys/devices/{at}/uevent"), "");
+            std::os::unix::fs::symlink(t.path().join("sys/devices").join(at), t.path().join(&c).join("device")).unwrap();
+        }
+        let got: Vec<(String, bool)> = fans(t.path()).into_iter().map(|f| (f.id, f.graphics)).collect();
+        assert_eq!(got, [("nct6799/fan1".to_string(), false), ("examplehub@1-2/fan1".to_string(), false), ("examplehub@1-4/fan1".to_string(), false), ("xe/fan1".to_string(), true)]);
+    }
+
+    #[test]
+    fn a_fan_that_reads_zero_is_only_in_the_full_list() {
+        let root = fixture("sysroot-board");
+        assert_eq!(all_fans(&root).iter().filter(|f| f.rpm == 0).map(|f| f.id.rsplit('/').next().unwrap().to_string()).collect::<Vec<_>>(), ["fan3", "fan4", "fan1"], "two empty headers and the graphics card's own");
+        assert!(fans(&root).iter().all(|f| f.rpm > 0));
     }
 }

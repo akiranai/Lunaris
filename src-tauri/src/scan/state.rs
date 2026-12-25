@@ -229,7 +229,7 @@ impl ScanState {
             (g.store.clone(), g.running)
         };
         let big = store.filter(|_| self.status_mode_is_home()).and_then(|s| s.big_files());
-        super::big_view(big.as_ref(), running, home)
+        super::big_view(big.as_ref(), running, home, super::OpenTimes::here(home).noted(home))
     }
 
     fn status_mode_is_home(&self) -> bool {
@@ -321,7 +321,7 @@ impl ScanState {
         };
         let me = self.clone();
         std::thread::spawn(move || {
-            let big = Arc::new(super::BigCollector::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64), protected));
+            let big = Arc::new(super::BigCollector::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64), protected).without_trash(super::Trashes::here(&home)).with_opens(super::OpenTimes::here(&home)));
             let opts = ScanOptions { root: home, skip_names: vec![".snapshots".into()], same_device_only: false, skip_mounts: vec![], big: Some(big.clone()) };
             scan_streaming(
                 &opts,
@@ -935,5 +935,53 @@ mod tests {
         assert_eq!(v.largest[0].folder, "~");
         st.forget(&dir.path().join("a.bin"));
         assert_eq!(st.big_view(dir.path()).largest.len(), 1);
+    }
+
+    #[test]
+    fn a_model_file_anywhere_is_measured_and_marked_but_never_listed_as_a_big_file() {
+        use crate::scan::models::{testing::model, MODEL_MIN};
+        let st = Arc::new(ScanState::new(Arc::new(FakeRunner::new()), PromptGate::new()));
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&dir.path().join("Projects/art/base.SAFETENSORS"), MODEL_MIN);
+        // Some of it is really on the disk, so it would be on the list by its size.
+        std::io::Write::write_all(&mut std::fs::OpenOptions::new().write(true).open(&m).unwrap(), &vec![1u8; 300_000]).unwrap();
+        std::fs::write(dir.path().join("Projects/a.bin"), vec![1u8; 200_000]).unwrap();
+        std::fs::create_dir(dir.path().join("Other")).unwrap();
+        st.start_home(dir.path().to_path_buf(), vec![]);
+        until("home scan done", || !st.status().scanning);
+        assert_eq!(st.big_view(dir.path()).largest.iter().map(|r| r.name.clone()).collect::<Vec<_>>(), ["a.bin"]);
+        for p in ["Projects", "Projects/art", "Projects/art/base.SAFETENSORS"] {
+            assert!(st.lookup(&dir.path().join(p)).unwrap().models, "{p}");
+        }
+        assert!(!st.lookup(&dir.path().join("Other")).unwrap().models && !st.lookup(&dir.path().join("Projects/a.bin")).unwrap().models);
+    }
+
+    #[test]
+    fn nothing_of_a_model_store_is_listed_and_all_of_it_is_marked() {
+        let st = Arc::new(ScanState::new(Arc::new(FakeRunner::new()), PromptGate::new()));
+        let dir = tempfile::tempdir().unwrap();
+        crate::scan::models::testing::store(&dir.path().join("ai/hub/models--a--b"));
+        std::fs::write(dir.path().join("ai/a.bin"), vec![1u8; 200_000]).unwrap();
+        st.start_home(dir.path().to_path_buf(), vec![]);
+        until("home scan done", || !st.status().scanning);
+        assert_eq!(st.big_view(dir.path()).largest.iter().map(|r| r.name.clone()).collect::<Vec<_>>(), ["a.bin"]);
+        for p in ["ai", "ai/hub", "ai/hub/models--a--b", "ai/hub/models--a--b/blobs", "ai/hub/models--a--b/blobs/0a1b"] {
+            assert!(st.lookup(&dir.path().join(p)).unwrap().models, "{p}");
+        }
+        assert!(!st.lookup(&dir.path().join("ai/a.bin")).unwrap().models);
+    }
+
+    #[test]
+    fn what_is_in_the_trash_is_measured_but_not_in_the_big_file_lists() {
+        let st = Arc::new(ScanState::new(Arc::new(FakeRunner::new()), PromptGate::new()));
+        let dir = tempfile::tempdir().unwrap();
+        let trash = dir.path().join(".local/share/Trash/files");
+        std::fs::create_dir_all(&trash).unwrap();
+        std::fs::write(dir.path().join("a.bin"), vec![1u8; 200_000]).unwrap();
+        std::fs::write(trash.join("thrown-away.bin"), vec![1u8; 900_000]).unwrap();
+        st.start_home(dir.path().to_path_buf(), vec![]);
+        until("home scan done", || !st.status().scanning);
+        assert_eq!(st.big_view(dir.path()).largest.iter().map(|r| r.name.clone()).collect::<Vec<_>>(), ["a.bin"]);
+        assert!(st.lookup(&trash.join("thrown-away.bin")).is_some_and(|e| e.size >= 900_000), "the map still counts it");
     }
 }

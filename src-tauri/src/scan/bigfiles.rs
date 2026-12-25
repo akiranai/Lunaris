@@ -1,9 +1,12 @@
 //! The biggest files of a home scan, kept while the walk runs. Two small heaps, so memory stays
 //! the same however many files the walk sees: the 50 largest files, and the 200 largest files that
-//! have not been opened for a year. A file smaller than the smallest one kept is turned away with
-//! one atomic read and no lock, so the walk is not slowed.
+//! have not been opened for a year (or, on a drive that does not note opening, not changed). A file
+//! smaller than the smallest one kept is turned away with one atomic read and no lock, so the walk is
+//! not slowed.
 
+use super::opentimes::OpenTimes;
 use super::protect::is_protected;
+use super::trashes::{is_in_trash, Trashes};
 use serde::Serialize;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -13,7 +16,7 @@ use std::sync::Mutex;
 
 pub const LARGEST: usize = 50;
 pub const STALE: usize = 200;
-/// "Not opened in a year".
+/// "Not opened in a year", "Not changed in a year".
 pub const STALE_AFTER_S: i64 = 365 * 86_400;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -23,13 +26,15 @@ pub struct BigFile {
     pub path: PathBuf,
     pub mtime_s: i64,
     pub atime_s: i64,
+    /// The drive notes when files are opened, so `atime_s` means something.
+    pub opened_known: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BigFiles {
     /// Biggest first.
     pub largest: Vec<BigFile>,
-    /// Not opened for a year, biggest first.
+    /// Not opened (or, where that is not noted, not changed) for a year, biggest first.
     pub stale: Vec<BigFile>,
 }
 
@@ -41,6 +46,8 @@ struct Heaps {
 pub struct BigCollector {
     now_s: i64,
     protected: Vec<PathBuf>,
+    trashes: Trashes,
+    opens: OpenTimes,
     caps: (usize, usize),
     /// The size a file must beat to get in (0 until that list is full).
     largest_floor: AtomicU64,
@@ -67,6 +74,8 @@ impl BigCollector {
         BigCollector {
             now_s,
             protected,
+            trashes: Trashes::default(),
+            opens: OpenTimes::default(),
             caps: (largest, stale),
             largest_floor: AtomicU64::new(0),
             stale_floor: AtomicU64::new(0),
@@ -74,22 +83,42 @@ impl BigCollector {
         }
     }
 
+    /// What lies in these trash folders is never listed.
+    pub fn without_trash(mut self, trashes: Trashes) -> BigCollector {
+        self.trashes = trashes;
+        self
+    }
+
+    /// Which drives note when a file is opened. Without this none does, and files go by their last change.
+    pub fn with_opens(mut self, opens: OpenTimes) -> BigCollector {
+        self.opens = opens;
+        self
+    }
+
     /// Offers one regular file. `size` is its allocated size.
     pub fn offer(&self, path: &Path, size: u64, mtime_s: i64, atime_s: i64) {
         if size == 0 {
             return;
         }
-        let stale = atime_s < self.now_s - STALE_AFTER_S;
+        let year_ago = self.now_s - STALE_AFTER_S;
+        let stale = atime_s < year_ago;
         let wants_large = self.caps.0 > 0 && size > self.largest_floor.load(Ordering::Relaxed);
         let wants_stale = stale && self.caps.1 > 0 && size > self.stale_floor.load(Ordering::Relaxed);
         if !wants_large && !wants_stale {
             return;
         }
-        // Protected folders (AI models) never appear in either list.
-        if is_protected(path, &self.protected) {
+        // Protected folders (AI models) never appear in either list, nor does what is already in the trash.
+        if is_protected(path, &self.protected) || is_in_trash(path, &self.trashes) {
             return;
         }
-        let file = BigFile { size, path: path.to_path_buf(), mtime_s, atime_s };
+        // Where opening is not noted, that date is only the day the file was put there: the last change must be a
+        // year ago as well.
+        let opened_known = self.opens.noted(path);
+        let wants_stale = wants_stale && (opened_known || mtime_s < year_ago);
+        if !wants_large && !wants_stale {
+            return;
+        }
+        let file = BigFile { size, path: path.to_path_buf(), mtime_s, atime_s, opened_known };
         let mut g = self.heaps.lock().unwrap_or_else(|e| e.into_inner());
         if wants_large {
             let floor = push(&mut g.largest, self.caps.0, file.clone());
@@ -136,6 +165,8 @@ pub struct BigRow {
     pub size: u64,
     pub mtime_s: i64,
     pub atime_s: i64,
+    /// False where the drive does not note when files are opened: the row then goes by the last change.
+    pub opened_known: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -146,6 +177,8 @@ pub struct BigView {
     pub note: Option<String>,
     pub largest: Vec<BigRow>,
     pub stale: Vec<BigRow>,
+    /// The home folder's own drive notes when files are opened (for the list's title while it is empty).
+    pub opened_known: bool,
 }
 
 pub const SCAN_FIRST: &str = "Scan your home folder first (Folders tab), then the biggest files are listed here.";
@@ -164,13 +197,14 @@ fn row(f: &BigFile, home: &Path) -> BigRow {
         size: f.size,
         mtime_s: f.mtime_s,
         atime_s: f.atime_s,
+        opened_known: f.opened_known,
     }
 }
 
-pub fn view(big: Option<&BigFiles>, scanning: bool, home: &Path) -> BigView {
+pub fn view(big: Option<&BigFiles>, scanning: bool, home: &Path, opened_known: bool) -> BigView {
     match big {
-        Some(b) if !scanning => BigView { ready: true, scanning: false, note: None, largest: b.largest.iter().map(|f| row(f, home)).collect(), stale: b.stale.iter().map(|f| row(f, home)).collect() },
-        _ => BigView { ready: false, scanning, note: Some(if scanning { STILL_SCANNING } else { SCAN_FIRST }.to_string()), largest: vec![], stale: vec![] },
+        Some(b) if !scanning => BigView { ready: true, scanning: false, note: None, largest: b.largest.iter().map(|f| row(f, home)).collect(), stale: b.stale.iter().map(|f| row(f, home)).collect(), opened_known },
+        _ => BigView { ready: false, scanning, note: Some(if scanning { STILL_SCANNING } else { SCAN_FIRST }.to_string()), largest: vec![], stale: vec![], opened_known },
     }
 }
 
@@ -181,8 +215,39 @@ mod tests {
     const NOW: i64 = 1_800_000_000;
     const OLD: i64 = NOW - STALE_AFTER_S - 10;
 
+    /// Every drive notes when files are opened.
+    fn noting() -> OpenTimes {
+        OpenTimes::parse("1 0 8:0 / / rw,relatime - ext4 /dev/r rw\n9 1 8:9 / /quiet rw,noatime - btrfs /dev/q rw\n")
+    }
+
     fn offer(c: &BigCollector, p: &str, size: u64, atime: i64) {
         c.offer(Path::new(p), size, 5, atime);
+    }
+
+    #[test]
+    fn where_opening_is_not_noted_only_a_file_unchanged_for_a_year_is_listed() {
+        let c = BigCollector::new(NOW, vec![]).with_opens(noting());
+        let new = NOW - 86_400;
+        for (p, size, mtime, atime) in [
+            ("/h/opened-long-ago-changed-now", 100, new, OLD),
+            ("/h/old", 90, OLD, OLD),
+            ("/h/opened-now", 80, OLD, new),
+            // Its opening date is just the day it was put there: it says nothing about use.
+            ("/quiet/changed-now", 70, new, OLD),
+            ("/quiet/old", 60, OLD, OLD),
+            ("/quiet/put-there-lately", 50, OLD, new),
+        ] {
+            c.offer(Path::new(p), size, mtime, atime);
+        }
+        let b = c.finish();
+        let list = |v: &[BigFile]| v.iter().map(|f| (f.path.to_string_lossy().into_owned(), f.opened_known)).collect::<Vec<_>>();
+        assert_eq!(list(&b.stale), [("/h/opened-long-ago-changed-now".to_string(), true), ("/h/old".into(), true), ("/quiet/old".into(), false)]);
+        assert_eq!(b.largest.len(), 6);
+        // Nothing known about the drives: by the last change.
+        let c = BigCollector::new(NOW, vec![]);
+        c.offer(Path::new("/h/a"), 100, new, OLD);
+        c.offer(Path::new("/h/b"), 90, OLD, OLD);
+        assert_eq!(list(&c.finish().stale), [("/h/b".to_string(), false)]);
     }
 
     #[test]
@@ -279,14 +344,15 @@ mod tests {
         offer(&c, "/h/u/top.iso", 5, NOW);
         offer(&c, "/mnt/x/y", 1, NOW);
         let b = c.finish();
-        let v = view(Some(&b), false, Path::new("/h/u"));
+        let v = view(Some(&b), false, Path::new("/h/u"), false);
+        assert!(!v.opened_known && !v.largest[0].opened_known);
         assert!(v.ready);
         assert_eq!((v.largest[0].name.as_str(), v.largest[0].folder.as_str()), ("a.mkv", "~/Videos"));
         assert_eq!(v.largest[1].folder, "~");
         assert_eq!(v.largest[2].folder, "/mnt/x");
-        let none = view(None, false, Path::new("/h/u"));
+        let none = view(None, false, Path::new("/h/u"), true);
         assert!(!none.ready);
         assert_eq!(none.note.as_deref(), Some(SCAN_FIRST));
-        assert_eq!(view(Some(&b), true, Path::new("/h/u")).note.as_deref(), Some(STILL_SCANNING));
+        assert_eq!(view(Some(&b), true, Path::new("/h/u"), true).note.as_deref(), Some(STILL_SCANNING));
     }
 }

@@ -1,6 +1,6 @@
 //! The monthly letter (version 6, design 5). When a calendar month (local time) is over, Lunaris writes one
 //! short letter for it from what it already keeps: game sessions, the day figures of "What is normal", the
-//! main drive's free space (read once a day into `letter-days.json`), the package log, the action log and the
+//! main drive's free space (read once a day into `letter-free.json`), the package log, the action log and the
 //! "What changed?" notes. A figure whose source is missing, cut short or unreadable is left out of the letter
 //! (`None`), never shown as zero, and the letter says some figures were not kept. A month with fewer than seven
 //! days of data gets no letter. Letters are small files in `letters/` in the state folder (private, tmp + rename).
@@ -106,7 +106,8 @@ pub enum Outcome {
 }
 
 /// How much a change weighs when choosing the three biggest: a base by kind and the first number in its
-/// title (packages, apps or gigabytes), so "Updated 40 packages" outweighs "Updated 2 packages".
+/// title (packages, apps or gigabytes), so "Updated 40 packages" outweighs "Updated 2 packages" and 1.18 TB outweighs
+/// 9 GB.
 pub fn weight(e: &Event) -> u32 {
     let base = match e.kind.as_str() {
         crate::changes::K_SERVICES => 80,
@@ -118,8 +119,19 @@ pub fn weight(e: &Event) -> u32 {
         crate::changes::K_APPS => 20,
         _ => 0,
     };
-    let n: u32 = e.title.split(|c: char| !c.is_ascii_digit()).find(|t| !t.is_empty()).and_then(|t| t.parse::<u32>().ok()).unwrap_or(0).min(99);
-    if base == 0 { 0 } else { base + n }
+    let from = |s: &str, part: fn(char) -> bool| s.find(|c| !part(c)).unwrap_or(s.len());
+    let rest = e.title.find(|c: char| c.is_ascii_digit()).map_or("", |i| &e.title[i..]);
+    let (number, after) = rest.split_at(from(rest, |c| c.is_ascii_digit() || c == '.'));
+    let after = after.trim_start();
+    let gigabytes = match &after[..from(after, |c| c.is_ascii_alphabetic())] {
+        "TB" => 1024.0,
+        "MB" => 1.0 / 1024.0,
+        "KB" | "B" => 0.0,
+        _ => 1.0,
+    };
+    // Not one number ("6.18.2"): what stands before its first dot.
+    let n = number.parse::<f64>().ok().or_else(|| number.split('.').next()?.parse().ok()).unwrap_or(0.0);
+    if base == 0 { 0 } else { base + (n * gigabytes).min(99.0) as u32 }
 }
 
 /// The three biggest of the month's changes (alerts, Lunaris's own actions, game sessions and off periods

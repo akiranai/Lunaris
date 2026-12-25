@@ -11,9 +11,8 @@ use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{CheckmarkItem, MenuItem, StandardItem, SubMenu};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
-
-const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 fn load_line(name: &str, load: Option<f32>, temp: Option<f32>) -> Option<String> {
     let load = load?;
@@ -21,11 +20,6 @@ fn load_line(name: &str, load: Option<f32>, temp: Option<f32>) -> Option<String>
         Some(t) => format!("{name}  {load:.0}% · {t:.0} °C"),
         None => format!("{name}  {load:.0}%"),
     })
-}
-
-fn free_text(bytes: f64) -> String {
-    let gb = bytes / GIB;
-    if gb >= 1024.0 { format!("{:.1} TB", gb / 1024.0) } else { format!("{gb:.0} GB") }
 }
 
 /// The key numbers shown at the top of the tray menu and in the tooltip. A line
@@ -41,7 +35,7 @@ pub fn menu_lines(s: &Sample) -> Vec<String> {
         out.push(format!("Memory  {:.1} of {:.1} GB", gb(s.mem.used_kb), gb(s.mem.total_kb)));
     }
     if let Some(d) = s.drives.iter().find(|d| d.mount == Path::new("/")) {
-        out.push(format!("Main drive  {} free", free_text(d.total_bytes.saturating_sub(d.used_bytes) as f64)));
+        out.push(format!("Main drive  {} free", crate::size::bytes(d.avail_bytes)));
     }
     out
 }
@@ -279,22 +273,45 @@ fn show_page(app: &AppHandle, id: &str) {
     let _ = app.emit("navigate", id);
 }
 
-/// Put the icon in the tray and keep its numbers and warning state current.
-/// Without a tray host on the desktop this logs and the app runs on without it.
-pub fn start(app: &AppHandle, sampler: &Sampler, hub: Arc<AlertHub>) {
-    let tray = LunarisTray { app: app.clone(), state: TrayState::default() };
-    let handle: Handle<LunarisTray> = match tray.spawn() {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("lunaris: no tray available: {e}");
-            return;
+/// How long to wait before the next try to put the icon up, after `failed` tries that did not work.
+pub fn retry_wait(failed: u32) -> Duration {
+    Duration::from_secs(match failed {
+        0 | 1 => 2,
+        2 => 5,
+        3 => 15,
+        _ => 60,
+    })
+}
+
+/// Puts a tray item up, trying again for as long as it takes. At sign-in Lunaris can start seconds before the bar:
+/// `assume_sni_available` makes ksni wait for the bar and register when it appears (and again when the bar
+/// restarts); any other failure, such as a session bus that is not there yet, is tried again here.
+fn spawn_until_it_works<T: ksni::Tray>(make: impl Fn() -> T) -> Handle<T> {
+    let mut failed = 0;
+    loop {
+        match make().assume_sni_available(true).spawn() {
+            Ok(h) => return h,
+            Err(e) => {
+                failed += 1;
+                if failed == 1 {
+                    eprintln!("lunaris: the tray is not ready yet ({e}); trying again");
+                }
+                std::thread::sleep(retry_wait(failed));
+            }
         }
-    };
+    }
+}
+
+/// Put the icon in the tray and keep its numbers and warning state current.
+/// Returns at once: without a tray host on the desktop the app runs on, and the icon appears when one does.
+pub fn start(app: &AppHandle, sampler: &Sampler, hub: Arc<AlertHub>) {
     // The sampling thread only computes the state; a worker does the D-Bus work.
-    // Capacity 1 and try_send: if the worker is busy the stale update is dropped
-    // and the next sample sends a fresh one.
+    // Capacity 1 and try_send: if the worker is busy (or still waiting for the tray)
+    // the stale update is dropped and the next sample sends a fresh one.
     let (tx, rx) = std::sync::mpsc::sync_channel::<TrayState>(1);
+    let tray_app = app.clone();
     std::thread::spawn(move || {
+        let handle = spawn_until_it_works(|| LunarisTray { app: tray_app.clone(), state: TrayState::default() });
         let mut last = TrayState::default();
         while let Ok(now) = rx.recv() {
             // Only touch the tray when the text or icon changed.
@@ -333,8 +350,8 @@ mod tests {
             gpus,
             mem: MemView { total_kb: (30.5 * 1024.0 * 1024.0) as u64, used_kb: (12.6 * 1024.0 * 1024.0) as u64, swap_total_kb: 0, swap_used_kb: 0, stick_temps_c: vec![], pressure: None, pressure_level: crate::sample::pressure::Level::None, swap_kind: crate::sample::swap::SwapKind::None },
             drives: vec![
-                Drive { mount: "/data".into(), device: "sdb".into(), fs: "ext4".into(), total_bytes: 900 * gib, used_bytes: 0, model: None, temp_c: None, disk: None },
-                Drive { mount: "/".into(), device: "nvme0n1".into(), fs: "ext4".into(), total_bytes: 1000 * gib, used_bytes: 379 * gib, model: None, temp_c: None, disk: None },
+                Drive { mount: "/data".into(), device: "sdb".into(), fs: "ext4".into(), total_bytes: 900 * gib, used_bytes: 0, avail_bytes: 900 * gib, model: None, temp_c: None, disk: None, disks: vec![] },
+                Drive { mount: "/".into(), device: "nvme0n1".into(), fs: "ext4".into(), total_bytes: 1000 * gib, used_bytes: 379 * gib, avail_bytes: 621 * gib, model: None, temp_c: None, disk: None, disks: vec![] },
             ],
             unmounted: vec![],
             io: Rates { read_bps: 0, write_bps: 0 },
@@ -358,6 +375,96 @@ mod tests {
         let lines = menu_lines(&sample(vec![gpu(GpuKind::Integrated, 90.0, 80.0)]));
         assert_eq!(lines.len(), 3);
         assert!(lines.iter().all(|l| !l.starts_with("Graphics card")));
+    }
+
+    // ---- putting the icon up ----
+
+    #[test]
+    fn the_tray_is_tried_again_soon_and_then_once_a_minute() {
+        let waits: Vec<u64> = (1..=6).map(|n| retry_wait(n).as_secs()).collect();
+        assert_eq!(waits, [2, 5, 15, 60, 60, 60]);
+        assert_eq!(retry_wait(u32::MAX).as_secs(), 60);
+    }
+
+    struct TestTray;
+
+    impl ksni::Tray for TestTray {
+        fn id(&self) -> String {
+            "lunaris-test".into()
+        }
+        fn title(&self) -> String {
+            "first".into()
+        }
+    }
+
+    /// The part of a bar that matters here: it notes which tray items registered.
+    struct StandInBar(std::sync::mpsc::Sender<String>);
+
+    #[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
+    impl StandInBar {
+        fn register_status_notifier_item(&self, service: &str) {
+            let _ = self.0.send(service.to_string());
+        }
+        #[zbus(property)]
+        fn is_status_notifier_host_registered(&self) -> bool {
+            true
+        }
+    }
+
+    /// Sign-in as it went wrong, on a bus of its own: the tray starts before there is a bus, the bus comes, a few
+    /// seconds later the bar comes, and then the bar restarts. The test runs itself a second time as a child whose
+    /// `DBUS_SESSION_BUS_ADDRESS` is the private bus, so the desktop's own bus is never spoken to.
+    #[test]
+    #[ignore = "starts a private dbus-daemon and takes about ten seconds; run by hand"]
+    fn the_icon_registers_when_the_bar_comes_up_late_and_again_when_it_restarts() {
+        const CHILD: &str = "LUNARIS_TRAY_TEST_SOCKET";
+        let Ok(socket) = std::env::var(CHILD) else {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("bus");
+            let done = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tray::tests::the_icon_registers_when_the_bar_comes_up_late_and_again_when_it_restarts", "--ignored", "--nocapture"])
+                .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", socket.display()))
+                .env(CHILD, &socket)
+                .status()
+                .unwrap();
+            assert!(done.success());
+            return;
+        };
+        struct Bus(std::process::Child);
+        impl Drop for Bus {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let say = |what: &str| println!("{:5.1} s  {what}", t0.elapsed().as_secs_f32());
+        assert!(!Path::new(&socket).exists());
+        let (up_tx, up_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || up_tx.send(spawn_until_it_works(|| TestTray)).unwrap());
+        say("the tray thread runs; there is no bus yet");
+        assert!(up_rx.recv_timeout(Duration::from_secs(1)).is_err(), "nothing to connect to: it is waiting to try again");
+        let _bus = Bus(std::process::Command::new("dbus-daemon").args(["--session", "--nofork", "--nopidfile", &format!("--address=unix:path={socket}")]).spawn().unwrap());
+        say("the bus is up, without a bar");
+        let handle = up_rx.recv_timeout(Duration::from_secs(10)).expect("the second try connects and waits for the bar");
+        say("the tray is connected and waits for a bar");
+        assert!(!handle.is_closed());
+        assert!(TestTray.spawn().is_err(), "a plain spawn gives up at once here: how the icon went missing for a whole session");
+        std::thread::sleep(Duration::from_secs(3));
+        for turn in ["the bar comes up", "the bar comes back after a restart"] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let bar = zbus::blocking::connection::Builder::session().unwrap().serve_at("/StatusNotifierWatcher", StandInBar(tx)).unwrap().name("org.kde.StatusNotifierWatcher").unwrap().build().unwrap();
+            say(turn);
+            let item = rx.recv_timeout(Duration::from_secs(5)).expect("the item registers");
+            assert!(item.starts_with("org.kde.StatusNotifierItem-"), "{item}");
+            // The bar can read the item, and updates reach it.
+            let read = zbus::blocking::Proxy::new(&bar, item.as_str(), "/StatusNotifierItem", "org.kde.StatusNotifierItem").unwrap();
+            assert_eq!(read.get_property::<String>("Id").unwrap(), "lunaris-test");
+            assert_eq!(handle.update(|_| 1), Some(1));
+            say(&format!("registered: {item}"));
+            bar.close().unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+        }
     }
 
     // ---- the menu ----

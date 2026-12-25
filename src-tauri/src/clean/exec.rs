@@ -3,13 +3,15 @@
 //! backend stored at preview time, and are checked again here.
 
 use super::guard::{self, GuardError};
+use super::held::{self, Held};
 use super::store::{Act, Stored};
-use super::{base_for, busy_name, protected_list, trash_size, ItemResult, PreviewStore, Selection, Tier, PACMAN_LOCK};
+use super::{base_for, busy_name, orphans, protected_list, trash_size, ItemResult, PreviewStore, Selection, Tier, PACMAN_LOCK};
 use crate::actionlog::{self, ActionEntry};
 use crate::config::Config;
-use crate::elevate::{self, Outcome};
+use crate::elevate::{self, ElevateError, Outcome};
 use crate::paths::Paths;
 use crate::runner::Runner;
+use crate::scan::models::{models_in, Models, CANNOT_TELL};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::Path;
@@ -30,7 +32,7 @@ struct PlanItem {
     names: Vec<(String, u64)>,
 }
 
-const EXPIRED: &str = "That request has expired. Open Clean up again.";
+const EXPIRED: &str = "That list is no longer current, so nothing was cleaned.";
 
 fn plan(items: &[Stored], sel: &[Selection]) -> Result<Vec<PlanItem>, String> {
     let mut seen = HashSet::new();
@@ -56,7 +58,10 @@ fn plan(items: &[Stored], sel: &[Selection]) -> Result<Vec<PlanItem>, String> {
                 names = all.iter().filter(|(n, _)| !s.exclude.contains(n)).cloned().collect();
                 if !names.is_empty() {
                     let list: Vec<String> = names.iter().map(|(n, _)| n.clone()).collect();
-                    steps.push(elevate::remove_packages(&list).map_err(|_| "A package name was not in a form Lunaris accepts.".to_string())?);
+                    steps.push(elevate::pacman_remove_exact(&list).map_err(|e| match e {
+                        ElevateError::TooMany(_) => format!("Lunaris removes at most {} packages at once. Untick some of them.", elevate::MAX_REMOVE_NAMES),
+                        _ => "A package name was not in a form Lunaris accepts.".to_string(),
+                    })?);
                 }
             }
             _ if !s.exclude.is_empty() => return Err("Only the package list has items that can be unticked.".into()),
@@ -102,6 +107,12 @@ fn first_line(s: &str) -> String {
     s.lines().next().unwrap_or("").chars().take(200).collect()
 }
 
+/// The line in which pacman says that something else needs a package. It checks this before it removes anything.
+fn needed_line(o: &crate::runner::Output) -> Option<String> {
+    let text = format!("{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    ["breaks dependency", "could not satisfy dependencies"].iter().find_map(|k| text.lines().find(|l| l.contains(k))).map(|l| first_line(l.trim()))
+}
+
 /// Runs one elevated command. Its output goes to files in the state folder, never
 /// to pipes, so closing Lunaris cannot cut the command off half-way.
 fn run_step(runner: &dyn Runner, p: &Paths, argv: &[String]) -> Step {
@@ -111,6 +122,7 @@ fn run_step(runner: &dyn Runner, p: &Paths, argv: &[String]) -> Step {
             Outcome::Done => Step::Done,
             Outcome::Cancelled => Step::Skipped("The password window was closed, so this was skipped.".into()),
             Outcome::NoAgent => Step::NoPassword(NO_PASSWORD.into()),
+            Outcome::Failed(..) if needed_line(&o).is_some() => Step::Failed(format!("Another program needs one of these, so nothing was removed.\n{}", needed_line(&o).unwrap_or_default())),
             Outcome::Failed(code, err) => Step::Failed(format!("The command stopped with an error (code {code}). {}", first_line(&err)).trim().to_string()),
         },
     }
@@ -122,9 +134,10 @@ fn dry_saved(runner: &dyn Runner, flag: &str) -> Option<u64> {
     super::parse::dry_run(&String::from_utf8_lossy(&o.stdout)).map(|d| d.saved)
 }
 
-fn journal_bytes(runner: &dyn Runner) -> Option<u64> {
+/// How big the system log is. `None`: not known.
+pub(super) fn journal_bytes(runner: &dyn Runner) -> Option<u64> {
     let argv: Vec<String> = ["journalctl", "--disk-usage"].iter().map(|s| s.to_string()).collect();
-    let o = runner.run_c_locale(&argv).ok()?;
+    let o = runner.run_c_timeout(&argv, std::time::Duration::from_secs(20)).ok()?;
     super::parse::journal_usage(&String::from_utf8_lossy(&o.stdout))
 }
 
@@ -141,11 +154,11 @@ fn finish(id: &str, outs: &[(Step, u64)]) -> ItemResult {
     } else {
         (true, false, "Done.".to_string())
     };
-    ItemResult { id: id.to_string(), ok, skipped: was_skipped, freed, message }
+    ItemResult { id: id.to_string(), ok, skipped: was_skipped, freed, held: Held::No, trashed: 0, message }
 }
 
 fn skip(id: &str, why: String) -> ItemResult {
-    ItemResult { id: id.to_string(), ok: false, skipped: true, freed: 0, message: why }
+    ItemResult { id: id.to_string(), ok: false, skipped: true, freed: 0, held: Held::No, trashed: 0, message: why }
 }
 
 fn run_contents(p: &Paths, cfg: &Config, id: &str, roots: &[std::path::PathBuf]) -> ItemResult {
@@ -156,7 +169,7 @@ fn run_contents(p: &Paths, cfg: &Config, id: &str, roots: &[std::path::PathBuf])
         match guard::check_root(r, &base_for(p, r), &prot) {
             Ok(_) => live.push(r),
             Err(GuardError::RootMissing) => {}
-            Err(e) => return ItemResult { id: id.to_string(), ok: false, skipped: false, freed: 0, message: e.plain().to_string() },
+            Err(e) => return ItemResult { id: id.to_string(), ok: false, skipped: false, freed: 0, held: Held::No, trashed: 0, message: e.plain().to_string() },
         }
     }
     let (mut freed, mut failed, mut other) = (0u64, 0u64, 0u64);
@@ -167,7 +180,7 @@ fn run_contents(p: &Paths, cfg: &Config, id: &str, roots: &[std::path::PathBuf])
                 failed += x.failed;
                 other += x.other_fs;
             }
-            Err(e) => return ItemResult { id: id.to_string(), ok: false, skipped: false, freed, message: e.plain().to_string() },
+            Err(e) => return ItemResult { id: id.to_string(), ok: false, skipped: false, freed, held: Held::No, trashed: 0, message: e.plain().to_string() },
         }
     }
     let things = |n: u64| format!("{n} {}", if n == 1 { "thing" } else { "things" });
@@ -179,7 +192,7 @@ fn run_contents(p: &Paths, cfg: &Config, id: &str, roots: &[std::path::PathBuf])
         note = format!("{note} {other} on another drive {} left alone.", if other == 1 { "was" } else { "were" }).trim().to_string();
     }
     // Anything that could not be removed is not "ok", even if space was freed (`freed` is kept).
-    ItemResult { id: id.to_string(), ok: failed == 0, skipped: false, freed, message: if note.is_empty() { "Done.".into() } else { note } }
+    ItemResult { id: id.to_string(), ok: failed == 0, skipped: false, freed, held: Held::No, trashed: 0, message: if note.is_empty() { "Done.".into() } else { note } }
 }
 
 /// Game folders. Refused while the game (or anything else) uses the folder, or when a "no longer installed"
@@ -209,21 +222,24 @@ fn run_games(p: &Paths, cfg: &Config, store: &PreviewStore, id: &str, folders: &
         // The folders above the game's own are looked at fresh: a link there is never followed.
         let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
         if is_link(&f.base) || f.base.parent().is_some_and(is_link) {
-            return ItemResult { id: id.to_string(), ok: false, skipped: false, freed: 0, message: GuardError::RootIsSymlink.plain().to_string() };
+            return ItemResult { id: id.to_string(), ok: false, skipped: false, freed: 0, held: Held::No, trashed: 0, message: GuardError::RootIsSymlink.plain().to_string() };
         }
         match guard::check_root(&f.folder, &f.base, &prot) {
             Ok(_) => live.push(f),
             Err(GuardError::RootMissing) => {}
-            Err(e) => return ItemResult { id: id.to_string(), ok: false, skipped: false, freed: 0, message: e.plain().to_string() },
+            Err(e) => return ItemResult { id: id.to_string(), ok: false, skipped: false, freed: 0, held: Held::No, trashed: 0, message: e.plain().to_string() },
         }
     }
     let (mut freed, mut failed, mut other, mut trashed) = (0u64, 0u64, 0u64, 0u64);
     for f in live {
         if f.to_trash {
+            if models_in(&f.folder) == Models::CannotTell {
+                return ItemResult { freed, trashed, ..skip(id, CANNOT_TELL.into()) };
+            }
             let size = guard::measure(&f.folder).total;
             match (hooks.trash)(&f.folder) {
                 Ok(()) => trashed = trashed.saturating_add(size),
-                Err(why) => return ItemResult { id: id.to_string(), ok: false, skipped: false, freed, message: format!("{why} Nothing was deleted instead.") },
+                Err(why) => return ItemResult { id: id.to_string(), ok: false, skipped: false, freed, held: Held::No, trashed, message: format!("{why} Nothing was deleted instead.") },
             }
             continue;
         }
@@ -233,12 +249,12 @@ fn run_games(p: &Paths, cfg: &Config, store: &PreviewStore, id: &str, folders: &
                 failed += x.failed;
                 other += x.other_fs;
             }
-            Err(e) => return ItemResult { id: id.to_string(), ok: false, skipped: false, freed, message: e.plain().to_string() },
+            Err(e) => return ItemResult { id: id.to_string(), ok: false, skipped: false, freed, held: Held::No, trashed, message: e.plain().to_string() },
         }
     }
     let mut note = String::new();
     if trashed > 0 {
-        note = "Moved to the trash. Empty the trash to get the space back.".to_string();
+        note = actionlog::moved_text(trashed);
     }
     if failed > 0 {
         note = format!("{} {failed} {} could not be removed.", if freed > 0 { "Partly done —" } else { "Nothing removed —" }, if failed == 1 { "thing" } else { "things" });
@@ -246,7 +262,7 @@ fn run_games(p: &Paths, cfg: &Config, store: &PreviewStore, id: &str, folders: &
     if other > 0 {
         note = format!("{note} {other} on another drive left alone.").trim().to_string();
     }
-    ItemResult { id: id.to_string(), ok: failed == 0, skipped: false, freed, message: if note.is_empty() { "Done.".into() } else { note } }
+    ItemResult { id: id.to_string(), ok: failed == 0, skipped: false, freed, held: Held::No, trashed, message: if note.is_empty() { "Done.".into() } else { note } }
 }
 
 /// The result, and whether pkexec said the password was not accepted (so no
@@ -263,6 +279,10 @@ fn run_item_inner(pi: &PlanItem, p: &Paths, cfg: &Config, runner: &dyn Runner, s
         Act::Contents { roots } => run_contents(p, cfg, id, roots),
         Act::Games { folders } => run_games(p, cfg, store, id, folders),
         Act::Trash { argv, dir } => {
+            // Looked at again: something may have been put in the trash since the list was shown.
+            if let Some(why) = super::trash_stays(&(store.hooks().trashes)(p)) {
+                return skip(id, why.into());
+            }
             let before = trash_size(dir);
             let step = run_step_plain(runner, argv);
             let freed = before.saturating_sub(trash_size(dir));
@@ -291,13 +311,32 @@ fn run_item_inner(pi: &PlanItem, p: &Paths, cfg: &Config, runner: &dyn Runner, s
             if pi.steps.is_empty() {
                 return skip(id, "Nothing was ticked, so nothing was removed.".into());
             }
-            let sum: u64 = pi.names.iter().fold(0u64, |a, n| a.saturating_add(n.1));
-            let step = run_step(runner, p, &pi.steps[0]);
+            // Read again: only what the owner said yes to and what is still on the list, by the same rules, goes.
+            let Some(now) = orphans::listed(runner) else {
+                return skip(id, "Lunaris could not read the list of unneeded packages again, so nothing was removed.".into());
+            };
+            let (still, needed): (Vec<String>, Vec<String>) = pi.names.iter().map(|n| n.0.clone()).partition(|n| now.contains(n));
+            let (env, running) = (store.hooks().packages)(p);
+            let (go, kept) = match orphans::sort_out(still, &crate::apps::remove::Facts::read(&env, &running)) {
+                Ok(x) => x,
+                Err(why) => return skip(id, why),
+            };
+            let left = left_alone(&needed, &kept);
+            let Ok(argv) = elevate::pacman_remove_exact(&go) else {
+                return skip(id, format!("Nothing was removed.{left}"));
+            };
+            let sum = pi.names.iter().filter(|n| go.contains(&n.0)).fold(0u64, |a, n| a.saturating_add(n.1));
+            let step = run_step(runner, p, &argv);
             *no_password |= matches!(step, Step::NoPassword(_));
             let mut r = finish(id, &[(step, sum)]);
             if r.ok {
-                r.message = "Done. The space freed is approximate.".into();
+                r.message = "Done. The size is approximate.".into();
             }
+            // A technical line stays last, on its own.
+            r.message = match r.message.split_once('\n') {
+                Some((say, line)) => format!("{say}{left}\n{line}"),
+                None => format!("{}{left}", r.message),
+            };
             r
         }
         Act::Journal => {
@@ -313,6 +352,20 @@ fn run_item_inner(pi: &PlanItem, p: &Paths, cfg: &Config, runner: &dyn Runner, s
     }
 }
 
+/// The ticked packages that did not go after all, in words (empty when there are none).
+fn left_alone(needed: &[String], kept: &[orphans::Kept]) -> String {
+    const NAMED: usize = 12;
+    let mut v: Vec<String> = needed.iter().map(|n| format!("{n} (it is needed again, or already gone)")).collect();
+    v.extend(kept.iter().map(|k| format!("{} ({})", k.name, k.reason)));
+    let more = v.len().saturating_sub(NAMED);
+    v.truncate(NAMED);
+    match (v.is_empty(), more) {
+        (true, _) => String::new(),
+        (_, 0) => format!(" Left alone: {}.", v.join(", ")),
+        _ => format!(" Left alone: {}, and {more} more.", v.join(", ")),
+    }
+}
+
 /// The trash tool is an ordinary program (no password).
 fn run_step_plain(runner: &dyn Runner, argv: &[String]) -> Step {
     match runner.run(argv) {
@@ -324,10 +377,12 @@ fn run_step_plain(runner: &dyn Runner, argv: &[String]) -> Step {
 
 fn rank(a: &Act) -> u8 {
     match a {
-        Act::Contents { .. } | Act::Trash { .. } | Act::Games { .. } => 0,
-        Act::PkgCache => 1,
-        Act::Orphans { .. } => 2,
-        Act::Journal => 3,
+        // Before the game folders: a Proton folder this same run moves to the trash must still be there afterwards.
+        Act::Trash { .. } => 0,
+        Act::Contents { .. } | Act::Games { .. } => 1,
+        Act::PkgCache => 2,
+        Act::Orphans { .. } => 3,
+        Act::Journal => 4,
     }
 }
 
@@ -338,8 +393,12 @@ fn log(p: &Paths, pi: &PlanItem, r: &ItemResult) {
         Act::Orphans { .. } => format!("{}: {}", pi.st.id, pi.names.iter().map(|n| n.0.as_str()).collect::<Vec<_>>().join(" ")),
         _ => pi.st.id.clone(),
     };
-    let message = if r.skipped { format!("Skipped. {}", r.message) } else { r.message.clone() };
-    let _ = actionlog::append(p, &ActionEntry { time: crate::now_s(), action: "clean".into(), target, freed_bytes: r.freed, ok: r.ok, message });
+    let message = match r.held {
+        _ if r.skipped => format!("Skipped. {}", r.message),
+        Held::May | Held::Yes | Held::Unknown if r.ok => format!("Removed {}. {}", crate::size::bytes(r.freed), r.message),
+        _ => r.message.clone(),
+    };
+    let _ = actionlog::append(p, &ActionEntry { time: crate::now_s(), action: "clean".into(), target, freed_bytes: if r.held == Held::No { r.freed } else { 0 }, ok: r.ok, message });
 }
 
 pub fn execute(token: &str, sel: &[Selection], store: &PreviewStore, p: &Paths, cfg: &Config, runner: &dyn Runner, running: &[String]) -> Result<Vec<ItemResult>, String> {
@@ -357,11 +416,12 @@ pub fn execute_in(token: &str, sel: &[Selection], store: &PreviewStore, p: &Path
     plan.sort_by_key(|pi| rank(&pi.st.act));
     let mut results = Vec::new();
     let mut no_password = false;
+    let kept = (store.hooks().snapshots)(runner, store.snapshots().as_ref());
     for pi in &plan {
         let busy = pi.st.busy.iter().any(|n| running.iter().any(|r| r == n));
         let game_busy = matches!(pi.st.act, Act::Games { .. }) && store.game_open();
         let elevated = matches!(pi.st.act, Act::PkgCache | Act::Orphans { .. } | Act::Journal);
-        let r = if game_busy {
+        let mut r = if game_busy {
             skip(&pi.st.id, "A game is open right now. Try again when you have closed it.".into())
         } else if busy {
             skip(&pi.st.id, format!("Close {} first.", busy_name(&pi.st.id)))
@@ -374,7 +434,20 @@ pub fn execute_in(token: &str, sel: &[Selection], store: &PreviewStore, p: &Path
             no_password |= refused;
             r
         };
+        // Looked at after the removal: the package manager may have had a snapshot taken just before it.
+        r.held = if r.freed > 0 { held::held(&pi.st.act, pi.st.installed_last, kept.as_deref()) } else { Held::No };
+        if r.held != Held::No {
+            let why = held::sentence(r.held);
+            r.message = match r.message.strip_prefix("Done.") {
+                Some(rest) => format!("{why}{rest}"),
+                None => format!("{} {why}", r.message),
+            };
+        }
         log(p, pi, &r);
+        // What was just freed no longer counts as clearable (the figure Advice and the Overview read).
+        if pi.st.tier == Tier::Leftover && !matches!(pi.st.act, Act::Journal) {
+            store.note_freed(r.freed);
+        }
         results.push(r);
     }
     Ok(results)

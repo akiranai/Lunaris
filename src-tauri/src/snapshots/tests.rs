@@ -53,6 +53,7 @@ fn configs_come_from_the_tool() {
     assert!(configs(&none).is_err());
     let denied = FakeRunner::new().reply(&["snapper"], 1, b"", b"nope");
     assert!(configs(&denied).is_err());
+    assert_eq!(configs(&crate::runner::Stuck).unwrap_err(), "The snapshot tool (snapper) did not answer in time.");
 }
 
 #[test]

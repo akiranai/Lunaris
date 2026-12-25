@@ -1,19 +1,111 @@
-// The wireless battery dialog's numbers turned into plain words and chart geometry. Pure.
+// Batteries in plain words, for every place that shows them (the Overview's tile, History, the battery dialog and
+// Drives), and the dialog's chart geometry. Pure.
 
 export const DAY = 86400;
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-export const NO_DEVICES = 'No wireless device with a battery has been seen yet. When one reports its charge, Lunaris starts a short log of it here.';
+export const NO_DEVICES = 'No connected device tells this computer its battery level right now. Many wireless devices never do; one that does is listed here by itself.';
+export const UNLISTED_HEAD = 'Connected, but it does not say';
+/** Under this percentage a battery is shown as low. */
+const LOW_PCT = 20;
+// A device without a percentage says one of these, the emptiest first.
+const WORDS = ['Critical', 'Low', 'Normal', 'High', 'Full'];
+const TILE_LINES = 3;
 export const HOW = 'Lunaris notes the level when it changes by 2 points, or every half hour, and keeps 90 days. A charge is a rise of 20 points or more. These are guesses from past readings, not measurements of what is left.';
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 const clock = (d) => `${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`;
 
-/** A row for the History page's list and the dialog's chooser. */
+// A reading (`percent`, `status`) and a row of the battery log (`level`, `charging`) are read alike.
+const pctOf = (b) => b.percent ?? b.level ?? null;
+const isCharging = (b) => b.charging ?? String(b.status ?? '').toLowerCase() === 'charging';
+
+/** The name shown: the computer's own battery is called what it is. */
+export function batteryName(b) {
+  if (b.kind !== 'computer') return b.label;
+  return b.label === 'Battery' ? 'This computer' : `This computer (${b.label})`;
+}
+
+/** "67%", or the word a device gives instead ("Normal"). */
+export function plainLevel(b) {
+  const p = pctOf(b);
+  return p != null ? `${p}%` : b.level_word ?? 'level unknown';
+}
+
+/** The same, saying also when it is charging. */
+export const levelText = (b) => `${plainLevel(b)}${isCharging(b) ? ' · charging' : ''}`;
+
+export function isLow(b) {
+  const p = pctOf(b);
+  return p != null ? p < LOW_PCT : b.level_word === 'Low' || b.level_word === 'Critical';
+}
+
+/** The charging words for a battery; '' when the state is not known. */
+export function batteryState(status) {
+  if (status === 'Charging') return 'Charging';
+  if (status === 'Full') return 'Full';
+  if (status == null || status === '' || status === 'Unknown') return '';
+  return 'Not charging';
+}
+
+/**
+ * What needs attention first: the computer itself, then the lowest percentage, then the devices with only a word,
+ * then those that say nothing, and last the ones that are gone. A new list.
+ */
+export function sortBatteries(list) {
+  const rank = (b) => {
+    const p = pctOf(b);
+    const group = b.kind === 'computer' ? 0 : b.present === false ? 4 : p != null ? 1 : b.level_word ? 2 : 3;
+    return [group, p ?? WORDS.indexOf(b.level_word)];
+  };
+  return list
+    .map((b) => ({ b, r: rank(b) }))
+    .sort((x, y) => x.r[0] - y.r[0] || x.r[1] - y.r[1] || x.b.label.localeCompare(y.b.label))
+    .map((x) => x.b);
+}
+
+// "HyperX Cloud III S Wireless" is "HyperX Cloud III S" where there is little room.
+const shortName = (label) => label.replace(/\bwireless\b/gi, '').replace(/\s+/g, ' ').trim() || label;
+
+/** The tile's last, quiet line as `{ name, text }` (the name may be cut to fit), or null when there is none. */
+function lastLine(more, silent) {
+  if (more > 0) return { name: '', text: `and ${more + silent.length} more${silent.length ? `, ${silent.length} with no level` : ''}` };
+  if (silent.length === 1) return { name: shortName(silent[0].label), text: ': no level' };
+  return silent.length ? { name: '', text: `${silent.length} more do not say their level` } : null;
+}
+
+/**
+ * The Overview's tile: at most three devices, and one last line for the rest and for the ones that are connected
+ * but do not say their level (`silent`, the rows of `battery_unlisted`). One device alone gets its short name.
+ */
+export function tileModel(batteries, silent) {
+  const list = sortBatteries(batteries ?? []);
+  const one = list.length === 1;
+  return {
+    cap: !one ? 'Device batteries' : list[0].kind === 'computer' ? 'Battery' : 'Device battery',
+    lines: list.slice(0, TILE_LINES).map((b) => ({ name: one && b.kind !== 'computer' ? b.model ?? b.label : batteryName(b), title: batteryName(b), text: levelText(b), percent: pctOf(b), low: isLow(b) })),
+    last: lastLine(list.length - TILE_LINES, silent ?? []),
+  };
+}
+
+/** Why there is no chart for this device, or null when there is one. */
+export function noChartText(row) {
+  if (row.chart) return null;
+  if (row.kind === 'computer' || row.kind === 'ups') return 'Lunaris keeps a charge history only for wireless devices, so there is no chart for this one.';
+  if (row.level_word) return 'It only gives a rough word instead of a percentage, so there is no chart.';
+  return 'There are no readings to draw yet.';
+}
+
+/** The device the dialog shows: the wanted one, else the first of a sorted list that is here and has a chart. */
+export function pickDevice(rows, wanted) {
+  const pick = rows.find((r) => r.key === wanted) ?? rows.find((r) => r.present && r.chart) ?? rows.find((r) => r.present) ?? rows[0];
+  return pick?.key ?? null;
+}
+
+/** One device in a line of its own. */
 export function deviceLine(row) {
-  const lvl = row.level == null ? 'level unknown' : `${row.level}%${row.charging ? ' · charging' : ''}`;
-  return `${row.label}: ${lvl}${row.present ? '' : ' · not seen lately'}`;
+  return `${batteryName(row)}: ${levelText(row)}${row.present ? '' : ' · not seen lately'}`;
 }
 
 /** The sentence about days per charge. */
@@ -37,7 +129,7 @@ export function projectionText(h, nowS) {
   let when;
   if (left <= 3600) when = 'about now';
   else if (left < 12 * 3600) when = `in about ${plural(Math.round(left / 3600), 'hour', 'hours')}`;
-  else if (left < 2 * DAY) when = `in about a day, around ${clock(new Date(p.t_low_s * 1000))}`;
+  else if (left < 2 * DAY) when = `in about a day, around ${DAYS[new Date(p.t_low_s * 1000).getDay()]} ${clock(new Date(p.t_low_s * 1000))}`;
   else {
     const d = new Date(p.t_low_s * 1000);
     when = `in about ${plural(Math.round(left / DAY), 'day', 'days')}, around ${DAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]}`;

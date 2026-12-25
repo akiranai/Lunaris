@@ -197,7 +197,7 @@ pub fn next(state: State, ev: Event) -> Option<State> {
 
 /// Who a partition is. Captured when the owner chooses it and checked against fresh data at every later step.
 /// Holds no serial number: `drive_key` is a salted hash of it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
     pub uuid: String,
     pub size_bytes: u64,
@@ -205,8 +205,27 @@ pub struct Identity {
     pub part_number: u32,
     pub part_offset: u64,
     pub fs_type: String,
-    /// The drive reported no serial number: its key rests on the model alone (UUID, size and position still count).
+    /// The drive reported no serial number, or one that is no more than a maker's filler (its key rests on that or on
+    /// the model; UUID, size and position still count).
     pub weak_serial: bool,
+    /// A salted hash of the partition's own id in the drive's partition table, which stays when the partition is
+    /// formatted. Empty when there is none, and in a job saved before it was recorded.
+    #[serde(default)]
+    pub part_key: String,
+}
+
+impl Identity {
+    /// Why the drive cannot be told from every other one once it is erased and its filesystem id is gone; `None` when
+    /// it can. Both are needed: a card reader or dock reports its own serial number for whatever is put in it.
+    pub fn lost_by_erase(&self) -> Option<&'static str> {
+        if self.weak_serial {
+            Some("This drive has no serial number of its own")
+        } else if self.part_key.is_empty() {
+            Some("This partition has no id that stays when it is formatted")
+        } else {
+            None
+        }
+    }
 }
 
 // ---- what was found on the drive ----

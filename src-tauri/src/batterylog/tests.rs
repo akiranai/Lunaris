@@ -418,7 +418,7 @@ fn the_file_is_private_bounded_and_survives_damage() {
 fn a_vanished_device_keeps_its_log_but_is_not_projected_and_too_many_devices_are_cut() {
     let now = T0 + 10 * DAY;
     let mut d = Data::default();
-    for i in 0..12 {
+    for i in 0..MAX_DEVICES as i64 + 4 {
         d.observe(now - 3 * DAY + i, &format!("dev{i}"), "x", 50, false);
     }
     d.tidy(now);
@@ -472,7 +472,7 @@ fn the_store_follows_the_sample_writes_on_a_worker_and_never_while_told_to_skip(
             volts: vec![],
             uptime_secs: 0,
         };
-        s.batteries = vec![crate::sample::battery::Battery { name: "hidpp_battery_0".into(), percent: pct, status: "Discharging".into(), is_peripheral: peripheral, model: None, maker: None, label: "Example Mouse".into() }];
+        s.batteries = vec![crate::sample::battery::Battery { name: "hidpp_battery_0".into(), percent: pct, status: "Discharging".into(), is_peripheral: peripheral, label: "Example Mouse".into(), ..Default::default() }];
         s
     };
     log.feed(&sample(T0, None, true));
@@ -529,4 +529,56 @@ fn a_log_that_has_never_seen_a_device_writes_nothing_and_the_first_point_writes_
     log.flush(T0 + 2);
     let d = load(&f, T0 + 2);
     assert!(d.salt.len() >= 16 && d.devices.len() == 1);
+}
+
+#[test]
+fn the_window_gets_every_battery_and_the_logs_of_gone_devices() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = BatteryLog::open(dir.path().join(FILE), T0);
+    let bat = |name: &str, label: &str, percent: Option<u8>, word: Option<&str>, kind: Kind| Battery { name: name.into(), label: label.into(), percent, level_word: word.map(str::to_string), kind, is_peripheral: kind != Kind::Computer, status: "Discharging".into(), ..Default::default() };
+    log.lock().observe_named(T0, "old", "Old Keyboard", 40, false);
+    log.lock().observe_named(T0 + 9000, "hidpp_battery_0", "Mouse", 50, false);
+    let now = [bat("BAT0", "Battery", Some(90), None, Kind::Computer), bat("hidpp_battery_0", "Mouse", Some(49), None, Kind::Mouse), bat("/org/bluez/hci0/dev_AA_BB_CC_0D_EE_FF", "Pad", None, Some("Normal"), Kind::Gamepad)];
+    let rows = log.rows_now(&now, T0 + 9000);
+    assert_eq!(rows.iter().map(|r| (r.label.as_str(), r.present, r.level, r.level_word.as_deref(), r.chart)).collect::<Vec<_>>(), [("Battery", true, Some(90), None, false), ("Mouse", true, Some(49), None, true), ("Pad", true, None, Some("Normal"), false), ("Old Keyboard", false, Some(40), None, true)]);
+    assert!(rows.iter().all(|r| is_opaque(&r.key)));
+    // A device that left a minute ago is not here either, although it was read within the hour.
+    let mut left = log.rows_now(&now[..1], T0 + 9060);
+    left.sort_by(|a, b| a.label.cmp(&b.label));
+    assert_eq!(left.iter().map(|r| (r.label.as_str(), r.present)).collect::<Vec<_>>(), [("Battery", true), ("Mouse", false), ("Old Keyboard", false)]);
+    let text = serde_json::to_string(&rows).unwrap();
+    assert!(!text.contains("AA_BB") && !text.contains("hidpp"), "{text}");
+    // Before the first device was ever logged, an id is still a salted one.
+    let empty = BatteryLog::open(dir.path().join("other.json"), T0);
+    let key = empty.rows_now(&now, T0)[2].key.clone();
+    assert_ne!(key, Data::default().id_for(&now[2].name));
+}
+
+#[test]
+fn a_device_from_any_source_is_logged_and_a_word_the_computer_or_its_supply_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = BatteryLog::open(dir.path().join(FILE), T0);
+    let mut s = crate::sample::Collector::new(crate::sample::testutil::fixture("sysroot-minimal"), vec![]).collect(T0 * 1000);
+    let bat = |name: &str, percent, kind: Kind| Battery { name: name.into(), label: name.into(), percent, kind, is_peripheral: !matches!(kind, Kind::Computer | Kind::Ups), ..Default::default() };
+    s.batteries = vec![bat("BAT0", Some(90), Kind::Computer), bat("ups", Some(100), Kind::Ups), bat("hidpp_battery_0", Some(67), Kind::Mouse), bat("headsetcontrol:03f0:02cc", Some(18), Kind::Headset), bat("/org/bluez/hci0/dev_AA_BB_CC_0D_EE_FF", Some(74), Kind::Headphones), bat("pad", None, Kind::Gamepad)];
+    log.feed(&s);
+    let mut levels: Vec<_> = log.rows(T0).iter().map(|r| r.level).collect();
+    levels.sort();
+    assert_eq!(levels, [Some(18), Some(67), Some(74)]);
+}
+
+#[test]
+fn the_largest_log_there_can_be_is_read_back_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join(FILE);
+    let now = T0 + 90 * DAY;
+    // The longest names and numbers the log can hold.
+    let points: Vec<Pt> = (0..MAX_POINTS as i64).map(|i| Pt(now - (MAX_POINTS as i64 - i) * 1200, 100, false)).collect();
+    let devices = (0..MAX_DEVICES).map(|i| Device { key: format!("dev-{i:012x}"), label: "\u{1f3a7}".repeat(64), points: points.clone(), last_seen: now, fired: Some((now, now)) }).collect();
+    let d = Data { devices, salt: random_salt() };
+    save(&f, &d).unwrap();
+    assert!(std::fs::metadata(&f).unwrap().len() <= MAX_FILE_BYTES);
+    let back = load(&f, now);
+    assert_eq!((back.devices.len(), back.devices.iter().map(|x| x.points.len()).sum::<usize>()), (MAX_DEVICES, MAX_DEVICES * MAX_POINTS));
+    assert_eq!(back.salt, d.salt);
 }

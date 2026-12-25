@@ -2,7 +2,7 @@ use super::card::{build_card, settle};
 use super::catalogue::{family_of, Family, FAMILIES};
 use super::facts::*;
 use super::timing::{timing, timing_line, Timing};
-use super::{DriveFacts, FindingFacts, Verdict};
+use super::{DamagedFile, DriveFacts, FindingFacts, Verdict};
 use crate::advice::fixit::Step;
 use crate::crashes::Crash;
 use crate::health::{verdict::Verdict as Health, DriveHealth};
@@ -50,6 +50,13 @@ fn the_burst_line_reads_like_the_spec() {
     let older = [(at(2, 0, 0) - 2 * 86_400) * 1_000_000, at(2, 0, 0) * 1_000_000];
     let line = timing_line(&timing(&older, at(18, 0, 0), 0), at(18, 0, 0), &off0);
     assert!(line.starts_with("two bursts since 8 Dec: 8 Dec 02:00, 02:00; quiet since 02:00"), "{line}");
+    // Last seen on another day: the end carries its date too, and so does a burst that ran past midnight.
+    let two_days_on = at(18, 0, 0) + 2 * 86_400;
+    let line = timing_line(&timing(&older, two_days_on, 0), two_days_on, &off0);
+    assert_eq!(line, "two bursts since 8 Dec: 8 Dec 02:00, 10 Dec 02:00; quiet since 10 Dec 02:00");
+    let night = [(at(0, 0, 0) - 120) * 1_000_000, at(0, 2, 0) * 1_000_000];
+    let line = timing_line(&timing(&night, two_days_on, 0), two_days_on, &off0);
+    assert_eq!(line, "one burst since 9 Dec: 9 Dec 23:58\u{2013}10 Dec 00:02; quiet since 10 Dec 00:02");
 }
 
 #[test]
@@ -113,6 +120,7 @@ fn group(source: &str, norm: &str, samples: &[&str], variants: &[(&str, u64)]) -
         times_us: Vec::new(),
         samples: samples.iter().map(|s| s.to_string()).collect(),
         variants: variants.iter().map(|(n, c)| (n.to_string(), *c)).collect(),
+        files: samples.iter().filter_map(|s| crate::logs::named_file(s)).collect(),
         part_of: None,
     }
 }
@@ -251,11 +259,94 @@ fn drive_facts_find_the_mount_and_health() {
     let card = build_card(Some(fam("fs_error")), &[], &facts, Some(Verdict::Attention), String::new());
     assert!(card.missing.iter().any(|m| m.contains("health reading")));
     // dm-N gets mounts only, and a line about its health.
-    let (d, missing) = drive_facts(&["dm-0".into()], "50 1 254:0 / /data rw - ext4 /dev/dm-0 rw\n", &[], home);
+    let (d, missing) = drive_facts_in(&["dm-0".into()], "50 1 254:0 / /data rw - ext4 /dev/dm-0 rw\n", &[], home, Path::new("/nonexistent"));
     assert_eq!(d[0].mount.as_deref(), Some("/data"));
     assert!(missing.iter().any(|m| m.contains("dm-0")));
     // Hostile names are dropped.
     assert!(drive_facts(&["/dev/../etc".into(), "sda; rm".into()], MOUNTINFO, &[], home).0.is_empty());
+}
+
+// ---- damaged files ----
+
+/// A scrub line, shaped like the ones kernel 7.4 writes (`fs/btrfs/scrub.c`), with made-up names.
+fn scrub_line(root: u64, inode: u64, path: &str) -> String {
+    format!("BTRFS warning (device dm-0): scrub: checksum error at logical 123456 on dev /dev/mapper/example-root, physical 654321 root {root} inode {inode} offset 0 length 4096 links 3 (path: {path})")
+}
+
+fn scrub_group(lines: &[String]) -> GroupDetail {
+    let v: Vec<&str> = lines.iter().map(String::as_str).collect();
+    group("kernel", "x", &v, &[("dm-0", lines.len() as u64)])
+}
+
+const BTRFS_MOUNTS: &str = "36 1 0:30 /@ / rw,relatime shared:1 - btrfs /dev/mapper/example-root rw,ssd,subvolid=256,subvol=/@\n40 36 0:30 /@home /home rw - btrfs /dev/mapper/example-root rw,subvolid=257,subvol=/@home\n41 36 0:30 /@/srv /mnt/part rw - btrfs /dev/mapper/example-root rw,subvolid=256,subvol=/@\n";
+
+fn block_dir() -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    put(d.path(), "dm-0/dm/name", "example-root\n");
+    d
+}
+
+#[test]
+fn a_damaged_file_is_named_once_however_many_snapshots_hold_it() {
+    let block = block_dir();
+    let home = Path::new("/home/maren");
+    // One file with two names (hard links) seen through the live system and three snapshots, and one in the home folder.
+    let hash = "3d/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.file";
+    let mut lines = Vec::new();
+    for root in [1318, 1317, 256, 1316] {
+        lines.push(scrub_line(root, 42, &format!("var/lib/example/objects/{hash}")));
+        lines.push(scrub_line(root, 42, "var/lib/example/runtime/libexample.so"));
+    }
+    lines.push(scrub_line(257, 42, "maren/Documents/tax.pdf"));
+    let f = damaged_files(&[scrub_group(&lines)], BTRFS_MOUNTS, home, block.path());
+    assert_eq!(
+        f,
+        vec![
+            DamagedFile { name: "/var/lib/example/runtime/libexample.so".into(), other_names: 1, in_use: Some(true) },
+            DamagedFile { name: "~/Documents/tax.pdf".into(), other_names: 0, in_use: Some(true) },
+        ]
+    );
+    // Only in snapshots: the name as the log gives it, and that it is not in use.
+    let f = damaged_files(&[scrub_group(&[scrub_line(1318, 9, "etc/example.conf"), scrub_line(1317, 9, "etc/example.conf")])], BTRFS_MOUNTS, home, block.path());
+    assert_eq!(f, vec![DamagedFile { name: "etc/example.conf".into(), other_names: 0, in_use: Some(false) }]);
+    // Mounts that could not be read: nothing is claimed about where it is.
+    let f = damaged_files(&[scrub_group(&[scrub_line(256, 9, "etc/example.conf")])], "", home, block.path());
+    assert_eq!(f, vec![DamagedFile { name: "etc/example.conf".into(), other_names: 0, in_use: None }]);
+    assert!(damaged_files(&[group("kernel", "x", &["BTRFS error (device dm-0): bad tree block start"], &[])], BTRFS_MOUNTS, home, block.path()).is_empty());
+}
+
+#[test]
+fn the_card_names_the_damaged_files_says_at_least_and_what_to_do() {
+    let block = block_dir();
+    let src = FactSources { usb_root: "/nonexistent".into(), mountinfo: BTRFS_MOUNTS.into(), drives: vec![], crashes: vec![], failed: vec![], home: "/home/maren".into(), block_root: block.path().into() };
+    let card_of = |lines: &[String]| {
+        let facts = src.facts_for(fam("fs_error"), &[scrub_group(lines)]);
+        build_card(Some(fam("fs_error")), &[], &facts, Some(Verdict::Attention), String::new())
+    };
+    let c = card_of(&[scrub_line(256, 42, "var/lib/example/a.so"), scrub_line(1318, 7, "etc/old.conf")]);
+    let text = c.facts.join("\n");
+    assert!(text.contains("at least 2 damaged files"), "{text}");
+    assert!(text.contains("Damaged file: /var/lib/example/a.so."), "{text}");
+    assert!(text.contains("etc/old.conf") && text.contains("snapshot"), "{text}");
+    assert!(c.steps.iter().any(|s| s.label.contains("reinstall") && s.label.contains("backup")), "{:?}", c.steps);
+    // At most five are named, with the number of all.
+    let many: Vec<String> = (0..8).map(|i| scrub_line(256, 100 + i, &format!("srv/file-{i}.bin"))).collect();
+    let c = card_of(&many);
+    let named: Vec<&String> = c.facts.iter().filter(|l| l.starts_with("Damaged file: ")).collect();
+    // Newest first, as the log is read.
+    assert_eq!(named.len(), 5);
+    assert!(named[0].contains("srv/file-0.bin") && named[4].contains("srv/file-4.bin"), "{named:?}");
+    assert!(c.facts.iter().any(|l| l.contains("at least 8 damaged files") && l.contains("five")), "{:?}", c.facts);
+    // A very long name keeps its end, where the file's own name is.
+    let long = format!("var/{}/end-of-name.bin", "x".repeat(400));
+    let c = card_of(&[scrub_line(256, 1, &long)]);
+    let l = c.facts.iter().find(|l| l.starts_with("Damaged file: ")).unwrap();
+    assert!(l.chars().count() < 220 && l.contains("end-of-name.bin"), "{l}");
+    assert!(c.facts.iter().any(|l| l.contains("at least 1 damaged file.")), "{:?}", c.facts);
+    // No file named: no such lines, and no advice about files.
+    let facts = src.facts_for(fam("fs_error"), &[group("kernel", "x", &["EXT4-fs (sda1): Remounting filesystem read-only"], &[])]);
+    let c = build_card(Some(fam("fs_error")), &[], &facts, Some(Verdict::Attention), String::new());
+    assert!(!c.facts.iter().any(|l| l.contains("amaged file")) && !c.steps.iter().any(|s| s.label.contains("reinstall")));
 }
 
 #[test]
@@ -277,6 +368,32 @@ fn encrypted_raid_and_virtual_drives_are_named_without_a_health_reading_they_lac
         let card = build_card(Some(fam("disk_io")), &detail, &FindingFacts { drives: d, missing, ..Default::default() }, Some(Verdict::Attention), String::new());
         assert!(card.facts.iter().all(|l| !l.contains("health reads as")), "{:?}", card.facts);
     }
+}
+
+#[test]
+fn an_encrypted_volume_is_followed_to_the_one_drive_it_sits_on() {
+    let d = tempfile::tempdir().unwrap();
+    put(d.path(), "nvme0n1/nvme0n1p2/partition", "2\n");
+    put(d.path(), "dm-0/slaves/nvme0n1p2/x", "");
+    let home = Path::new("/home/maren");
+    let counted = DriveHealth { own: Some((Health::Healthy, "r".into())), ..drive("/dev/nvme0n1", Health::Watch) };
+    let (f, missing) = drive_facts_in(&["dm-0".into()], "50 1 0:30 / / rw - btrfs /dev/dm-0 rw\n", &[counted], home, d.path());
+    // The word is the one on the Drives page; the drive itself is not called a failing one because files on it are damaged.
+    assert_eq!((f[0].health_word.as_deref(), f[0].health_ok), (Some("keep an eye on it"), Some(true)));
+    assert!(missing.is_empty(), "{missing:?}");
+    // A drive that is only known by its counters has no reading; "it did not report enough" would be untrue.
+    let plain = DriveHealth { plain: true, own: Some((Health::Unknown, "r".into())), ..drive("/dev/nvme0n1", Health::Watch) };
+    let (f, missing) = drive_facts_in(&["dm-0".into()], "50 1 0:30 / / rw - btrfs /dev/dm-0 rw\n", &[plain], home, d.path());
+    assert_eq!((f[0].health_ok, missing), (None, vec!["Lunaris has no health reading for /dev/nvme0n1.".to_string()]));
+    // A card without a device may be this very drive: then there may well be a reading, only not one to point at.
+    let (_, missing) = drive_facts_in(&["dm-0".into()], "50 1 0:30 / / rw - btrfs /dev/dm-0 rw\n", &[drive("", Health::Healthy)], home, d.path());
+    assert_eq!(missing, vec!["Lunaris cannot tell which of the listed drives /dev/nvme0n1 is, so it has no health reading for it.".to_string()]);
+    // Over two drives it is not known which one the line means.
+    put(d.path(), "sda/size", "1\n");
+    put(d.path(), "dm-0/slaves/sda/x", "");
+    let (f, missing) = drive_facts_in(&["dm-0".into()], "", &[drive("/dev/nvme0n1", Health::Healthy)], home, d.path());
+    assert_eq!(f[0].health_ok, None);
+    assert!(missing.iter().any(|m| m.contains("cannot tell which drive")), "{missing:?}");
 }
 
 // ---- verdict rules ----
@@ -367,8 +484,8 @@ fn program_facts_accept_only_clean_names() {
     assert_eq!(program_facts(&[seg], &[], &[]).0, vec!["example-app".to_string()]);
 
     let failed = vec![
-        FailedUnit { name: "other.service".into(), scope: "system".into(), description: "Other".into() },
-        FailedUnit { name: "example-sync.service".into(), scope: "user".into(), description: "Example Sync".into() },
+        FailedUnit { name: "other.service".into(), scope: "system".into(), description: "Other".into(), past: None },
+        FailedUnit { name: "example-sync.service".into(), scope: "user".into(), description: "Example Sync".into(), past: None },
     ];
     let line = group("systemd", "x", &["example-sync.service: Failed with result 'exit-code'."], &[]);
     assert_eq!(program_facts(&[line], &[], &failed).2, vec![("example-sync.service".to_string(), true)]);
@@ -381,8 +498,8 @@ fn program_facts_accept_only_clean_names() {
 #[test]
 fn the_findings_own_service_comes_first() {
     let failed = vec![
-        FailedUnit { name: "other.service".into(), scope: "system".into(), description: "Other".into() },
-        FailedUnit { name: "example-sync.service".into(), scope: "user".into(), description: "Example Sync".into() },
+        FailedUnit { name: "other.service".into(), scope: "system".into(), description: "Other".into(), past: None },
+        FailedUnit { name: "example-sync.service".into(), scope: "user".into(), description: "Example Sync".into(), past: None },
     ];
     let src = FactSources { usb_root: "/nonexistent".into(), mountinfo: String::new(), drives: vec![], crashes: vec![], failed, home: "/home/maren".into(), block_root: "/nonexistent".into() };
     let g = group("systemd", "x", &["example-sync.service: Failed with result 'exit-code'."], &[]);

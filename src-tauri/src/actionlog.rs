@@ -18,6 +18,11 @@ pub struct ActionEntry {
     pub message: String,
 }
 
+/// How a move to the trash tells its size. It frees nothing yet, so `freed_bytes` stays 0 and the size goes in words.
+pub fn moved_text(size: u64) -> String {
+    format!("{} moved. No space is freed until the trash is emptied.", crate::size::bytes(size))
+}
+
 /// The `action` of a line written when an alert fires (the History page marks them on its time axis).
 pub const ALERT_ACTION: &str = "alert";
 

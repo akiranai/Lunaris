@@ -150,7 +150,7 @@ pub fn gaps(points: &[Point], step_s: i64) -> Vec<Gap> {
 }
 
 /// The readings of one sample, in `Metric` order. Missing or odd values are absent.
-fn values(s: &Sample) -> [Option<f32>; METRICS] {
+pub(crate) fn values(s: &Sample) -> [Option<f32>; METRICS] {
     let pct = |used: u64, total: u64| (total > 0).then(|| used as f32 * 100.0 / total as f32);
     let gpu = s.gpus.iter().find(|g| g.kind == crate::sample::gpu::GpuKind::Discrete).or_else(|| s.gpus.first());
     let hottest_drive = s.drives.iter().filter_map(|d| d.temp_c).reduce(f32::max);
@@ -163,7 +163,7 @@ fn values(s: &Sample) -> [Option<f32>; METRICS] {
     v[Metric::GpuPower.index()] = gpu.and_then(|g| g.watts);
     v[Metric::MemUsed.index()] = pct(s.mem.used_kb, s.mem.total_kb);
     v[Metric::SwapUsed.index()] = pct(s.mem.swap_used_kb, s.mem.swap_total_kb);
-    v[Metric::MainDriveUsed.index()] = main.and_then(|d| pct(d.used_bytes, d.total_bytes));
+    v[Metric::MainDriveUsed.index()] = main.and_then(|d| d.used_pct()).map(|p| p as f32);
     v[Metric::DriveTemp.index()] = hottest_drive;
     v[Metric::NetDown.index()] = Some(s.net.rx_bps as f32);
     v[Metric::NetUp.index()] = Some(s.net.tx_bps as f32);
@@ -634,10 +634,30 @@ pub fn marks_since(paths: &crate::paths::Paths, since_s: i64) -> Vec<Mark> {
 /// How many alert lines `marks_since` keeps at most; a count that reaches it may be larger.
 pub const MARKS_CAP: usize = 200;
 
-/// The weekly card: the week's points, the alert lines of the action log, the main drive's size.
-pub fn week_summary(h: &History, paths: &crate::paths::Paths, main_total_bytes: Option<u64>, now_s: i64) -> summary::WeekSummary {
+/// When Lunaris began to count free space as `df` does. Going back to an older version and updating again gives two
+/// times; what was noted between them can be either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Since {
+    pub first: i64,
+    pub last: i64,
+}
+
+/// The week's points with the main drive's percentage counted one way. Up to `since` Lunaris counted what the file
+/// system keeps back as free; those readings are brought over to the present way, so that a change across the switch is
+/// a real one. The slot the switch fell into holds both ways and is left out; without a drive to go by, all of them are.
+pub fn one_rule(mut points: Vec<Point>, since: Since, main: Option<&crate::sample::disks::Drive>) -> Vec<Point> {
+    let scale = main.filter(|d| d.usable_bytes() > 0).map(|d| (d.total_bytes as f64 / d.usable_bytes() as f64) as f32);
+    for p in points.iter_mut().filter(|p| p.t_s < since.last) {
+        let v = &mut p.v[Metric::MainDriveUsed.index()];
+        *v = scale.filter(|_| p.t_s + WEEK_STEP <= since.first).and_then(|k| v.map(|(avg, high)| ((avg * k).min(100.0), (high * k).min(100.0))));
+    }
+    points
+}
+
+/// The weekly card: the week's points, the alert lines of the action log, the main drive (`since`: see `one_rule`).
+pub fn week_summary(h: &History, paths: &crate::paths::Paths, main: Option<&crate::sample::disks::Drive>, since: Since, now_s: i64) -> summary::WeekSummary {
     let alerts = marks_since(paths, now_s - WEEK_SECS).len();
-    summary::week_summary(&h.range(Span::Week), main_total_bytes, alerts as u32, alerts >= MARKS_CAP)
+    summary::week_summary(&one_rule(h.range(Span::Week), since, main), main.map(|d| d.usable_bytes()), alerts as u32, alerts >= MARKS_CAP)
 }
 
 /// How long a weekly card is kept before it is made again.
@@ -1149,11 +1169,43 @@ mod tests {
         let pts: Vec<Point> = (0..300).map(|i| Point { t_s: now - 3 * DAY_SECS + i * WEEK_STEP, v: [None; METRICS] }).collect();
         ring::save(&d.path().join(ring::WEEK_FILE), &pts).unwrap();
         let h = open(&d, now);
-        let w = week_summary(&h, &paths, Some(1000), now);
+        let w = week_summary(&h, &paths, None, Since::default(), now);
         assert!(w.ready);
         assert_eq!((w.alerts, w.alerts_capped), (2, false));
-        let w = week_summary(&open(&tempfile::tempdir().unwrap(), now), &paths, None, now);
+        let w = week_summary(&open(&tempfile::tempdir().unwrap(), now), &paths, None, Since::default(), now);
         assert!(!w.ready);
+    }
+
+    #[test]
+    fn readings_from_before_the_free_space_counted_as_df_does_are_brought_over() {
+        // An ext4 drive of 1000 units that keeps 50 back. 500 used was "50 %" and is 52.6 % now; nothing was written.
+        let main = crate::sample::disks::Drive { mount: "/".into(), device: "sda1".into(), fs: "ext4".into(), total_bytes: 1000, used_bytes: 500, avail_bytes: 450, model: None, temp_c: None, disk: None, disks: vec![] };
+        let since = 200 * WEEK_STEP + 120;
+        let pts: Vec<Point> = (0..400).map(|i| {
+            let mut v = [None; METRICS];
+            let used = match i { 0..200 => 50.0, 200 => 51.0, _ => 500.0 * 100.0 / 950.0 };
+            v[Metric::MainDriveUsed.index()] = Some((used, used));
+            v[Metric::CpuLoad.index()] = Some((1.0, 1.0));
+            Point { t_s: i * WEEK_STEP, v }
+        }).collect();
+        let raw = summary::week_summary(&pts, Some(950), 0, false);
+        assert!(raw.free_change_pct.unwrap() < -2.0, "left alone, the week would claim that space was lost");
+        let once = |t| Since { first: t, last: t };
+        let fixed = one_rule(pts.clone(), once(since), Some(&main));
+        let w = summary::week_summary(&fixed, Some(950), 0, false);
+        assert!(w.free_change_pct.unwrap().abs() < 0.001 && w.free_change_bytes == Some(0), "{w:?}");
+        assert_eq!(fixed[200].v[Metric::MainDriveUsed.index()], None, "the slot that holds both");
+        assert_eq!((fixed[200].v[Metric::CpuLoad.index()], &fixed[201]), (Some((1.0, 1.0)), &pts[201]), "nothing else is touched");
+        // No drive to go by: the old ones are left out, not guessed.
+        let without = one_rule(pts.clone(), once(since), None);
+        assert!(without[..201].iter().all(|p| p.v[Metric::MainDriveUsed.index()].is_none()) && without[201] == pts[201]);
+        // Before any switch was noted nothing changes.
+        assert_eq!(one_rule(pts.clone(), once(0), Some(&main)), pts);
+        // The old version ran again after that, until slot 300: what lies between can be either way and is left out.
+        let twice = one_rule(pts.clone(), Since { first: since, last: 300 * WEEK_STEP }, Some(&main));
+        let used = |p: &Point| p.v[Metric::MainDriveUsed.index()];
+        assert_eq!(twice[..200], fixed[..200], "the old readings are brought over once");
+        assert!(twice[200..300].iter().all(|p| used(p).is_none()) && twice[300..] == pts[300..]);
     }
 
 }

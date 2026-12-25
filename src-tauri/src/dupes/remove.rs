@@ -7,7 +7,7 @@ use super::find::{hash_file, Copy, Hashed};
 use super::{DupeStore, Group};
 use crate::actionlog::{self, ActionEntry};
 use crate::paths::Paths;
-use crate::scan::{Entry, NodeKind};
+use crate::scan::{is_in_trash, Entry, NodeKind};
 use crate::trashcan::{self, Env, Tree, Trasher};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -21,12 +21,20 @@ const MAX_FILES: usize = 2000;
 
 pub const EXPIRED: &str = "That request has expired. Tick the files again.";
 pub const KEEP_ONE: &str = "Every copy in a group was ticked. Lunaris always keeps one, so nothing was changed.";
+pub const KEEP_NOT_TRASH: &str = "The only copy left would be one that is in the trash, so nothing was changed.";
 
 pub struct Pending {
     token: String,
     paths: Vec<PathBuf>,
     gen: u64,
     at: Instant,
+}
+
+#[cfg(test)]
+impl Pending {
+    pub fn for_test(token: &str, paths: Vec<PathBuf>) -> Pending {
+        Pending { token: token.into(), paths, gen: 0, at: Instant::now() }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -97,6 +105,7 @@ impl Tree for DupTree<'_> {
             mtime_s: c.mtime_s,
             protected: crate::scan::is_protected(&c.path, self.protected),
             holds_protected: false,
+            models: crate::scan::models::is_model_file(&c.path, c.size),
             unreadable: false,
             snapshot_stub: false,
             bucket_count: 0,
@@ -139,6 +148,7 @@ impl DupeStore {
             return Err("That is too many files at once. Tick fewer.".into());
         }
         let tree = DupTree { store: self, scan, protected: &env.protected };
+        let trashes = env.trashes();
         let (paths, files, groups, gen) = {
             let g = self.state();
             if g.state != super::State::Done {
@@ -162,9 +172,14 @@ impl DupeStore {
                 files.push(PreviewFile { path: crate::paths::tilde(&p, &env.home), size: c.size, frees: if shared { 0 } else { c.size }, shared });
                 paths.push(p);
             }
+            let ticked: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
             for (id, n) in &per_group {
                 if g.groups.get(id).is_none_or(|grp| *n >= grp.copies.len()) {
                     return Err(KEEP_ONE.into());
+                }
+                // A copy in the trash is on its way out: it cannot be the one that stays.
+                if g.groups.get(id).is_none_or(|grp| !grp.copies.iter().any(|c| !ticked.contains(c.path.as_path()) && !is_in_trash(&c.path, &trashes))) {
+                    return Err(KEEP_NOT_TRASH.into());
                 }
             }
             (paths, files, per_group.len() as u32, g.gen)
@@ -200,6 +215,7 @@ impl DupeStore {
             (p.paths, groups)
         };
         let tree = DupTree { store: self, scan, protected: &env.protected };
+        let trashes = env.trashes();
         let want: HashSet<&Path> = selected.iter().map(PathBuf::as_path).collect();
         let (mut moved, mut freed) = (0u32, 0u64);
         let mut shared: Vec<String> = Vec::new();
@@ -212,8 +228,8 @@ impl DupeStore {
         };
         for grp in &groups {
             let mine: Vec<&Copy> = grp.copies.iter().filter(|c| want.contains(c.path.as_path())).collect();
-            // A copy that stays must still be there with the same content: otherwise nothing of this group goes.
-            let keeper = grp.copies.iter().filter(|c| !want.contains(c.path.as_path())).any(|c| still_identical(c, grp).is_ok());
+            // A copy that stays must still be there with the same content, and not in the trash: otherwise nothing of this group goes.
+            let keeper = grp.copies.iter().filter(|c| !want.contains(c.path.as_path()) && !is_in_trash(&c.path, &trashes)).any(|c| still_identical(c, grp).is_ok());
             for c in mine {
                 if !keeper {
                     log_trouble |= skip(&c.path, "no other copy with the same content is left to keep".into(), &mut skipped);

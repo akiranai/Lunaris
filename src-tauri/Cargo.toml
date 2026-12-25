@@ -39,8 +39,17 @@ webkit2gtk = "3.1"
 
 [dev-dependencies]
 tempfile = "3"
+# Only for the tray test's stand-in bar (the same version ksni already uses).
+zbus = { version = "5", default-features = false, features = ["tokio", "blocking-api"] }
 
 [profile.release]
 opt-level = 3
 lto = true
 strip = true
+
+# The scrubber tries many patterns on every line, and its tests try 200,000 lines: the pattern matcher is built fast there too.
+[profile.dev.package]
+regex-automata.opt-level = 3
+regex-syntax.opt-level = 3
+aho-corasick.opt-level = 3
+memchr.opt-level = 3

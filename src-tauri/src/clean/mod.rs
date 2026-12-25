@@ -8,11 +8,15 @@ mod catalog;
 mod exec;
 mod games;
 pub mod guard;
+mod held;
+mod orphans;
 mod parse;
 mod store;
 
 pub use catalog::{busy_name, catalog, protected_list, CatalogEntry, Method, Tier};
 pub use exec::{describe, execute, execute_in, Described};
+pub use held::{known as known_snapshots, Held, Known as KnownSnapshots};
+pub use orphans::Kept;
 pub use store::PreviewStore;
 
 use crate::config::Config;
@@ -43,7 +47,13 @@ pub struct ItemPreview {
     pub upper_bound: bool,
     /// The size is a floor: at least this much goes (the trash of every drive is emptied).
     pub at_least: bool,
+    /// It goes to the trash: no space comes back before that is emptied.
+    pub to_trash: bool,
+    /// Whether snapshots still hold what goes, so that no space comes back yet.
+    pub held: Held,
     pub details: Vec<Detail>,
+    /// Packages of the list that stay, each with the reason (the package row only).
+    pub kept: Vec<Kept>,
     /// The exact commands the item runs, as shown to the owner.
     pub commands: Vec<String>,
     /// Password prompts this item causes when everything in it is ticked.
@@ -61,7 +71,7 @@ pub struct Preview {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Selection {
     pub id: String,
-    /// Package names unticked in the "Packages nothing needs" list.
+    /// Package names unticked in the "Packages nothing needs any more" list.
     #[serde(default)]
     pub exclude: Vec<String>,
 }
@@ -71,7 +81,11 @@ pub struct ItemResult {
     pub id: String,
     pub ok: bool,
     pub skipped: bool,
+    /// What was removed for good. The space is back only when `held` says so.
     pub freed: u64,
+    pub held: Held,
+    /// What went to the trash: nothing is free before that is emptied.
+    pub trashed: u64,
     pub message: String,
 }
 
@@ -97,6 +111,56 @@ fn trash_dir(p: &Paths) -> PathBuf {
 
 pub(crate) fn trash_size(dir: &Path) -> u64 {
     guard::measure(&dir.join("files")).total.saturating_add(guard::measure(&dir.join("info")).total)
+}
+
+/// Where a trash folder really is. `Ok(None)`: it is not there, or this person may not go there (nor may the trash
+/// tool, which runs as the same person). `Err`: it is there, but where it leads cannot be found out.
+fn real_place(dir: &Path) -> Result<Option<PathBuf>, ()> {
+    use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory | PermissionDenied) => Ok(None),
+        Err(_) => Err(()),
+        Ok(_) => std::fs::canonicalize(dir).map(Some).map_err(|_| ()),
+    }
+}
+
+/// The drives a trash may be emptied on without Lunaris having looked, as one sentence (empty when there are none).
+fn far_sentence(far: &[PathBuf]) -> String {
+    let mut v: Vec<String> = far.iter().take(3).map(|p| p.to_string_lossy().into_owned()).collect();
+    if far.len() > 3 {
+        v.push(format!("{} more", far.len() - 3));
+    }
+    let Some(last) = v.pop() else { return String::new() };
+    let names = if v.is_empty() { last } else { format!("{} and {last}", v.join(", ")) };
+    format!(" Lunaris does not look into {names}, where a trash may be emptied too, with any AI model files in it.")
+}
+
+/// Why the trash may not be emptied: the tools empty every trash at once and leave nothing out, so one AI model file in
+/// any of them keeps them all.
+fn trash_stays(at: &store::TrashPlaces) -> Option<&'static str> {
+    use crate::scan::models::{models_in, Models};
+    if at.unread {
+        return Some("Lunaris could not read the list of drives, so it cannot tell what else would be emptied. You can empty the trash in your file manager.");
+    }
+    let (mut seen, mut real): (Vec<Models>, Vec<PathBuf>) = (Vec::new(), Vec::new());
+    for d in at.look.iter().flat_map(|d| [d.clone(), d.join("files")]) {
+        match real_place(&d) {
+            Ok(Some(r)) if real.iter().any(|done| r.starts_with(done)) => {}
+            Ok(Some(r)) => {
+                seen.push(models_in(&r));
+                real.push(r);
+            }
+            Ok(None) => {}
+            Err(()) => seen.push(Models::CannotTell),
+        }
+    }
+    if seen.contains(&Models::Some) {
+        Some("The trash holds AI model files, so Lunaris will not empty it. Take them out first, or empty it in your file manager.")
+    } else if seen.contains(&Models::CannotTell) {
+        Some("Lunaris could not look at everything in the trash, so it cannot tell whether AI model files are in there. You can empty it in your file manager.")
+    } else {
+        None
+    }
 }
 
 /// The trash tool this system has: `gio` first, else `trash-empty`.
@@ -143,7 +207,10 @@ fn base_item(e: &CatalogEntry) -> ItemPreview {
         size: None,
         upper_bound: false,
         at_least: false,
+        to_trash: false,
+        held: Held::No,
         details: vec![],
+        kept: vec![],
         commands: vec![],
         prompts: 0,
         disabled_reason: None,
@@ -172,21 +239,24 @@ fn missing_tool(method: &Method, have: &dyn Fn(&str) -> bool) -> Option<&'static
     }
 }
 
-/// `have` says whether a program exists at an absolute path (the real file system in the app).
-/// Measures everything and returns the rows plus what `execute` may later act on.
-pub(crate) fn build_with(p: &Paths, cfg: &Config, runner: &dyn Runner, running: &[String], lock: &Path, have: &dyn Fn(&str) -> bool) -> (Vec<ItemPreview>, Vec<Stored>) {
-    build_inner(p, cfg, runner, running, lock, have, false)
+/// How much to look at.
+#[derive(Clone, Copy)]
+enum Look<'a> {
+    /// Just the rows of the Leftover tier (the hourly "worth a look" number needs nothing else, and the
+    /// optional caches can be big).
+    Leftovers,
+    Everything(&'a store::Hooks),
 }
 
-/// `leftovers_only`: measure just the rows of the Leftover tier (the hourly
-/// "worth a look" number needs nothing else, and the optional caches can be big).
-fn build_inner(p: &Paths, cfg: &Config, runner: &dyn Runner, running: &[String], lock: &Path, have: &dyn Fn(&str) -> bool, leftovers_only: bool) -> (Vec<ItemPreview>, Vec<Stored>) {
+/// `have` says whether a program exists at an absolute path (the real file system in the app).
+/// Measures and returns the rows plus what `execute` may later act on.
+fn build(p: &Paths, cfg: &Config, runner: &dyn Runner, running: &[String], lock: &Path, have: &dyn Fn(&str) -> bool, look: Look) -> (Vec<ItemPreview>, Vec<Stored>) {
     let prot = protected_list(p, cfg);
     let locked = lock.exists();
     let mut items = Vec::new();
     let mut stored = Vec::new();
     for e in catalog(p, cfg) {
-        if leftovers_only && e.tier != Tier::Leftover {
+        if matches!(look, Look::Leftovers) && e.tier != Tier::Leftover {
             continue;
         }
         let mut it = base_item(&e);
@@ -194,7 +264,19 @@ fn build_inner(p: &Paths, cfg: &Config, runner: &dyn Runner, running: &[String],
         let busy = e.busy_if_running.iter().find(|n| running.iter().any(|r| r == **n)).map(|_| format!("Close {} first.", busy_name(e.id)));
         match &e.method {
             Method::RemoveContents { roots } => {
-                let good: Vec<PathBuf> = roots.iter().filter(|r| guard::check_root(r, &base_for(p, r), &prot).is_ok()).cloned().collect();
+                // A folder that holds an AI model file is shown with the reason, and the row cannot be ticked.
+                let mut models = None;
+                let good: Vec<PathBuf> = roots
+                    .iter()
+                    .filter(|r| match guard::check_root(r, &base_for(p, r), &prot) {
+                        Err(e @ guard::GuardError::HoldsModels) => {
+                            models = Some(e.plain().to_string());
+                            true
+                        }
+                        other => other.is_ok(),
+                    })
+                    .cloned()
+                    .collect();
                 if good.is_empty() {
                     continue;
                 }
@@ -206,21 +288,31 @@ fn build_inner(p: &Paths, cfg: &Config, runner: &dyn Runner, running: &[String],
                 }
                 it.size = Some(total);
                 it.details = details_from(p, kids);
-                it.disabled_reason = busy;
+                it.disabled_reason = models.or(busy);
                 st.act = Act::Contents { roots: good };
             }
             Method::EmptyTrash => {
+                let Look::Everything(hooks) = look else { continue };
                 let dir = trash_dir(p);
                 let Some(argv) = trash_argv(runner).filter(|_| dir.is_dir()) else { continue };
                 it.size = Some(trash_size(&dir));
                 it.at_least = true;
                 it.details = details_from(p, guard::measure(&dir.join("files")).children);
                 it.commands = vec![join(&argv)];
+                let places = (hooks.trashes)(p);
+                it.explain.push_str(&far_sentence(&places.far));
+                it.disabled_reason = trash_stays(&places).map(String::from);
                 st.act = Act::Trash { argv, dir };
             }
             Method::PaccacheOld => {
                 let a = run_text(runner, &["paccache", "-dk2"]).and_then(|(_, t)| parse::dry_run(&t));
                 let b = run_text(runner, &["paccache", "-duk0"]).and_then(|(_, t)| parse::dry_run(&t));
+                // The first list also has old versions of programs that are gone, and the second has every version of those.
+                let both = match (a, b) {
+                    (Some(a), Some(b)) if a.count > 0 && b.count > 0 => run_text(runner, &["paccache", "-duk2"]).and_then(|(_, t)| parse::dry_run(&t)),
+                    _ => Some(parse::DryRun { count: 0, saved: 0 }),
+                };
+                let a = a.zip(both).map(|(a, x)| parse::DryRun { count: a.count.saturating_sub(x.count), saved: a.saved.saturating_sub(x.saved) });
                 it.size = a.zip(b).map(|(a, b)| a.saved.saturating_add(b.saved));
                 if let (Some(a), Some(b)) = (a, b) {
                     if a.count > 0 {
@@ -241,13 +333,25 @@ fn build_inner(p: &Paths, cfg: &Config, runner: &dyn Runner, running: &[String],
                 }
             }
             Method::Orphans => {
-                let list = run_text(runner, &["pacman", "-Qdtq"]);
-                let names: Vec<String> = match &list {
-                    Some((0 | 1, t)) => t.lines().map(str::trim).filter(|n| !n.is_empty() && elevate::remove_packages(&[n.to_string()]).is_ok()).map(String::from).collect(),
-                    _ => vec![],
+                let Look::Everything(hooks) = look else { continue };
+                let list = orphans::listed(runner);
+                let sorted = match &list {
+                    Some(names) if !names.is_empty() => {
+                        let (env, running) = (hooks.packages)(p);
+                        orphans::sort_out(names.clone(), &crate::apps::remove::Facts::read(&env, &running))
+                    }
+                    _ => Ok((vec![], vec![])),
+                };
+                let (names, trouble) = match sorted {
+                    Ok((go, kept)) => {
+                        it.kept = kept;
+                        (go, None)
+                    }
+                    Err(why) => (vec![], Some(why)),
                 };
                 let mut sizes = std::collections::HashMap::new();
                 if !names.is_empty() {
+                    st.installed_last = held::installed_last(&(hooks.packages)(p).0.pacman_db, &names);
                     let mut argv = vec!["pacman".to_string(), "-Qi".to_string()];
                     argv.extend(names.iter().cloned());
                     if let Ok(o) = runner.run_c_locale(&argv) {
@@ -259,12 +363,14 @@ fn build_inner(p: &Paths, cfg: &Config, runner: &dyn Runner, running: &[String],
                 it.size = if list.is_none() || pairs.iter().any(|p| p.1.is_none()) { None } else { Some(pairs.iter().fold(0u64, |a, p| a.saturating_add(p.1.unwrap_or(0)))) };
                 it.details = pairs.iter().map(|(n, s)| Detail { name: n.clone(), size: s.unwrap_or(0) }).collect();
                 let ordered: Vec<String> = pairs.iter().map(|p| p.0.clone()).collect();
-                if let Ok(argv) = elevate::remove_packages(&ordered) {
+                if let Ok(argv) = elevate::pacman_remove_exact(&ordered) {
                     it.commands = vec![join(&argv)];
                 }
                 it.prompts = 1;
                 if list.is_none() {
                     it.disabled_reason = Some("Lunaris could not read the list of unneeded packages.".into());
+                } else if trouble.is_some() {
+                    it.disabled_reason = trouble;
                 } else if names.is_empty() {
                     it.disabled_reason = Some("Nothing to clean right now.".into());
                 }
@@ -274,7 +380,7 @@ fn build_inner(p: &Paths, cfg: &Config, runner: &dyn Runner, running: &[String],
                 st.act = Act::Orphans { names: pairs.into_iter().map(|(n, s)| (n, s.unwrap_or(0))).collect() };
             }
             Method::JournalVacuum => {
-                it.size = run_text(runner, &["journalctl", "--disk-usage"]).and_then(|(_, t)| parse::journal_usage(&t));
+                it.size = exec::journal_bytes(runner);
                 it.upper_bound = true;
                 it.commands = vec![join(&elevate::vacuum_journal())];
                 it.prompts = 1;
@@ -292,20 +398,26 @@ fn build_inner(p: &Paths, cfg: &Config, runner: &dyn Runner, running: &[String],
         stored.push(st);
         items.push(it);
     }
-    if !leftovers_only {
+    if matches!(look, Look::Everything(_)) {
         let found = crate::gameleft::find(&crate::gameleft::steam_roots(&p.home), Path::new("/proc"));
-        for (it, st) in games::rows(&found, false) {
+        for (mut it, mut st) in games::rows(&found, false) {
             if let Act::Games { folders } = &st.act {
                 // Held to the library's own shadercache or compatdata folder, and never a protected path.
-                if folders.iter().any(|f| guard::check_root(&f.folder, &f.base, &prot).is_err()) {
-                    continue;
+                match folders.iter().find_map(|f| guard::check_root(&f.folder, &f.base, &prot).err()) {
+                    None => {}
+                    Some(guard::GuardError::HoldsModels) => {
+                        it.disabled_reason = Some("This folder holds AI model files, so Lunaris only lists it.".into());
+                        it.ticked_by_default = false;
+                        st.disabled = it.disabled_reason.clone();
+                    }
+                    Some(_) => continue,
                 }
             }
             items.push(it);
             stored.push(st);
         }
     }
-    for path in prot.iter().filter(|_| !leftovers_only) {
+    for path in prot.iter().filter(|_| matches!(look, Look::Everything(_))) {
         if std::fs::symlink_metadata(path).is_err() {
             continue;
         }
@@ -315,13 +427,16 @@ fn build_inner(p: &Paths, cfg: &Config, runner: &dyn Runner, running: &[String],
         }
         items.push(ItemPreview {
             id,
-            label: format!("~/{}", show(p, path)),
+            label: crate::paths::tilde(path, &p.home),
             explain: "Kept safe: Lunaris never removes this.".into(),
             tier: Tier::Protected,
             size: None,
             upper_bound: false,
             at_least: false,
+            to_trash: false,
+            held: Held::No,
             details: vec![],
+            kept: vec![],
             commands: vec![],
             prompts: 0,
             disabled_reason: None,
@@ -331,15 +446,15 @@ fn build_inner(p: &Paths, cfg: &Config, runner: &dyn Runner, running: &[String],
     (items, stored)
 }
 
-/// What the leftovers use: ticked-by-default rows with a known size, except the
+/// What is safe to clear: the rows ticked by default with a known size, except the
 /// system log (its size is a ceiling, not a promise).
 fn leftovers_sum(items: &[ItemPreview]) -> u64 {
-    items.iter().filter(|i| i.tier == Tier::Leftover && i.disabled_reason.is_none() && !i.upper_bound).filter_map(|i| i.size).fold(0u64, u64::saturating_add)
+    items.iter().filter(|i| i.ticked_by_default && !i.upper_bound).filter_map(|i| i.size).fold(0u64, u64::saturating_add)
 }
 
 /// Used by the "worth a look" line, without making a token.
 pub fn leftovers_bytes(p: &Paths, cfg: &Config, runner: &dyn Runner) -> u64 {
-    leftovers_sum(&build_inner(p, cfg, runner, &[], Path::new(PACMAN_LOCK), &|t| Path::new(t).exists(), true).0)
+    leftovers_sum(&build(p, cfg, runner, &[], Path::new(PACMAN_LOCK), &|t| Path::new(t).exists(), Look::Leftovers).0)
 }
 
 pub fn preview(p: &Paths, cfg: &Config, runner: &dyn Runner, running: &[String], store: &PreviewStore) -> Result<Preview, String> {
@@ -351,7 +466,7 @@ pub fn preview_in(p: &Paths, cfg: &Config, runner: &dyn Runner, running: &[Strin
 }
 
 pub(crate) fn preview_with(p: &Paths, cfg: &Config, runner: &dyn Runner, running: &[String], store: &PreviewStore, lock: &Path, have: &dyn Fn(&str) -> bool) -> Result<Preview, String> {
-    let (mut items, mut stored) = build_with(p, cfg, runner, running, lock, have);
+    let (mut items, mut stored) = build(p, cfg, runner, running, lock, have, Look::Everything(store.hooks()));
     if store.game_open() {
         // A game session is open: its folders are looked at, not offered.
         for (it, st) in items.iter_mut().zip(stored.iter_mut()).filter(|(it, _)| it.id.starts_with(games::PREFIX)) {
@@ -359,6 +474,10 @@ pub(crate) fn preview_with(p: &Paths, cfg: &Config, runner: &dyn Runner, running
             it.ticked_by_default = false;
             st.disabled = it.disabled_reason.clone();
         }
+    }
+    let kept = (store.hooks().snapshots)(runner, store.snapshots().as_ref());
+    for (it, st) in items.iter_mut().filter(|i| i.tier != Tier::Protected).filter_map(|i| stored.iter().find(|s| s.id == i.id).map(|s| (i, s))) {
+        it.held = held::held(&st.act, st.installed_last, kept.as_deref());
     }
     store.leftovers_counter().store(leftovers_sum(&items), std::sync::atomic::Ordering::Relaxed);
     let token = store.put(stored).ok_or("Lunaris could not make a safe request code, so it will not clean anything.")?;

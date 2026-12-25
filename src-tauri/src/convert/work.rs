@@ -618,6 +618,8 @@ impl Tree for HoldingTree {
             mtime_s: 0,
             protected: is_protected(&self.path, &self.protected),
             holds_protected: contains_protected(&self.path, &self.protected),
+            // The real folder is looked through right before the move.
+            models: false,
             unreadable: false,
             snapshot_stub: false,
             bucket_count: 0,

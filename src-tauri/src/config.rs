@@ -43,6 +43,9 @@ pub struct Config {
     /// window has the focus the sky keeps moving (on) or holds still where it is (off).
     #[serde(deserialize_with = "lenient_true")]
     pub sky_background_motion: bool,
+    /// "Ask wireless headsets for their battery": with HeadsetControl, when that is installed.
+    #[serde(deserialize_with = "lenient_true")]
+    pub ask_headsets: bool,
     /// What the mini window shows. Changed only from the mini window's own menu (`set_mini_view`).
     #[serde(deserialize_with = "lenient")]
     pub mini_view: MiniView,
@@ -115,6 +118,11 @@ pub struct State {
     pub settings_trouble: Option<String>,
     /// The last health verdict seen for each drive (by its short id): "healthy", "watch" or "replace".
     pub drive_verdicts: std::collections::BTreeMap<String, String>,
+    /// What is remembered of the file systems' own error counters, by a salted hash of each (see `health::fscount`).
+    pub fs_counts: std::collections::BTreeMap<String, crate::health::fscount::Remembered>,
+    /// When Lunaris began to count free space as `df` does (what the owner can use); 0 before the first run that does,
+    /// also after an older version ran, which drops this (see `Shared::space_since`).
+    pub space_since: i64,
     /// Random, made once per install: drive ids are hashed with it so they cannot be tried back to a serial.
     pub install_salt: String,
     /// Numbered copies of a service (like `example-runner@a1.service`) that Lunaris switched off:
@@ -126,12 +134,25 @@ pub struct State {
     pub advice_hidden: std::collections::BTreeMap<String, i64>,
     /// How bad each hidden card was when it was hidden (1 usual, 2 worse); a worse card shows again at once.
     pub advice_hidden_level: std::collections::BTreeMap<String, u8>,
+    /// Fans the owner said may stand still, by chip and number, with the name they were shown under. At most 64.
+    pub fans_left_alone: std::collections::BTreeMap<String, String>,
     /// The time of the newest package upgrade Lunaris has noted (for the after-update check); 0 before the first look.
     pub pkg_noted_tx: i64,
     /// An update whose after-update check has not been made yet.
     pub after_pending: Option<crate::updates::after::Pending>,
     /// The last after-update result (it is an Advice card for three days).
     pub after_result: Option<crate::updates::after::Done>,
+}
+
+/// The longest mute on offer (the tray and Quick jump mute for an hour).
+pub const LONGEST_MUTE_S: i64 = 3600;
+
+impl State {
+    /// When the mute ends, if alerts are muted at `now_s`. An end further ahead than any mute on offer comes from a
+    /// clock that was set back (or a damaged file) and does not count.
+    pub fn muted_until(&self, now_s: i64) -> Option<i64> {
+        Some(self.mute_until).filter(|&u| now_s < u && u.saturating_sub(now_s) <= LONGEST_MUTE_S)
+    }
 }
 
 /// Threshold as found in a file: any field may be missing.
@@ -216,6 +237,7 @@ impl Default for Config {
             sky_style: SkyStyle::Aurora,
             sky_follows_time: true,
             sky_background_motion: true,
+            ask_headsets: true,
             mini_view: MiniView::Dials,
         }
     }
@@ -419,7 +441,7 @@ mod tests {
         c.ignored_log_keys.push("abc".into());
         save_config(&p, &c).unwrap();
         assert_eq!(load_config(&p), c);
-        let s = State { installed_at: 5, last_shown: 6, announced_crashes: vec!["x".into()], mute_until: 7, settings_trouble: None, drive_verdicts: [("d1".to_string(), "watch".to_string())].into(), install_salt: "abc".into(), startup_off_instances: vec!["a@1.service".into()], app_last_seen: [("pkg:x".to_string(), 7)].into(), advice_hidden: [("cleanable".to_string(), i64::MAX)].into(), advice_hidden_level: [("cleanable".to_string(), 1)].into(), pkg_noted_tx: 1_796_000_000, after_pending: Some(crate::updates::after::Pending { tx_s: 5, before: crate::updates::after::Before { failed: Some(vec!["a.service".into()]), crashes: vec!["x".into()] }, boot_after_s: Some(9) }), after_result: Some(crate::updates::after::Done { tx_s: 5, done_s: 9, new_failed: vec!["b.service".into()], new_crashes: vec![], failed_compared: true }) };
+        let s = State { installed_at: 5, last_shown: 6, announced_crashes: vec!["x".into()], mute_until: 7, settings_trouble: None, drive_verdicts: [("d1".to_string(), "watch".to_string())].into(), space_since: 8, fs_counts: [("0123456789".to_string(), crate::health::fscount::Remembered { base: 158, checked: true, seen: 168 })].into(), install_salt: "abc".into(), startup_off_instances: vec!["a@1.service".into()], app_last_seen: [("pkg:x".to_string(), 7)].into(), advice_hidden: [("cleanable".to_string(), i64::MAX)].into(), advice_hidden_level: [("cleanable".to_string(), 1)].into(), fans_left_alone: [("nct6799/fan3".to_string(), "Fan 3".to_string())].into(), pkg_noted_tx: 1_796_000_000, after_pending: Some(crate::updates::after::Pending { tx_s: 5, before: crate::updates::after::Before { failed: Some(vec!["a.service".into()]), crashes: vec!["x".into()] }, boot_after_s: Some(9) }), after_result: Some(crate::updates::after::Done { tx_s: 5, done_s: 9, new_failed: vec!["b.service".into()], new_crashes: vec![], failed_compared: true }) };
         save_state(&p, &s).unwrap();
         assert_eq!(load_state(&p), s);
         let leftovers = std::fs::read_dir(&p.config_dir).unwrap().count();
@@ -602,6 +624,17 @@ mod tests {
             assert_eq!(trouble, None, "{odd}");
             assert_eq!((c.sky_background_motion, c.sounds_enabled), (true, false), "{odd}");
         }
+    }
+
+    #[test]
+    fn headsets_are_asked_until_the_switch_is_turned_off() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths::under(d.path());
+        assert!(Config::default().ask_headsets);
+        write(&p.config_dir.join("config.json"), r#"{"sounds_enabled":false}"#);
+        assert!(load_config(&p).ask_headsets, "a settings file from before the switch");
+        save_config(&p, &Config { ask_headsets: false, ..Config::default() }).unwrap();
+        assert!(!load_config(&p).ask_headsets);
     }
 
     #[test]

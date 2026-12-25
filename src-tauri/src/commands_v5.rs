@@ -118,10 +118,17 @@ pub fn temp_baseline(tb: State<'_, Arc<crate::tempbase::TempBase>>) -> crate::te
 
 // ---- Wireless battery history (6.3) ----
 
-/// Every wireless device that has a log (also the ones that are gone): level, whether it is read now.
+/// Every battery there is now, and the wireless devices that are gone but still have a log.
 #[tauri::command]
-pub fn battery_devices(log: State<'_, Arc<crate::batterylog::BatteryLog>>) -> Vec<crate::batterylog::DeviceRow> {
-    log.rows(now_s())
+pub fn battery_devices(log: State<'_, Arc<crate::batterylog::BatteryLog>>, sampler: State<'_, Arc<crate::sampler::Sampler>>) -> Vec<crate::batterylog::DeviceRow> {
+    log.rows_now(&sampler.latest().map(|s| s.batteries).unwrap_or_default(), now_s())
+}
+
+/// The wireless USB devices that are connected but whose battery level nothing tells, each with the reason.
+#[tauri::command]
+pub async fn battery_unlisted(devices: State<'_, Arc<crate::devbat::Devices>>, shared: State<'_, Arc<crate::hub::Shared>>) -> Result<Vec<crate::devbat::silent::Row>, String> {
+    let (devices, ask) = (devices.inner().clone(), shared.config.read().unwrap_or_else(|e| e.into_inner()).ask_headsets);
+    tauri::async_runtime::spawn_blocking(move || devices.unlisted(now_s(), ask)).await.map_err(|e| format!("The connected devices could not be read: {e}"))
 }
 
 /// One device's last 30 days, its charges, days per charge and the projection (None for an unknown key).
@@ -224,7 +231,7 @@ pub async fn fixit_explain(kind: String, app: tauri::AppHandle) -> Result<Option
         let g = crate::advice::gather_now(&app, &shared, now);
         let f = g.facts();
         let guide = crate::advice::fixit::guide_for(&kind, &f, now)?;
-        let lines: Vec<String> = match crate::advice::fixit::log_query(&kind, &f) {
+        let lines: Vec<crate::advice::fixit::LogLine> = match crate::advice::fixit::log_query(&kind, &f) {
             Some(source) => match crate::logs::raw(&crate::runner::RealRunner, crate::logs::Range::Today, crate::logs::MinLevel::Errors, source.as_deref(), None, None) {
                 Ok(raw) => raw
                     .entries
@@ -233,7 +240,8 @@ pub async fn fixit_explain(kind: String, app: tauri::AppHandle) -> Result<Option
                     .map(|e| {
                         let t = e.time_us / 1_000_000;
                         let local = (t + crate::timeutil::local_offset_s(t)).rem_euclid(86_400);
-                        format!("{:02}:{:02}:{:02} {}: {}", local / 3600, local % 3600 / 60, local % 60, e.source, e.message)
+                        let time = format!("{:02}:{:02}:{:02}", local / 3600, local % 3600 / 60, local % 60);
+                        crate::advice::fixit::LogLine { time, source: e.source.clone(), message: e.message.clone() }
                     })
                     .collect(),
                 Err(_) => Vec::new(),

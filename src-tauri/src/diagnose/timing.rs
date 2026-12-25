@@ -99,8 +99,11 @@ pub fn timing_line(t: &Timing, now_s: i64, off: &dyn Fn(i64) -> i64) -> String {
     let (Some(first_burst), Some(last_burst)) = (t.bursts.first(), t.bursts.last()) else { return "Lunaris has no times for this message.".into() };
     let today = day_of(now_s, off);
     let is_today = |us: i64| day_of(us.div_euclid(1_000_000), off) == today;
+    let same_day = |a: i64, z: i64| day_of(a.div_euclid(1_000_000), off) == day_of(z.div_euclid(1_000_000), off);
+    // A time of today stands alone; one of another day carries its date.
+    let dated = |us: i64| if is_today(us) { clock(us, off) } else { format!("{} {}", date(us, off), clock(us, off)) };
     let item = |b: &Burst| {
-        let (a, z) = (clock(b.start_us, off), clock(b.end_us, off));
+        let (a, z) = (clock(b.start_us, off), if same_day(b.start_us, b.end_us) { clock(b.end_us, off) } else { dated(b.end_us) });
         let span = if a == z { a } else { format!("{a}\u{2013}{z}") };
         if is_today(b.start_us) && is_today(b.end_us) {
             span
@@ -116,6 +119,6 @@ pub fn timing_line(t: &Timing, now_s: i64, off: &dyn Fn(i64) -> i64) -> String {
     let n = t.bursts.len();
     let shown: Vec<String> = t.bursts.iter().skip(n.saturating_sub(3)).map(item).collect();
     let head = if n > 3 { format!("{} bursts {when}; the last three: ", word(n)) } else { format!("{} burst{} {when}: ", word(n), if n == 1 { "" } else { "s" }) };
-    let tail = if t.recent { format!("still happening (last at {})", clock(last_burst.end_us, off)) } else { format!("quiet since {}", clock(last_burst.end_us, off)) };
+    let tail = if t.recent { format!("still happening (last at {})", dated(last_burst.end_us)) } else { format!("quiet since {}", dated(last_burst.end_us)) };
     format!("{head}{}; {tail}", shown.join(", "))
 }

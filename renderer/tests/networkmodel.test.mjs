@@ -16,10 +16,11 @@ test('rows keep the backend order, show plain sizes and a share bar of the bigge
   assert.equal(v[0].connections, '1 connection');
 });
 
-test('a program that is only open, with nothing moved yet, still shows with a minimal bar', () => {
+test('a program that is only open, with nothing moved yet, still shows, without a bar', () => {
   const v = rowViews([row('quiet', 0, 0, 3), row('loud', 5000, 5000)]);
   assert.equal(v[0].share, 0);
-  assert.equal(v[0].barWidth, 2);
+  assert.equal(v[0].barWidth, 0);
+  assert.equal(rowViews([row('tiny', 1, 0), row('loud', 5000, 5000)])[0].barWidth, 2);
   assert.equal(v[0].received, '0 B');
 });
 
@@ -41,8 +42,10 @@ test('the totals line sums every row', () => {
 });
 
 test('since text names the time counting began', () => {
-  assert.match(sinceText(1_700_000_000), /^Counting since \d\d?:\d\d/);
   assert.equal(sinceText(0), '');
+  const from = new Date(2026, 11, 8, 17, 50).getTime() / 1000; // a Tuesday
+  assert.equal(sinceText(from, from + 3600), 'Counting since 17:50');
+  assert.equal(sinceText(from, from + 86400), 'Counting since Tue 8 Dec 17:50');
 });
 
 test('week bars: gaps are honest, today is partial and bars scale to the biggest day', () => {
@@ -66,10 +69,25 @@ test('week bars: gaps are honest, today is partial and bars scale to the biggest
   assert.equal(b[0].down, '7.45 GB');
 });
 
+test('week bars: one scale for download and upload, and nothing for nothing', () => {
+  const day = 86400;
+  const b = weekBars([
+    { start_s: 0, down_bytes: 2e9, up_bytes: 8e9, covered_s: day, elapsed_s: day },
+    { start_s: day, down_bytes: 1000, up_bytes: 0, covered_s: day, elapsed_s: day },
+  ]);
+  assert.deepEqual([b[0].downPct, b[0].upPct], [25, 100]);
+  assert.deepEqual([b[1].downPct, b[1].upPct], [1, 0], 'a little still shows; none draws nothing');
+});
+
 test('an all-empty week has no scale and says so', () => {
   const b = weekBars([{ start_s: 0, down_bytes: 0, up_bytes: 0, covered_s: 0, elapsed_s: 86400 }]);
   assert.equal(b[0].noData, true);
   assert.equal(weekBars([]).length, 0);
+});
+
+test('the note at the foot speaks of the list and of the week, each truly', () => {
+  assert.match(NOT_COVERED, /^The list of programs counts only/);
+  assert.match(NOT_COVERED, /The week counts everything that goes through your network adapters\./);
 });
 
 test('the not-covered note names UDP and other users', () => {

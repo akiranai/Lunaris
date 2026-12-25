@@ -4,22 +4,34 @@
 //! "this-pc", network addresses, serial numbers, passwords inside web addresses and the hardware
 //! address inside interface names are removed, and anything under the home folder is shown as its
 //! first folder only (`~/Documents/…`), to the end of the line or the closing quote, so a file name
-//! with spaces cannot keep a tail.
+//! with spaces cannot keep a tail. What a line gives away by its shape (a password after its word, a command's
+//! arguments, a Wi-Fi name, a network share) is taken out first, by `private`.
 //!
 //! One limit, said plainly: a user or host name of one or two letters is not replaced as a
 //! bare word (it would damage ordinary words); it is still removed from folder paths and
 //! from `name@host` forms.
 
+use super::files::{is_document, FOLDER};
+use super::names::{cut_mail_names, cut_servers};
+pub use super::private::ARGUMENTS;
+use super::private::{cut_key, cut_line, cut_tokens, quote_end};
+use super::spoken::carried;
+use super::tidy::{pieces, Piece};
+pub use super::tidy::one_line;
 use regex::Regex;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+/// Stands in the place of a line on which one of the rules failed: such a line is neither shown nor sent.
+pub const UNREADABLE: &str = "[line left out: it could not be read safely]";
+
 /// Who and where this PC is, as far as the text must not say.
 #[derive(Clone, Debug, Default)]
 pub struct ScrubCtx {
     pub home: PathBuf,
-    /// Every spelling of the user name (login name, the home folder's name).
+    /// Every spelling of the user name (login name, the home folder's name), and the login names of the other people
+    /// with an account on this PC.
     pub users: Vec<String>,
     /// The host name, and its short form before the first dot.
     pub hosts: Vec<String>,
@@ -81,13 +93,30 @@ impl ScrubCtx {
         let env = |k: &str| std::env::var(k).ok();
         let file = |p: &str| std::fs::read_to_string(p).ok();
         let passwd = login_name();
-        let users: Vec<String> = [env("USER"), env("LOGNAME"), passwd].into_iter().flatten().collect();
+        let others = file("/etc/passwd").map(|t| people(&t)).unwrap_or_default();
+        let users: Vec<String> = [env("USER"), env("LOGNAME"), passwd].into_iter().flatten().chain(others.iter().map(|(n, _)| n.clone())).collect();
         let hosts: Vec<String> = [env("HOSTNAME"), file("/proc/sys/kernel/hostname"), file("/etc/hostname")].into_iter().flatten().collect();
-        let real = real_name();
+        let real: Vec<String> = real_name().into_iter().chain(others.into_iter().map(|(_, full)| full)).collect();
         let mut c = ScrubCtx::new(home, &users.iter().map(String::as_str).collect::<Vec<_>>(), &hosts.iter().map(String::as_str).collect::<Vec<_>>()).with_names(&real.iter().map(String::as_str).collect::<Vec<_>>());
         c.distro_id = std::fs::read_to_string("/etc/os-release").ok().and_then(|t| distro_id(&t));
         c
     }
+}
+
+/// The people with an account in the text of `/etc/passwd` (account numbers 1000 to 59999; below are the system's own,
+/// above are made up by programs): the login name and the comment field, which usually starts with the real name. An
+/// account nobody can log in with (`steam`, `nixbld1`) is a program's, and its name an ordinary word.
+pub fn people(passwd: &str) -> Vec<(String, String)> {
+    passwd
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(':').collect();
+            let id: u32 = f.get(2)?.parse().ok()?;
+            let name = clean_name(f[0])?;
+            let shell = f.get(6).map_or("", |s| s.trim().rsplit('/').next().unwrap_or(""));
+            ((1000..=59_999).contains(&id) && !["nologin", "false"].contains(&shell)).then(|| (name, f.get(4).map_or(String::new(), |g| g.to_string())))
+        })
+        .collect()
 }
 
 /// The `ID=` of an os-release text (`cachyos`, `fedora`), when it is a plain short word.
@@ -146,6 +175,8 @@ struct Patterns {
     iface_mac: Regex,
     bare_hex12: Regex,
     url_cred: Regex,
+    url_cred_raw: Regex,
+    other_folder: Regex,
     journal_host: Regex,
     journal_host_iso: Regex,
     pid_field: Regex,
@@ -163,10 +194,6 @@ struct Patterns {
     hex64: Regex,
     serial_like: Regex,
     disk_line: Regex,
-    quoted1: Regex,
-    quoted2: Regex,
-    ssid_plain: Regex,
-    net_line: Regex,
 }
 
 fn patterns() -> &'static Patterns {
@@ -188,6 +215,10 @@ fn patterns() -> &'static Patterns {
             iface_mac: re(r"(?i)(\b|_)(en|wl|ww|sl)x[0-9a-f]{12}\b"),
             bare_hex12: re(r"(?i)\b[0-9a-f]{12}\b"),
             // scheme://user:password@host -> scheme://…@…  (the last @ of the authority part)
+            // The same with a password written as it is, with a slash or spaces in it.
+            url_cred_raw: re(r#"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s?#@:]*:([^\s"'<>@]*[/?#][^\s"'<>]*|[^\s"'<>@:]+(?: [^\s"'<>@]+){1,6})@[^/\s?#"'<>]*"#),
+            // The folder with somebody's name where drives, Macs and Windows (Proton) keep them.
+            other_folder: re(r#"(?i)((?:^|[^\w.])/(?:run/media|media|users)/|\b[a-z]:\\+(?:users|documents and settings)\\+)([^\\/"'<>|:\s]+(?:(?: [^\\/"'<>|:\s]+){1,3}\\)?)"#),
             url_cred: re(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s?#]+@[^/\s?#]*"),
             // A journal line starts with the time and then the host name: `Dec 10 21:04:55 host unit[pid]: ...`.
             journal_host: re(r"(?m)^([A-Z][a-z]{2} +\d{1,2} \d\d:\d\d:\d\d )\S+ "),
@@ -215,10 +246,6 @@ fn patterns() -> &'static Patterns {
             // (an underscore too, as in `Model_Name_1TB_S3Z9NB0K123456X`).
             serial_like: re(r"(^|[^A-Za-z0-9-])([A-Z0-9][A-Z0-9-]{7,})($|[^A-Za-z0-9-])"),
             disk_line: re(r"(?i)smartd|udisks|smartctl|\bmodel\b|by-id|by\\x2did|\bdrive\b|nvme|\bata\d|\bdisk\b"),
-            quoted1: re(r"'[^'\n]{1,64}'"),
-            quoted2: re(r#""[^"\n]{1,64}""#),
-            ssid_plain: re(r"(?i)(\bssid\s*[:=]\s*)[^'\x22\s\n][^\n]*"),
-            net_line: re(r"(?i)networkmanager|nm-|wpa_supplicant|\biwd\b|wifi|wi-fi|wlan|wlp\d|\bssid\b|supplicant"),
         }
     })
 }
@@ -242,6 +269,13 @@ fn per_line(text: &str, f: impl Fn(&str) -> String) -> String {
 
 fn is_name_char(c: char) -> bool {
     c.is_alphanumeric()
+}
+
+/// Whether `head` ends with a character written as its number (`%2F`, `\x2d`, `\u002f`): no letters of a word.
+fn written_char(head: &str) -> bool {
+    let b = head.as_bytes();
+    let hex = |n: usize| b.len() >= n && b[b.len() - n..].iter().all(u8::is_ascii_hexdigit);
+    (hex(2) && (head[..b.len() - 2].ends_with('%') || head[..b.len() - 2].ends_with("\\x"))) || (hex(4) && head[..b.len() - 4].ends_with("\\u"))
 }
 
 /// Most names whose patterns are kept. The names come from one account and one host (a handful); a full cache means
@@ -275,7 +309,7 @@ fn replace_word(text: &str, name: &str, with: &str, min_len: usize) -> String {
     for m in re.find_iter(text) {
         let before = text[..m.start()].chars().next_back();
         let after = text[m.end()..].chars().next();
-        if before.is_some_and(is_name_char) || after.is_some_and(is_name_char) {
+        if (before.is_some_and(is_name_char) && !written_char(&text[..m.start()])) || after.is_some_and(is_name_char) {
             continue;
         }
         // The word this very scrub put in (`this-pc`) is not scrubbed again.
@@ -343,17 +377,20 @@ fn cut_home_paths(text: &str, start: &Regex) -> String {
         });
         let rest = &text[m.end()..];
         let line_end = rest.find(['\n', '\r']).unwrap_or(rest.len());
-        let close_at = closer.and_then(|q| rest[..line_end].find(q));
+        let close_at = closer.and_then(|q| quote_end(&text[..m.start()], &rest[..line_end], q));
         let limit = close_at.unwrap_or(line_end);
         let region = &rest[..limit];
         out.push_str(&text[last..m.end()]);
-        match region.find('/') {
+        // `~/diary.txt: Input/output error`: the slash belongs to the sentence after a file straight in the home folder.
+        let over = |i: usize| region[..i].split_inclusive(' ').any(|w| w.ends_with(": ") || (w.ends_with(' ') && file_name_end(w.trim_end()).is_some()));
+        match region.find('/').filter(|&i| close_at.is_some() || !over(i)) {
             Some(i) => {
                 out.push_str(&region[..i]);
                 out.push_str("/…");
             }
-            // A name directly in the home folder, inside quotes that close: its end is known, so it is kept.
-            None if close_at.is_some() => out.push_str(region),
+            // A name directly in the home folder, inside quotes that close: its end is known, so it is kept, unless it
+            // is a document's or a photo's.
+            None if close_at.is_some() && !is_document(region) => out.push_str(region),
             // Not closed: where the name ends cannot be told (it may hold spaces), so it is cut to the line end.
             None => out.push('…'),
         }
@@ -418,13 +455,149 @@ enum Mode {
 }
 
 fn scrub_with(text: &str, ctx: &ScrubCtx, cut_paths: bool, explain: bool) -> String {
-    scrub_mode(text, ctx, cut_paths, if explain { Mode::Explain } else { Mode::Report })
+    let mode = if explain { Mode::Explain } else { Mode::Report };
+    if !cut_paths {
+        return caught(|| cut_tokens(&scrub_mode(text, ctx, false, mode, ""))).unwrap_or_else(|| UNREADABLE.to_string());
+    }
+    each_line("", text, ctx, false, &|l| last(&scrub_mode(l, ctx, true, mode, ""), "")).after
 }
 
-fn scrub_mode(text: &str, ctx: &ScrubCtx, cut_paths: bool, mode: Mode) -> String {
+/// A message before and after the scrubber (both without colours, hidden characters and odd breaks, so the two can be
+/// compared), and whether hidden characters were in it.
+pub struct Message {
+    pub before: String,
+    pub after: String,
+    pub hidden: bool,
+}
+
+/// What `f` gives, or None when it stops with an error in this program: one odd line must not end a whole check. The
+/// error's own words may hold that line, so only the place in the program is written down.
+pub(super) fn caught<T>(f: impl FnOnce() -> T) -> Option<T> {
+    use std::cell::Cell;
+    thread_local! {
+        static QUIET: Cell<bool> = const { Cell::new(false) };
+    }
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let usual = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |e| match e.location() {
+            Some(place) if QUIET.get() => eprintln!("A log line was left out, because it could not be read safely ({}:{}).", place.file(), place.line()),
+            None if QUIET.get() => {}
+            _ => usual(e),
+        }));
+    });
+    let before = QUIET.replace(true);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok();
+    QUIET.set(before);
+    r
+}
+
+/// Every line of `raw` through `scrub` on its own, so that no rule sees two words joined over a line end and a path
+/// cut to the end of its line takes no other line with it. What a line announces and the next one holds
+/// (`password:`) is looked for across the two. `whole`: the text is one log message, so what follows a command line
+/// in it belongs to that command.
+fn each_line(source: &str, raw: &str, ctx: &ScrubCtx, whole: bool, scrub: &dyn Fn(&str) -> String) -> Message {
+    let Some((pieces, hidden)) = caught(|| pieces(raw)) else {
+        return Message { before: String::new(), after: UNREADABLE.to_string(), hidden: false };
+    };
+    let mut m = Message { before: String::with_capacity(raw.len()), after: String::with_capacity(raw.len()), hidden };
+    let (mut prev, mut tail) = (String::new(), String::new());
+    let (mut command, mut in_key) = (false, false);
+    for p in &pieces {
+        let (joined, _) = p.readings();
+        if command {
+            m.before.push_str(&joined);
+            m.before.push_str(&p.end);
+            command = whole || p.end != "\n";
+            if !command {
+                m.after.push_str(&p.end);
+            }
+            continue;
+        }
+        let read = caught(|| {
+            let (line, after) = read_line(p, ctx, scrub);
+            // `Password` with a line drawn under it.
+            let after = if is_ruler(&line) { after } else { carried(&tail, &prev, &after, source) };
+            let (after, open) = cut_key(&line, &after, in_key);
+            (line, after, open)
+        });
+        let failed = read.is_none();
+        let (line, mut after, open) = read.unwrap_or_else(|| (joined, UNREADABLE.to_string(), in_key));
+        in_key = open;
+        command = (line.contains("COMMAND=") || line.contains("(command continued)")) && (whole || p.end != "\n");
+        if command && !p.end.is_empty() && !after.contains(ARGUMENTS) && !failed {
+            after = format!("{} {ARGUMENTS}", after.trim_end());
+        }
+        if !failed {
+            m.before.push_str(&line);
+        }
+        m.before.push_str(&p.end);
+        m.after.push_str(&after);
+        if !command {
+            m.after.push_str(&p.end);
+        }
+        if !line.trim().is_empty() && !is_ruler(&line) {
+            // The last words of all lines so far: `password`, `is` and the value may each have a line.
+            let words: Vec<&str> = tail.split(' ').chain(line.split(' ')).filter(|w| !w.is_empty()).collect();
+            tail = words[words.len().saturating_sub(10)..].join(" ");
+            prev = line;
+        }
+    }
+    m
+}
+
+/// A line of one repeated sign.
+fn is_ruler(l: &str) -> bool {
+    let l = l.trim();
+    l.len() > 2 && l.starts_with(['=', '-', '_', '*', '~', '#']) && l.chars().all(|c| l.starts_with(c))
+}
+
+/// One line as it is read, and what `scrub` leaves of it.
+fn read_line(p: &Piece, ctx: &ScrubCtx, scrub: &dyn Fn(&str) -> String) -> (String, String) {
+    let (mut line, apart) = p.readings();
+    let mut after = scrub(&line);
+    // Whether an invisible character stood between two words or inside one cannot be told: the reading in which
+    // less is left is the one with something private in it.
+    if let Some(other) = apart {
+        let second = scrub(&other);
+        if left_over(&other, &second) < left_over(&line, &after) {
+            (line, after) = (other, second);
+        }
+    }
+    if p.had_gaps() {
+        after = names_inside_words(&after, ctx);
+    }
+    (line, after)
+}
+
+/// How many letters and digits of `before` are still in `after`.
+fn left_over(before: &str, after: &str) -> usize {
+    mark_replacements(before, after).iter().filter(|s| !s.marked).map(|s| s.text.chars().filter(|c| c.is_alphanumeric()).count()).sum()
+}
+
+/// Names of four or more letters go even inside a longer word: next to an invisible character two words may be one.
+fn names_inside_words(text: &str, ctx: &ScrubCtx) -> String {
+    let mut t = text.to_string();
+    for (list, with) in [(&ctx.users, "user"), (&ctx.hosts, "this-pc")] {
+        for n in list.iter().filter(|n| n.chars().count() >= 4 && !ordinary_host(n, ctx)) {
+            t = name_regex(n).replace_all(&t, with).into_owned();
+        }
+    }
+    t
+}
+
+/// `source`: the program that wrote the text, when that is known and the text does not say it.
+fn scrub_mode(text: &str, ctx: &ScrubCtx, cut_paths: bool, mode: Mode, source: &str) -> String {
     let explain = mode != Mode::Report;
     let p = patterns();
-    let mut t = p.url_cred.replace_all(text, "$1…@…").into_owned();
+    // First what only the untouched line shows. Not for a place the owner chose to save to: that is a path, no log line.
+    let mut t = if cut_paths { per_line(text, |l| cut_line(l, source)) } else { text.to_string() };
+    t = p.url_cred_raw.replace_all(&t, |c: &regex::Captures| {
+        // `http://localhost:8080/a@b`: a port, no password.
+        let port = c[2].split(['/', ' ', '?', '#']).next().is_some_and(|w| w.bytes().all(|b| b.is_ascii_digit()));
+        if port { c[0].to_string() } else { format!("{}…@…", &c[1]) }
+    }).into_owned();
+    t = p.url_cred.replace_all(&t, "$1…@…").into_owned();
     // E-mail addresses (a systemd unit instance such as `getty@tty1.service` is not one).
     t = p.email.replace_all(&t, |c: &regex::Captures| {
         let tld = c[1].to_ascii_lowercase();
@@ -448,7 +621,7 @@ fn scrub_mode(text: &str, ctx: &ScrubCtx, cut_paths: bool, mode: Mode) -> String
     t = p.serial_assign.replace_all(&t, "serial number removed").into_owned();
     t = p.serial.replace_all(&t, "serial number removed").into_owned();
     if explain {
-        // On drive lines, a token that looks like a serial number or firmware id; on network lines, quoted names.
+        // On drive lines, a token that looks like a serial number or firmware id.
         t = per_line(&t, |l| {
             if !p.disk_line.is_match(l) {
                 return l.to_string();
@@ -459,14 +632,6 @@ fn scrub_mode(text: &str, ctx: &ScrubCtx, cut_paths: bool, mode: Mode) -> String
                     if tok.bytes().any(|b| b.is_ascii_digit()) && tok.bytes().any(|b| b.is_ascii_uppercase()) { format!("{}[serial removed]{}", &c[1], &c[3]) } else { c[0].to_string() }
                 })
                 .into_owned()
-        });
-        t = per_line(&t, |l| {
-            if !p.net_line.is_match(l) {
-                return l.to_string();
-            }
-            let q = p.quoted1.replace_all(l, "'[name removed]'");
-            let q = p.quoted2.replace_all(&q, "'[name removed]'");
-            p.ssid_plain.replace_all(&q, "${1}[name removed]").into_owned()
         });
     }
     t = p.iface_mac.replace_all(&t, "$1${2}x…").into_owned();
@@ -486,6 +651,11 @@ fn scrub_mode(text: &str, ctx: &ScrubCtx, cut_paths: bool, mode: Mode) -> String
     t = replace_home(&t, &ctx.home);
     // Other people's homes: the name goes.
     t = p.other_home.replace_all(&t, "/home/user").into_owned();
+    t = p.other_folder.replace_all(&t, |c: &regex::Captures| {
+        let name = c[2].trim_end_matches('\\');
+        let low = name.to_lowercase();
+        if ["public", "default", "all users", "steamuser", "user"].contains(&low.as_str()) || low.starts_with('…') || ["cdrom", "dvd", "floppy", "usb", "sd"].iter().any(|d| low.starts_with(d)) { c[0].to_string() } else { format!("{}user{}", &c[1], &c[2][name.len()..]) }
+    }).into_owned();
     // Anything under the home folder: the first folder only.
     if cut_paths {
         t = cut_home_paths(&t, &p.home_path);
@@ -505,7 +675,15 @@ fn scrub_mode(text: &str, ctx: &ScrubCtx, cut_paths: bool, mode: Mode) -> String
     for n in &hosts {
         t = if mode == Mode::Claude { replace_host(&t, n, ordinary_host(n, ctx)) } else { replace_word(&t, n, "this-pc", if explain { 1 } else { 3 }) };
     }
+    if cut_paths {
+        t = per_line(&t, cut_mail_names);
+    }
     t
+}
+
+/// The very last step: what other rules look for has gone, and this PC and its people have their own words already.
+fn last(text: &str, source: &str) -> String {
+    per_line(&cut_tokens(text), |l| cut_servers(l, source))
 }
 
 // ---- Version 7: text that may go to Claude ----
@@ -537,6 +715,8 @@ struct ClaudePatterns {
     unit: Regex,
     label: Regex,
     dotted_mac: Regex,
+    windows: Regex,
+    own_folder: Regex,
 }
 
 fn claude_patterns() -> &'static ClaudePatterns {
@@ -547,12 +727,15 @@ fn claude_patterns() -> &'static ClaudePatterns {
             scheme: re(r"^[A-Za-z][A-Za-z0-9+.-]*://"),
             // A run of base64/hex-like characters, with what stands just before it (no look-behind in `regex`).
             blob: re(r"(^|[^A-Za-z0-9+/_-])([A-Za-z0-9+/_-]{16,}={0,2})"),
-            bracket: re(r"\[[a-z][a-z -]*removed\]"),
+            bracket: re(r"\[(?:[a-z][a-z -]*)?removed\]"),
             // systemd unit names written from a path or a device: `run-media-<user>-<label>.mount`.
             unit: re(r"([A-Za-z0-9:_.\\@-]+)\.(mount|automount|device|swap)\b"),
             // A drive's or partition's label inside a unit name: `by\x2dlabel-<label>...`.
             label: re(r"(?i)(by\\x2d(?:part)?label-)\S+"),
+            own_folder: re(r"(^|[^\w./~-])/([\w.-]+)/user\b"),
             dotted_mac: re(r"(?i)\b[0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{4}\b"),
+            // A drive letter and its first two folders, up to the backslash after them.
+            windows: re(r#"(?i)\b(([a-z]):\\+([^\\\s"'<>|]+)\\+[^\\"'<>|:]+\\+)"#),
         }
     })
 }
@@ -566,8 +749,14 @@ fn free_part(p: &str) -> bool {
 /// (`/run/user/[uid]` keeps its bracket).
 fn unquoted_end(rest: &str) -> usize {
     let (mut round, mut square) = (0u32, 0u32);
+    let mut skip = 0;
     for (i, c) in rest.char_indices() {
+        if i < skip {
+            continue;
+        }
         match c {
+            // The scrubber's own words hold a space (`dev_[address removed]/x`).
+            '[' if rest[i..].find(']').is_some_and(|z| rest[i..i + z].ends_with("removed")) => skip = i + rest[i..].find(']').map_or(0, |z| z + 1),
             '(' => round += 1,
             '[' => square += 1,
             ')' if round > 0 => round -= 1,
@@ -608,6 +797,85 @@ fn keep_two(region: &str) -> Option<usize> {
     None
 }
 
+/// Whether a path (without its first slash) starts in a system folder; `run/media` holds people's drives.
+fn system_folder(path: &str) -> bool {
+    const SYSTEM: [&str; 18] = ["usr", "etc", "var", "lib", "lib32", "lib64", "bin", "sbin", "opt", "proc", "sys", "dev", "run", "boot", "tmp", "nix", "snap", "app"];
+    SYSTEM.contains(&path.split('/').next().unwrap_or("")) && !path.starts_with("run/media/")
+}
+
+/// `usr/bin/curl`, `usr/local/bin/x`, `sbin/y`.
+fn system_program(path: &str) -> bool {
+    let p = path.strip_prefix("usr/").unwrap_or(path);
+    let p = p.strip_prefix("local/").unwrap_or(p);
+    p.strip_prefix("bin/").or_else(|| p.strip_prefix("sbin/")).is_some_and(|n| !n.is_empty() && !n.contains('/'))
+}
+
+/// `word` without the punctuation of the sentence, when it ends like a file name (`2025.pdf`).
+fn file_name_end(word: &str) -> Option<usize> {
+    let w = word.trim_end_matches([':', ',', ';', '.', ')']);
+    let (_, ext) = w.rsplit_once('.')?;
+    ((1..=5).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric()) && ext.bytes().any(|b| b.is_ascii_alphabetic())).then_some(w.len())
+}
+
+/// How much of `rest` still belongs to the unquoted file name that `path` ends with: names hold spaces
+/// (`/mnt/usb/taxes 2025.pdf`). Up to the word that ends like a file name, else the words with a capital or a digit.
+fn name_goes_on(path: &str, rest: &str) -> usize {
+    let last = path.rsplit('/').next().unwrap_or("");
+    if last.is_empty() || last.ends_with([':', ',', ';']) || file_name_end(last).is_some() {
+        return 0;
+    }
+    let (mut at, mut capitals, mut only_capitals) = (0, 0, true);
+    for _ in 0..8 {
+        let Some(w) = rest[at..].strip_prefix(' ') else { break };
+        let w = &w[..unquoted_end(w)];
+        if w.is_empty() || w.starts_with(['/', '~', '[', '-', '=']) {
+            break;
+        }
+        if let Some(n) = file_name_end(w) {
+            return at + 1 + n;
+        }
+        at += 1 + w.len();
+        only_capitals &= w.starts_with(|c: char| c.is_uppercase() || c.is_ascii_digit());
+        if only_capitals {
+            capitals = at;
+        }
+        if w.ends_with([':', ';']) {
+            break;
+        }
+    }
+    capitals
+}
+
+/// Windows programs (Proton, Wine) write `C:\users\name\Documents\x.pdf`, with one backslash or two: a personal folder
+/// or a drive other than C: keeps two parts, as other paths do. `C:\windows` and program folders say nothing private.
+fn cut_windows_line(l: &str) -> String {
+    let re = &claude_patterns().windows;
+    let mut out = String::with_capacity(l.len());
+    let mut last = 0;
+    for c in re.captures_iter(l) {
+        let (Some(all), Some(head)) = (c.get(0), c.get(1)) else { continue };
+        let own = c[2].eq_ignore_ascii_case("c") && !c[3].eq_ignore_ascii_case("users");
+        if head.start() < last || own {
+            continue;
+        }
+        let rest = &l[all.end()..];
+        let end = match closer_of(l[..head.start()].chars().next_back()) {
+            Some(q) => quote_end(&l[..head.start()], rest, q).unwrap_or(rest.len()),
+            None => {
+                let e = unquoted_end(rest);
+                e + name_goes_on(rest[..e].rsplit('\\').next().unwrap_or(""), &rest[e..])
+            }
+        };
+        if end > 0 {
+            out.push_str(&l[last..all.end()]);
+            out.push('…');
+            last = all.end() + end;
+        }
+    }
+    out.push_str(&l[last..]);
+    out
+}
+
 fn cut_deep_line(l: &str) -> String {
     let cp = claude_patterns();
     let mut out = String::with_capacity(l.len());
@@ -634,14 +902,19 @@ fn cut_deep_line(l: &str) -> String {
         let rest = &l[from..];
         let closer = closer_of(before);
         let mut limit = match closer {
-            Some(q) => rest.find(q).unwrap_or(rest.len()),
+            Some(q) => quote_end(&l[..i], rest, q).unwrap_or(rest.len()),
             None => unquoted_end(rest),
         };
         // Unquoted: words that carry on the path (a space in a name, `/mnt/My Drive/x`) belong to it before the
         // parts are counted.
         // Never after a complete device or system path (`/dev/sda and/or`), nor after a path that ended with `/`.
         let first = rest[..limit].split('/').next().unwrap_or("");
-        let complete = matches!(first, "dev" | "sys" | "proc") || rest[..limit].ends_with('/');
+        // One that was cut already ends with its mark; what stands after that belongs to the sentence.
+        let cut = rest[..limit].trim_end_matches([':', ',', ';', '.']).len();
+        if closer.is_none() && rest[..cut].ends_with("/…") {
+            limit = cut;
+        }
+        let complete = matches!(first, "dev" | "sys" | "proc") || rest[..limit].ends_with('/') || rest[..limit].ends_with("/…");
         if closer.is_none() && !url && !complete {
             while let Some(w) = rest[limit..].strip_prefix(' ') {
                 let word = &w[..unquoted_end(w)];
@@ -652,7 +925,15 @@ fn cut_deep_line(l: &str) -> String {
                 }
             }
         }
+        if closer.is_none() && !url && !system_folder(&rest[..limit]) && keep_two(&rest[..limit]).is_some() {
+            limit += name_goes_on(&rest[..limit], &rest[limit..]);
+        }
         let region = &rest[..limit];
+        // The program of a command line whose arguments were taken out keeps its name.
+        if system_program(region) && (l[..i].ends_with("COMMAND=") || l[from + limit..].strip_prefix(' ').is_some_and(|r| r.starts_with(ARGUMENTS))) {
+            i = from + limit;
+            continue;
+        }
         // A web address's query and fragment end its path.
         let (path, query) = match url.then(|| region.find(['?', '#'])).flatten() {
             Some(q) => (&region[..q], Some(q)),
@@ -683,7 +964,7 @@ fn cut_deep_line(l: &str) -> String {
 /// A web address counts its host as the first part and loses its query (`?…`). A quoted path is cut to its closing
 /// quote (or the line end); an unquoted one to the next space, and following words that carry on a path go too.
 pub fn cut_deep_paths(text: &str) -> String {
-    per_line(text, cut_deep_line)
+    per_line(text, |l| cut_windows_line(&cut_deep_line(l)))
 }
 
 /// How often the kind of character (small letter, capital, digit, other) changes from one to the next: high in
@@ -850,12 +1131,46 @@ fn replace_word_exact(text: &str, name: &str, with: &str) -> String {
     out
 }
 
-/// The text that may go to Claude: hidden characters removed, then `scrub_explain` (with host names matched as in
-/// `replace_host`), user names glued into longer words, unit names, other hardware-address spellings, then
-/// `cut_deep_paths`, then long codes.
+/// The text that may go to Claude, when the program that wrote it is not known: see `scrub_line_for_claude`.
 pub fn scrub_for_claude(text: &str, ctx: &ScrubCtx) -> String {
-    let (clean, _) = strip_hidden(text);
-    let mut t = scrub_mode(&clean, ctx, true, Mode::Claude);
+    scrub_line_for_claude("", text, ctx)
+}
+
+/// A message with its numbers already replaced by `<n>` (a log group's key): as `scrub_line_for_claude`, and names
+/// that hold digits are also known by what is left of them (`anna92` is `anna<n>` there).
+pub fn scrub_pattern_for_claude(source: &str, norm: &str, ctx: &ScrubCtx) -> String {
+    let mut c = ctx.clone();
+    for list in [&mut c.users, &mut c.hosts, &mut c.names, &mut c.name_parts] {
+        let more: Vec<String> = list.iter().map(|n| crate::logs::normalize(n)).filter(|n| n.contains("<n>") && n.replace("<n>", "").chars().filter(|c| c.is_alphabetic()).count() >= 2).collect();
+        list.extend(more);
+    }
+    scrub_line_for_claude(source, norm, &c)
+}
+
+/// The text that may go to Claude, written by the program `source`, with its line breaks: colours and hidden characters
+/// removed, then each line through `claude_line`.
+pub fn scrub_line_for_claude(source: &str, text: &str, ctx: &ScrubCtx) -> String {
+    each_line(source, text, ctx, true, &|l| claude_line(source, l, ctx)).after
+}
+
+/// The same for a whole log message that is shown and sent as one line: its lines are joined with a space.
+pub fn message_for_claude(source: &str, raw: &str, ctx: &ScrubCtx) -> Message {
+    in_one_line(each_line(source, raw, ctx, true, &|l| claude_line(source, l, ctx)))
+}
+
+/// A whole log message whose program is not known, as one line: the same rules.
+pub fn message_to_explain(raw: &str, ctx: &ScrubCtx) -> String {
+    message_for_claude("", raw, ctx).after
+}
+
+fn in_one_line(m: Message) -> Message {
+    Message { before: m.before.replace('\n', " "), after: m.after.replace('\n', " "), hidden: m.hidden }
+}
+
+/// One line for Claude: `scrub_explain` (with host names matched as in `replace_host`), user names glued into longer
+/// words, unit names, other hardware-address spellings, then `cut_deep_paths`, then long codes.
+pub(super) fn claude_line(source: &str, text: &str, ctx: &ScrubCtx) -> String {
+    let mut t = scrub_mode(text, ctx, true, Mode::Claude, source);
     // The owner's real name: whole in any case; a part only as written, three or more letters, as a word.
     let mut names = ctx.names.clone();
     names.sort_by_key(|n| std::cmp::Reverse(n.len()));
@@ -873,7 +1188,12 @@ pub fn scrub_for_claude(text: &str, ctx: &ScrubCtx) -> String {
         t = replace_glued(&t, n);
     }
     t = cut_other_macs(&cut_unit_names(&t));
-    cut_blobs(&cut_deep_paths(&t))
+    // An account's folder outside the home folders (`/data/maren/…`).
+    let t = claude_patterns().own_folder.replace_all(&cut_deep_paths(&t), |c: &regex::Captures| {
+        let people = ["home", "media", "run", "users"].contains(&c[2].to_lowercase().as_str());
+        if people { c[0].to_string() } else { format!("{}/{}/{FOLDER}", &c[1], &c[2]) }
+    }).into_owned();
+    last(&cut_blobs(&t), source)
 }
 
 /// One piece of a scrubbed text; `marked` when it is (or holds) something the scrubber put in.
@@ -930,7 +1250,7 @@ fn placeholders(line: &str) -> std::collections::HashMap<String, Vec<(usize, usi
     for x in claude_patterns().bracket.find_iter(line) {
         m.entry(x.as_str().to_string()).or_default().push((x.start(), x.end()));
     }
-    for w in ["serial number removed", "[pid]", "[uid]", "this-pc", "user", "~", "x…", "…"] {
+    for w in ["serial number removed", UNREADABLE, FOLDER, "[pid]", "[uid]", "this-pc", "user", "~", "x…", "…"] {
         for (a, t) in line.match_indices(w) {
             // "user" is a placeholder only as a word of its own (not the start of `userspace`).
             let z = a + t.len();
@@ -945,6 +1265,23 @@ fn placeholders(line: &str) -> std::collections::HashMap<String, Vec<(usize, usi
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_line_on_which_a_rule_fails_is_left_out_and_the_others_are_kept() {
+        let c = ScrubCtx::new(Path::new("/home/maren"), &["maren"], &["lumen-desk"]);
+        let fails = |l: &str| if l.contains("rosebud77") { panic!("no such place in {l}") } else { scrub_mode(l, &c, true, Mode::Claude, "") };
+        let m = in_one_line(each_line("app", "one for maren\nthe word is rosebud77\nthree", &c, true, &fails));
+        assert_eq!(m.after, format!("one for user {UNREADABLE} three"));
+        assert!(!m.before.contains("rosebud77"), "{}", m.before);
+        // It is marked in the preview as something that was put in.
+        assert!(mark_replacements(&m.before, &m.after).iter().any(|s| s.marked && s.text == UNREADABLE));
+        // What the lost line announced is still looked for in the next, and so is what follows a command.
+        assert_eq!(each_line("app", "rosebud77 password:\nhunter2", &c, true, &fails).after, format!("{UNREADABLE}\n[removed]"));
+        assert_eq!(each_line("sudo", "rosebud77 ; COMMAND=/usr/bin/x\n--key abc", &c, true, &fails).after, UNREADABLE);
+        // The very first step, too.
+        assert_eq!(caught(|| -> u8 { panic!("rosebud77") }), None);
+        assert_eq!(caught(|| 5), Some(5));
+    }
+
     use super::*;
 
     fn ctx() -> ScrubCtx {
@@ -1036,7 +1373,8 @@ mod tests {
             assert_eq!(scrub(&line, &c), line, "{model} must survive in the report");
             assert!(scrub("smartd: Device: /dev/nvme0, Samsung SSD, S4EWNX0M123456A", &c).contains("S4EWNX0M123456A"));
         }
-        assert_eq!(scrub("NetworkManager: starting connection 'Home Net'", &c), "NetworkManager: starting connection 'Home Net'");
+        // A network's name goes from the report as well: it is not a part's name.
+        assert_eq!(scrub("NetworkManager: starting connection 'Home Net'", &c), "NetworkManager: starting connection '[name removed]'");
         // but the explain mode still removes the serial
         assert!(!scrub_explain("smartd: Device: /dev/nvme0, Samsung SSD, S4EWNX0M123456A", &c).contains("S4EWNX0M123456A"));
         // and the e-mail rule is in both
@@ -1096,7 +1434,8 @@ mod tests {
         let s = scrub("opened \"~/Documents/taxes 2025 final.pdf\" and then 'x'\nnext line ~/Music/a song.mp3 (SIGSEGV)", &ctx());
         assert_eq!(s, "opened \"~/Documents/…\" and then 'x'\nnext line ~/Music/…");
         assert_eq!(scrub("file '/home/jdoe/Pictures/my trip/img 1.png' is big", &ctx()), "file '~/Pictures/…' is big");
-        assert_eq!(scrub("\"~/my notes.txt\" saved", &ctx()), "\"~/my notes.txt\" saved", "a name directly in the home folder, in quotes, is whole");
+        assert_eq!(scrub("\"~/my notes\" saved", &ctx()), "\"~/my notes\" saved", "a name directly in the home folder, in quotes, is whole");
+        assert_eq!(scrub("\"~/my notes.txt\" saved", &ctx()), "\"~/…\" saved", "unless it is a document's");
         // Not a home path: the tilde or home sits inside a longer word or path.
         assert_eq!(scrub("a~/b c and x/home/user/y", &ctx()), "a~/b c and x/home/user/y");
     }
@@ -1107,7 +1446,7 @@ mod tests {
         assert_eq!(scrub("opened ~/My Tax Return.pdf", &ctx()), "opened ~/…");
         assert_eq!(scrub("a ~/My Tax Return.pdf\nb fine", &ctx()), "a ~/…\nb fine");
         assert_eq!(scrub("opened \"~/My Tax Return.pdf and never closed", &ctx()), "opened \"~/…");
-        assert_eq!(scrub("opened \"~/My Tax Return.pdf\" ok", &ctx()), "opened \"~/My Tax Return.pdf\" ok");
+        assert_eq!(scrub("opened \"~/My Tax Return.pdf\" ok", &ctx()), "opened \"~/…\" ok");
         // The place the owner chose to save to is shown back to them as written.
         assert_eq!(scrub_keep_paths("/home/jdoe/My Report.txt", &ctx()), "~/My Report.txt");
     }
@@ -1150,7 +1489,7 @@ mod tests {
     #[test]
     fn web_address_credentials_are_removed_with_user_and_password() {
         assert_eq!(scrub("fetch https://zed:hunter2@git.example.org/x/y.git now", &ctx()), "fetch https://…@…/x/y.git now");
-        assert_eq!(scrub("ftp://tok@host.example:2121/f", &ctx()), "ftp://…@…/f");
+        assert_eq!(scrub("ftp://tok@host.example:2121/f", &ctx()), "[share removed]");
         assert_eq!(scrub("ssh+git://a:p@ss@host/r", &ctx()), "ssh+git://…@…/r");
         assert_eq!(scrub("https://[2001:db8::1]:8080/x", &ctx()), "https://[[address removed]]:8080/x", "no credentials: only the address goes");
         // No credentials: untouched.
@@ -1210,7 +1549,7 @@ Dec 10 21:04:56 this-pc sshd[pid]: y");
         assert_eq!(cut_deep_paths("https://example.org/a/b?t=1"), "https://example.org/a/…");
         // Quoted: to the closing quote, spaces and all; unquoted words that carry on a path go too.
         assert_eq!(cut_deep_paths("open '/run/media/user/My Passport/pics' failed"), "open '/run/media/…' failed");
-        assert_eq!(cut_deep_paths("at /run/media/user/My Drive/photos/a b.jpg now"), "at /run/media/… b.jpg now");
+        assert_eq!(cut_deep_paths("at /run/media/user/My Drive/photos/a b.jpg now"), "at /run/media/… now");
         assert_eq!(cut_deep_paths("exe=/usr/bin/example-tool (x)"), "exe=/usr/bin/… (x)");
         // Not paths: slashes inside words and numbers.
         assert_eq!(cut_deep_paths("TCP/IP and and/or 1/2/3/4 a~/b/c/d"), "TCP/IP and and/or 1/2/3/4 a~/b/c/d");
@@ -1318,7 +1657,7 @@ Dec 10 21:04:56 this-pc sshd[pid]: y");
         let (ol, sl): (Vec<&str>, Vec<&str>) = (x.split('\n').collect(), s.split('\n').collect());
         assert_eq!(ol.len(), sl.len(), "line count changed for {x:?}");
         let mut base = 0;
-        let bracket = Regex::new(r"\[[a-z][a-z -]*removed\]").unwrap();
+        let bracket = Regex::new(r"\[(?:[a-z][a-z -]*)?removed\]").unwrap();
         for (o, l) in ol.iter().zip(&sl) {
             let ins = inserted(o, l);
             let chars: Vec<(usize, char)> = l.char_indices().collect();
@@ -1369,7 +1708,7 @@ Dec 10 21:04:56 this-pc sshd[pid]: y");
             assert!(!low.contains(bad), "{bad} left in {all}");
         }
         // What the question needs stays.
-        for kept in ["TypeError: Cannot read property 'width' of null", "PROTO=UDP SPT=5353", "Mounted /dev/sdb1 at /run/media/…", "/srv/clients/…", "session opened for user user"] {
+        for kept in ["TypeError: Cannot read property 'width' of null", "PROTO=UDP SPT=5353", "Mounted /dev/sdb1 at /run/media/…", "/srv/[folder]/…", "session opened for user user"] {
             assert!(all.contains(kept), "{kept:?} missing from {all}");
         }
     }
@@ -1428,8 +1767,8 @@ Dec 10 21:04:56 this-pc sshd[pid]: y");
         assert_eq!(s, "org.freedesktop.DBus and xdg-desktop-portal-gtk and firefox.desktop");
         // ... but the host name standing as itself still goes.
         // ... but the host name standing as a word of its own still goes (an ordinary-word host is not looked for
-        // inside compounds such as `desktop.local`).
-        assert_eq!(scrub_for_claude("Dec 10 17:31:02 desktop app[1]: ping desktop now; desktop.local", &d), "Dec 10 17:31:02 this-pc app[pid]: ping this-pc now; desktop.local");
+        // inside compounds; `desktop.local` goes as the name of somebody's own computer).
+        assert_eq!(scrub_for_claude("Dec 10 17:31:02 desktop app[1]: ping desktop now; desktop.local", &d), "Dec 10 17:31:02 this-pc app[pid]: ping this-pc now; [name removed]");
         assert_eq!(scrub_for_claude("desktop kernel: usb 3-2: reset", &d), "this-pc kernel: usb 3-2: reset");
         let c = ScrubCtx::new(Path::new("/home/maren"), &["maren"], &["cachyos"]);
         assert_eq!(scrub_for_claude("linux-cachyos 6.12.1-2-cachyos loaded", &c), "linux-cachyos 6.12.1-2-cachyos loaded");
@@ -1471,7 +1810,7 @@ Dec 10 21:04:56 this-pc sshd[pid]: y");
         let c = ScrubCtx::new(Path::new("/home/maren"), &["maren"], &["nightowl"]);
         let s = scrub_for_claude("dhcp-nightowl got a lease; mail.nightowl.lan; nightowl.local; sync@nightowl.service; x_nightowl_y; /srv/nightowl/a", &c);
         assert!(!s.to_lowercase().contains("nightowl"), "{s}");
-        assert_eq!(s, "dhcp-this-pc got a lease; mail.this-pc.lan; this-pc.local; sync@this-pc.service; x_this-pc_y; /srv/this-pc/…");
+        assert_eq!(s, "dhcp-this-pc got a lease; [name removed]; this-pc.local; sync@this-pc.service; x_this-pc_y; /srv/[folder]/…");
         // Inside a longer word it is a different word.
         assert_eq!(scrub_for_claude("nightowls and thenightowl", &c), "this-pc and thenightowl");
         // The distribution's own id counts as an ordinary word too.
@@ -1536,7 +1875,7 @@ Dec 10 21:04:56 this-pc sshd[pid]: y");
     #[test]
     fn an_ordinary_host_called_home_leaves_paths_alone() {
         let c = ScrubCtx::new(Path::new("/home/maren"), &["maren"], &["home"]);
-        assert_eq!(scrub_for_claude("open /home/oskar/x\nat home now\n/srv/home/y", &c), "open /home/user/…\nat this-pc now\n/srv/home/…");
+        assert_eq!(scrub_for_claude("open /home/oskar/x\nat home now\n/srv/home/y", &c), "open /home/user/…\nat this-pc now\n/srv/[folder]/…");
     }
 
     #[test]

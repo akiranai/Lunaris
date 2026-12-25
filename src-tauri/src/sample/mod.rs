@@ -29,6 +29,7 @@ use disks::{Drive, Unmounted};
 use gpu::{Gpu, GpuSource};
 use serde::Serialize;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CpuView {
@@ -84,7 +85,8 @@ pub struct Sample {
     pub net: Rates2,
     pub batteries: Vec<battery::Battery>,
     pub locked: Vec<LockedView>,
-    /// Fans that are turning, and voltages the board names; empty until the board's driver is loaded.
+    /// Fans that are turning (or read 0 now and were turning earlier), and voltages the board names; empty until the
+    /// board's driver is loaded.
     pub fans: Vec<hwmon::Fan>,
     pub volts: Vec<hwmon::Volt>,
     pub uptime_secs: u64,
@@ -95,19 +97,21 @@ struct Previous {
     t_ms: i64,
     cpu: cpu::CpuTimes,
     io: disks::IoCounters,
-    net: net::NetCounters,
+    net: net::NetReading,
     energy_uj: Option<u64>,
 }
 
 pub struct Collector {
     root: PathBuf,
     gpus: Vec<Box<dyn GpuSource>>,
+    /// What UPower and HeadsetControl last said about connected devices (memory only; asked elsewhere).
+    devices: Option<Arc<crate::devbat::Devices>>,
     prev: Option<Previous>,
-    /// The fastest each fan has been seen since Lunaris started (for the Overview's fan bars).
+    /// The fastest each fan (by its id) has been seen since Lunaris started (for the Overview's fan bars).
     fan_max: std::collections::BTreeMap<String, u32>,
 }
 
-fn real_statvfs(path: &Path) -> Option<(u64, u64)> {
+fn real_statvfs(path: &Path) -> Option<disks::Space> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -116,7 +120,8 @@ fn real_statvfs(path: &Path) -> Option<(u64, u64)> {
         return None;
     }
     let unit = st.f_frsize as u64;
-    Some((st.f_blocks as u64 * unit, (st.f_blocks as u64).saturating_sub(st.f_bfree as u64) * unit))
+    // `f_bavail`, not `f_bfree`: what the owner can use, as `df` shows it.
+    Some(disks::Space { total: st.f_blocks as u64 * unit, used: (st.f_blocks as u64).saturating_sub(st.f_bfree as u64) * unit, avail: st.f_bavail as u64 * unit })
 }
 
 /// The processor package's energy counter and the value at which it wraps.
@@ -141,7 +146,12 @@ fn per_second(delta: u64, dt_ms: i64) -> u64 {
 
 impl Collector {
     pub fn new(root: PathBuf, gpus: Vec<Box<dyn GpuSource>>) -> Self {
-        Self { root, gpus, prev: None, fan_max: Default::default() }
+        Self { root, gpus, devices: None, prev: None, fan_max: Default::default() }
+    }
+
+    pub fn with_devices(mut self, devices: Arc<crate::devbat::Devices>) -> Self {
+        self.devices = Some(devices);
+        self
     }
 
     /// The real machine: graphics from NVIDIA's library and amdgpu sysfs.
@@ -164,7 +174,8 @@ impl Collector {
             let dt = now_ms - p.t_ms;
             (load, per_thread) = cpu::load_pct(&p.cpu, &times);
             io = Rates { read_bps: per_second(io_now.read_bytes.saturating_sub(p.io.read_bytes), dt), write_bps: per_second(io_now.write_bytes.saturating_sub(p.io.write_bytes), dt) };
-            net = Rates2 { rx_bps: per_second(net_now.rx.saturating_sub(p.net.rx), dt), tx_bps: per_second(net_now.tx.saturating_sub(p.net.tx), dt) };
+            let moved = net_now.moved_since(&p.net);
+            net = Rates2 { rx_bps: per_second(moved.rx, dt), tx_bps: per_second(moved.tx, dt) };
             if let (Some(before), Some((now, max)), true) = (p.energy_uj, energy, dt > 0) {
                 let used = if now >= before { now - before } else { max.saturating_sub(before).saturating_add(now) };
                 watts = Some((used as f64 / 1e6 / (dt as f64 / 1000.0)) as f32);
@@ -176,9 +187,11 @@ impl Collector {
 
         let m = mem::read_mem(root);
         let pr = pressure::read(root);
-        let (mut fans, volts) = (hwmon::fans(root), hwmon::volts(root));
+        let (mut fans, volts) = (hwmon::all_fans(root), hwmon::volts(root));
+        // A 0 from a fan that was never seen turning is an empty header, as a rule.
+        fans.retain(|f| f.rpm > 0 || self.fan_max.contains_key(&f.id));
         for f in &mut fans {
-            let top = self.fan_max.entry(f.label.clone()).or_insert(0);
+            let top = self.fan_max.entry(f.id.clone()).or_insert(0);
             *top = (*top).max(f.rpm);
             f.max_rpm = *top;
         }
@@ -191,7 +204,7 @@ impl Collector {
             unmounted: disks::unmounted_disks(root),
             io,
             net,
-            batteries: battery::batteries(root),
+            batteries: self.devices.as_ref().map_or_else(|| battery::batteries(root), |d| d.merged(now_ms.div_euclid(1000))),
             locked: locked_from(root, fans.is_empty(), volts.is_empty())
                 .into_iter()
                 .map(|(k, why)| LockedView {
@@ -354,6 +367,20 @@ mod tests {
         let b = c.collect(2000);
         let f = b.fans.iter().find(|f| f.label == "CPU Fan").unwrap();
         assert_eq!((f.rpm, f.max_rpm), (800, 1204), "the highest seen is kept");
+        // It stops: it stays in the list with 0. The empty headers never were in it.
+        put(t.path(), "sys/class/hwmon/hwmon3/fan1_input", "0\n");
+        let c = c.collect(3000);
+        assert_eq!(c.fans.iter().map(|f| f.rpm).collect::<Vec<_>>(), [0, 812, 640, 905]);
+    }
+
+    #[test]
+    fn two_chips_with_a_fan_1_each_keep_their_own_fastest_speed() {
+        let t = temp_copy("sysroot-board");
+        put(t.path(), "sys/class/hwmon/hwmon20/name", "examplehub\n");
+        put(t.path(), "sys/class/hwmon/hwmon20/fan2_input", "2900\n");
+        let s = Collector::new(t.path().to_path_buf(), vec![]).collect(1000);
+        let twos: Vec<u32> = s.fans.iter().filter(|f| f.label == "Fan 2").map(|f| f.max_rpm).collect();
+        assert_eq!(twos, [812, 2900]);
     }
 
     #[test]

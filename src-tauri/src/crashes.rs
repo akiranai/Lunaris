@@ -35,7 +35,7 @@ struct Row {
     exe: Option<String>,
 }
 
-fn signal_name(n: i64) -> String {
+pub(crate) fn signal_name(n: i64) -> String {
     match n {
         4 => "SIGILL".into(),
         6 => "SIGABRT".into(),
@@ -48,17 +48,16 @@ fn signal_name(n: i64) -> String {
 
 /// Every crash `coredumpctl` lists; empty when it is missing or fails.
 pub fn list_crashes(runner: &dyn Runner) -> Vec<Crash> {
+    list_crashes_checked(runner).unwrap_or_default()
+}
+
+/// The same, but `None` when `coredumpctl` is missing or fails. It also "fails" when it has no crash to list, and says so.
+pub fn list_crashes_checked(runner: &dyn Runner) -> Option<Vec<Crash>> {
     let argv: Vec<String> = ["coredumpctl", "list", "--json=short", "--no-pager"].map(String::from).into();
-    let Ok(out) = runner.run_c_locale(&argv) else { return Vec::new() };
-    let Ok(rows) = serde_json::from_slice::<Vec<Row>>(&out.stdout) else { return Vec::new() };
-    rows.into_iter()
-        .map(|r| Crash {
-            id: format!("{}-{}", r.time, r.pid),
-            time_s: r.time / 1_000_000,
-            exe: r.exe.unwrap_or_default(),
-            signal: r.sig.map(signal_name).unwrap_or_default(),
-        })
-        .collect()
+    let out = runner.run_c_locale(&argv).ok()?;
+    let Ok(rows) = serde_json::from_slice::<Vec<Row>>(&out.stdout) else { return String::from_utf8_lossy(&out.stderr).contains("No coredumps found").then(Vec::new) };
+    let crash = |r: Row| Crash { id: format!("{}-{}", r.time, r.pid), time_s: r.time / 1_000_000, exe: r.exe.unwrap_or_default(), signal: r.sig.map(signal_name).unwrap_or_default() };
+    Some(rows.into_iter().map(crash).collect())
 }
 
 /// Crashes after the install time that have not been announced yet.
@@ -94,6 +93,10 @@ mod tests {
     fn failure_or_garbage_is_empty() {
         assert!(list_crashes(&FakeRunner::new()).is_empty());
         assert!(list_crashes(&FakeRunner::new().reply(&["coredumpctl"], 1, b"not json", b"")).is_empty());
+        // Only "there are none" is known to be none.
+        assert_eq!(list_crashes_checked(&FakeRunner::new()), None);
+        assert_eq!(list_crashes_checked(&FakeRunner::new().reply(&["coredumpctl"], 1, b"", b"Failed to open the journal")), None);
+        assert_eq!(list_crashes_checked(&FakeRunner::new().reply(&["coredumpctl"], 1, b"", b"No coredumps found.\n")), Some(vec![]));
     }
 
     #[test]

@@ -4,11 +4,11 @@
 //! mounts, loads a driver or holds a lock.
 
 use super::catalogue::Family;
-use super::{DriveFacts, FindingFacts, KernelOrigin, Need, UsbFacts, UsbPort};
+use super::{DamagedFile, DriveFacts, FindingFacts, KernelOrigin, Need, UsbFacts, UsbPort};
 use crate::advice::fixit::{valid_unit, valid_word};
 use crate::crashes::{list_crashes, Crash};
 use crate::health::{verdict::Verdict as Health, DriveHealth};
-use crate::logs::{failed_units, FailedUnit, GroupDetail};
+use crate::logs::{failed_units, FailedUnit, GroupDetail, NamedFile};
 use crate::paths::tilde;
 use crate::runner::{Output, RunOpts, Runner, StreamHandle, DEFAULT_MAX_OUTPUT};
 use regex::Regex;
@@ -232,7 +232,7 @@ fn drive_of(name: &str) -> Option<String> {
     (1..=3).find_map(|i| c.get(i)).map(|m| m.as_str().to_string())
 }
 
-fn unescape_mount(s: &str) -> String {
+pub(crate) fn unescape_mount(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -267,14 +267,14 @@ fn mounts_of(wanted: &[String], mountinfo: &str, home: &Path) -> Vec<String> {
 }
 
 /// Device → mounts from mountinfo (via tilde); partition → drive → the Drives page's reading of `/dev/<drive>`.
-/// `health_ok` is `Some(verdict == Healthy)`, `None` when unknown or absent. A volume (`dm-N`, `mdN`) gets mounts
-/// only, and a line saying it has no health reading.
+/// `health_ok` is `Some(the drive's own verdict == Healthy)`, `None` when unknown or absent. A volume (`dm-N`, `mdN`)
+/// takes the reading of the one drive it sits on; over several it gets mounts only, and a line saying so.
 pub fn drive_facts(devices: &[String], mountinfo: &str, drives: &[DriveHealth], home: &Path) -> (Vec<DriveFacts>, Vec<String>) {
     drive_facts_in(devices, mountinfo, drives, home, Path::new("/sys/block"))
 }
 
 /// The name a device-mapper volume (`dm-0`) is mounted under, `/dev/mapper/<name>`, from `<block_root>/dm-N/dm/name`.
-fn mapper_source(block_root: &Path, name: &str) -> Option<String> {
+pub(crate) fn mapper_source(block_root: &Path, name: &str) -> Option<String> {
     let n = read_small(&block_root.join(name), "dm/name")?;
     (!n.is_empty() && n.len() <= 100 && n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))).then(|| format!("/dev/mapper/{n}"))
 }
@@ -297,13 +297,15 @@ pub fn drive_facts_in(devices: &[String], mountinfo: &str, drives: &[DriveHealth
             wanted.extend(mapper_source(block_root, name));
         }
         let mounts = mounts_of(&wanted, mountinfo, home);
-        let drive = drive_of(name);
+        // An encrypted volume or a volume group on one drive is that drive's; over several it is not known which.
+        let drive = drive_of(name).or_else(|| Some(crate::health::fscount::real_disks(block_root, name)).filter(|d| d.len() == 1 && d[0] != *name).map(|mut d| d.remove(0)));
         let health = drive.as_ref().and_then(|d| drives.iter().find(|h| h.device == format!("/dev/{d}")));
         let mut f = DriveFacts { device: device.clone(), mount: (!mounts.is_empty()).then(|| mounts.join(", ")), ..Default::default() };
         if let Some(h) = health {
             f.model = Some(h.model.clone()).filter(|m| !m.is_empty());
             f.health_word = Some(h.verdict.words().to_string());
-            f.health_ok = match h.verdict {
+            // Damaged files alone do not make it a failing drive.
+            f.health_ok = match h.own().0 {
                 Health::Unknown => None,
                 v => Some(v == Health::Healthy),
             };
@@ -313,8 +315,9 @@ pub fn drive_facts_in(devices: &[String], mountinfo: &str, drives: &[DriveHealth
         }
         match (&drive, health) {
             (None, _) => missing.push(format!("Lunaris cannot tell which drive {device} sits on, so it has no health reading for it.")),
-            (Some(d), None) => missing.push(format!("Lunaris has no health reading for /dev/{d}.")),
-            (Some(d), Some(h)) if h.verdict == Health::Unknown => missing.push(format!("The health of /dev/{d} is unknown: the drive did not report enough.")),
+            (Some(d), h) if h.is_none_or(|h| h.plain) && drives.iter().any(|h| h.device.is_empty()) => missing.push(format!("Lunaris cannot tell which of the listed drives /dev/{d} is, so it has no health reading for it.")),
+            (Some(d), h) if h.is_none_or(|h| h.plain) => missing.push(format!("Lunaris has no health reading for /dev/{d}.")),
+            (Some(d), Some(h)) if h.own().0 == Health::Unknown => missing.push(format!("The health of /dev/{d} is unknown: the drive did not report enough.")),
             _ => {}
         }
         out.push(f);
@@ -337,6 +340,75 @@ pub fn drive_devices(groups: &[GroupDetail]) -> Vec<String> {
         }
     }
     v
+}
+
+// ---- damaged files ----
+
+/// Where each Btrfs subvolume of `/dev/<device>` is mounted now, as (its number, mount point); a mount of only a
+/// part of one is left out, because the names in the log start at its top.
+fn subvolume_mounts(device: &str, mountinfo: &str, block_root: &Path) -> Vec<(u64, String)> {
+    let mut wanted = vec![format!("/dev/{device}")];
+    wanted.extend(mapper_source(block_root, device));
+    mountinfo
+        .lines()
+        .filter_map(|line| {
+            let (left, right) = line.split_once(" - ")?;
+            let mut r = right.split_whitespace();
+            let (fs, source, options) = (r.next()?, r.next()?, r.next()?);
+            let mut l = left.split_whitespace().skip(3);
+            let (top, point) = (l.next()?, l.next()?);
+            let option = |name: &str| options.split(',').find_map(|o| o.strip_prefix(name));
+            if fs != "btrfs" || !wanted.iter().any(|w| w == source) || option("subvol=") != Some(top) {
+                return None;
+            }
+            Some((option("subvolid=")?.parse().ok()?, unescape_mount(point)))
+        })
+        .collect()
+}
+
+/// A file called only by its checksum, as program stores name theirs: any other name says more.
+fn is_hash_name(path: &str) -> bool {
+    let stem = path.rsplit('/').next().unwrap_or(path).split('.').next().unwrap_or("");
+    stem.len() >= 32 && stem.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The damaged files the groups' lines name, newest first, each once: a snapshot repeats a file under the same name
+/// and inode, and a file with several names (hard links) is still one file. A name in a part of the drive that is
+/// mounted now is written in full, the home folder as `~`.
+pub fn damaged_files(groups: &[GroupDetail], mountinfo: &str, home: &Path, block_root: &Path) -> Vec<DamagedFile> {
+    let mut files: Vec<Vec<&NamedFile>> = Vec::new();
+    for n in groups.iter().flat_map(|g| g.files.iter()) {
+        let same = |f: &Vec<&NamedFile>| f.iter().any(|x| x.device == n.device && x.inode == n.inode && (x.root == n.root || x.path == n.path));
+        // A line can join two files met apart until now (a second name, seen in a snapshot first): they become one, at the newer place.
+        let Some(first) = files.iter().position(same) else {
+            files.push(vec![n]);
+            continue;
+        };
+        while let Some(later) = files.iter().skip(first + 1).position(same) {
+            let mut other = files.remove(first + 1 + later);
+            files[first].append(&mut other);
+        }
+        files[first].push(n);
+    }
+    files
+        .iter()
+        .filter_map(|f| {
+            let mounts = subvolume_mounts(&f[0].device, mountinfo, block_root);
+            let mut names: Vec<(bool, bool, String)> = f
+                .iter()
+                .map(|n| match mounts.iter().find(|(id, _)| *id == n.root) {
+                    Some((_, point)) => (false, is_hash_name(&n.path), tilde(&Path::new(point).join(&n.path), home)),
+                    None => (true, is_hash_name(&n.path), n.path.clone()),
+                })
+                .collect();
+            names.sort();
+            let (elsewhere, _, name) = names.into_iter().next()?;
+            let mut paths: Vec<&str> = f.iter().map(|n| n.path.as_str()).collect();
+            paths.sort_unstable();
+            paths.dedup();
+            Some(DamagedFile { name, other_names: paths.len() - 1, in_use: (!mounts.is_empty()).then_some(!elsewhere) })
+        })
+        .collect()
 }
 
 // ---- programs and services ----
@@ -493,6 +565,7 @@ impl FactSources {
             if devices.is_empty() {
                 facts.missing.push("Lunaris could not find which drive the message was about.".into());
             }
+            facts.damaged = damaged_files(groups, &self.mountinfo, &self.home, &self.block_root);
         }
         if f.needs.iter().any(|n| matches!(n, Need::Program | Need::Service)) {
             let (programs, crashed, units) = program_facts(groups, &self.crashes, &self.failed);

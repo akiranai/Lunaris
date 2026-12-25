@@ -116,7 +116,7 @@ struct Open {
 }
 
 fn blank(name: OsString, kind: NodeKind) -> Node {
-    Node { name, kind, size: 0, files: 0, mtime_s: 0, unreadable: false, snapshot_stub: false, children: Vec::new() }
+    Node { name, kind, size: 0, files: 0, mtime_s: 0, unreadable: false, snapshot_stub: false, models: false, children: Vec::new() }
 }
 
 /// Adds `child` to the directory on top of the stack. Finished children of the
@@ -126,6 +126,7 @@ fn attach(stack: &mut [Open], child: Node, emit: &mut Option<&mut dyn FnMut(Node
     let top = &mut stack.last_mut().expect("root stays on the stack").node;
     top.size = top.size.saturating_add(child.size);
     top.files = top.files.saturating_add(child.files);
+    top.models |= child.models;
     match emit {
         Some(f) if at_root => f(child),
         _ => top.children.push(child),
@@ -206,6 +207,7 @@ pub fn parse_find_stream_into(
             continue;
         }
         node.files = 1;
+        node.models = rec.kind == NodeKind::File && super::models::is_model_file(&rec.path, own);
         if rec.nlink <= 1 || seen.insert((rec.dev, rec.ino)) {
             node.size = own;
             bytes = bytes.saturating_add(own);
@@ -385,6 +387,19 @@ mod tests {
         let st = parse_find_stream_into(Fail(rec("d", 8, 1, 2, b"/m")), Path::new("/m"), None, &|_| {});
         assert!(st.read_error);
         assert!(!parse_find_stream_into(sample().as_slice(), Path::new("/m"), None, &|_| {}).read_error);
+    }
+
+    #[test]
+    fn folders_that_hold_a_model_file_are_marked_here_too() {
+        let blocks = crate::scan::models::MODEL_MIN / 512 + 1;
+        let mut s = rec("d", 8, 1, 2, b"/m");
+        for (i, (kind, b, p)) in [("d", 8, "/m/a"), ("d", 8, "/m/a/b"), ("f", blocks, "/m/a/b/x.gguf"), ("d", 8, "/m/c"), ("f", blocks, "/m/c/film.mkv")].iter().enumerate() {
+            s.extend(rec(kind, *b, i as u64 + 2, 1, p.as_bytes()));
+        }
+        let t = parse_find_stream(s.as_slice(), Path::new("/m"), &|_| {});
+        let a = child(&t, b"a");
+        assert!(a.models && child(a, b"b").models && child(child(a, b"b"), b"x.gguf").models);
+        assert!(!child(&t, b"c").models);
     }
 
     #[test]

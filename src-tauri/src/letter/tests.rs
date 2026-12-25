@@ -62,6 +62,18 @@ fn a_full_month_gives_every_line() {
 }
 
 #[test]
+fn a_change_of_free_space_weighs_by_its_size_not_by_its_number() {
+    let w = |title: &str| weight(&ev(0, "drive", title));
+    let fell = |size: &str| w(&format!("Free space on the main drive fell by about {size}"));
+    assert!(fell("1.18 TB") > fell("9 GB") && fell("9 GB") > fell("1.2 GB") && fell("63.3 GB") > fell("9.95 GB"));
+    assert!(fell("5.10 GB") > fell("900 MB"));
+    // Everything else is counted as before.
+    assert_eq!(weight(&ev(0, "updates", "Updated 40 packages, installed 2 packages")) - weight(&ev(0, "updates", "Updated 3 packages")), 37);
+    assert_eq!(weight(&ev(0, "crashes", "example crashed")), 70);
+    assert_eq!(weight(&ev(0, "power", "Back on after 9 h")), 0);
+}
+
+#[test]
 fn a_missing_source_is_left_out_and_never_zero() {
     let mut inp = full();
     inp.free.clear();
@@ -213,17 +225,40 @@ fn a_month_that_was_tried_is_not_tried_again() {
 #[test]
 fn the_ledger_notes_one_reading_a_day_and_survives_a_restart() {
     let d = tempfile::tempdir().unwrap();
-    let path = d.path().join(DAYS_FILE);
-    let l = Ledger::open(path.clone());
-    let body = l.note(100, 5).expect("the first reading of a day is kept");
-    assert!(l.note(100, 6).is_none(), "one a day");
-    assert!(l.note(99, 6).is_none(), "an earlier day (the clock went back) is not added");
-    crate::history::ring::save_bytes(&path, &body).unwrap();
-    let again = Ledger::open(path);
+    let l = Ledger::open(d.path());
+    let body = l.note(100, 5, 0).expect("the first reading of a day is kept");
+    assert!(l.note(100, 6, 0).is_none(), "one a day");
+    assert!(l.note(99, 6, 0).is_none(), "an earlier day (the clock went back) is not added");
+    crate::history::ring::save_bytes(l.path(), &body).unwrap();
+    let again = Ledger::open(d.path());
     assert_eq!(again.days(), vec![FreeDay { d: 100, free: 5 }]);
-    assert!(again.note(100, 9).is_none());
-    assert!(again.note(101, 9).is_some());
+    assert!(again.note(100, 9, 0).is_none());
+    assert!(again.note(101, 9, 0).is_some());
     assert_eq!(again.days().len(), 2);
+}
+
+#[test]
+fn the_old_day_list_is_brought_over_once_and_left_as_it_was_also_after_going_back_and_forth() {
+    let d = tempfile::tempdir().unwrap();
+    let old = d.path().join(OLD_DAYS_FILE);
+    let before = br#"{"days":[{"d":100,"free":500},{"d":101,"free":30}]}"#;
+    std::fs::write(&old, before).unwrap();
+    let l = Ledger::open(d.path());
+    let body = l.note(102, 440, 50).unwrap();
+    let brought = vec![FreeDay { d: 100, free: 450 }, FreeDay { d: 101, free: 0 }, FreeDay { d: 102, free: 440 }];
+    assert_eq!(l.days(), brought);
+    // Closed before it was written: the next run brings the untouched old list over again, from the start.
+    let l = Ledger::open(d.path());
+    assert_eq!(l.note(102, 440, 50).as_deref(), Some(body.as_slice()));
+    crate::history::ring::save_bytes(l.path(), &body).unwrap();
+    assert_eq!(std::fs::read(&old).unwrap(), before, "the old version still finds its own list");
+    // The old version runs for a while and notes a day its own way; then this one again.
+    std::fs::write(&old, br#"{"days":[{"d":100,"free":500},{"d":101,"free":30},{"d":103,"free":480}]}"#).unwrap();
+    let again = Ledger::open(d.path());
+    assert_eq!(again.days(), brought, "nothing is brought over twice");
+    again.note(104, 430, 50).unwrap();
+    assert_eq!(again.days()[..3], brought[..]);
+    assert_eq!(again.days().len(), 4);
 }
 
 #[test]

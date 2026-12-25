@@ -5,7 +5,8 @@
 
 use crate::actionlog::{self, ActionEntry};
 use crate::paths::Paths;
-use crate::scan::{contains_protected, is_protected, parse_mounts, Entry, NodeKind, ScanState};
+use crate::scan::models::{in_store, models_in, Models, CANNOT_TELL, HOLDS_MODELS, IS_MODEL};
+use crate::scan::{contains_protected, holds_trash, is_in_trash, is_protected, parse_mounts, Entry, NodeKind, ScanState, Trashes};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -29,7 +30,15 @@ impl Env {
     pub fn new(home: PathBuf, protected: Vec<PathBuf>, mounts_text: &str) -> Env {
         Env { home, protected, mounts: parse_mounts(mounts_text).into_iter().map(|m| m.point).collect() }
     }
+
+    /// The trash folders, looked up now.
+    pub fn trashes(&self) -> Trashes {
+        Trashes::with_mounts(&self.home, &self.mounts)
+    }
 }
+
+pub const ALREADY: &str = "This is already in the trash.";
+pub const HOLDS_TRASH: &str = "This folder holds the trash, so Lunaris will not move it.";
 
 /// The scan tree as the checks see it.
 pub trait Tree {
@@ -151,6 +160,13 @@ pub fn check(raw: &str, env: &Env, tree: &dyn Tree) -> Result<Entry, String> {
     if !p.starts_with(&env.home) {
         return refuse("That item is outside your home folder, so Lunaris will not move it.");
     }
+    let trashes = env.trashes();
+    if is_in_trash(&p, &trashes) {
+        return refuse(ALREADY);
+    }
+    if holds_trash(&p, &trashes) {
+        return refuse(HOLDS_TRASH);
+    }
     if is_protected(&p, &env.protected) {
         return refuse("This folder is protected, so Lunaris will not move it.");
     }
@@ -174,6 +190,9 @@ pub fn check(raw: &str, env: &Env, tree: &dyn Tree) -> Result<Entry, String> {
     }
     if e.holds_protected {
         return refuse("This folder contains a protected folder, so Lunaris will not move it.");
+    }
+    if e.models || in_store(&p) {
+        return refuse(if e.kind == NodeKind::Dir { HOLDS_MODELS } else { IS_MODEL });
     }
     if e.view_only {
         return refuse("This part of the drive is view-only in Lunaris.");
@@ -336,9 +355,9 @@ impl Trashcan {
 /// Both the Storage page's confirm and the duplicate finder's confirm end here.
 pub fn move_checked(path: &Path, env: &Env, tree: &dyn Tree, trasher: &dyn Trasher, paths: &Paths, now: i64) -> Result<Done, String> {
     let target = path.to_string_lossy().into_owned();
-    let log = |ok: bool, freed: u64, message: String| actionlog::append(paths, &ActionEntry { time: now, action: "trash".into(), target: target.clone(), freed_bytes: freed, ok, message });
+    let log = |ok: bool, message: String| actionlog::append(paths, &ActionEntry { time: now, action: "trash".into(), target: target.clone(), freed_bytes: 0, ok, message });
     let refused = |m: String| {
-        let logged = log(false, 0, m.clone());
+        let logged = log(false, m.clone());
         Err(if logged.is_err() { format!("{m} The action log could not be written.") } else { m })
     };
     let e = match check(&path.to_string_lossy(), env, tree) {
@@ -354,10 +373,11 @@ pub fn move_checked(path: &Path, env: &Env, tree: &dyn Tree, trasher: &dyn Trash
     let kind_note = if e.kind == NodeKind::Symlink { " (a link)" } else { "" };
     let result = trasher.trash(&real);
     let (ok, message) = match &result {
+        Ok(()) if e.size > 0 => (true, format!("Moved to the trash{kind_note}. {}", actionlog::moved_text(e.size))),
         Ok(()) => (true, format!("Moved to the trash{kind_note}")),
         Err(m) => (false, m.clone()),
     };
-    let logged = log(ok, if ok { e.size } else { 0 }, message);
+    let logged = log(ok, message);
     if let Err(m) = result {
         return Err(if logged.is_err() { format!("{m} The action log could not be written.") } else { m });
     }
@@ -431,6 +451,13 @@ pub fn resolve_real(path: &Path, kind: NodeKind, env: &Env) -> Result<PathBuf, S
     let canonical = |list: &[PathBuf]| -> Vec<PathBuf> {
         list.iter().cloned().chain(list.iter().filter_map(|p| std::fs::canonicalize(p).ok())).collect()
     };
+    let trashes = env.trashes();
+    if is_in_trash(&target, &trashes) || is_in_trash(path, &trashes) {
+        return refuse(ALREADY);
+    }
+    if holds_trash(&target, &trashes) {
+        return refuse(HOLDS_TRASH);
+    }
     let protected = canonical(&env.protected);
     let mounts = canonical(&env.mounts);
     if is_protected(&target, &protected) || is_protected(path, &protected) {
@@ -445,6 +472,12 @@ pub fn resolve_real(path: &Path, kind: NodeKind, env: &Env) -> Result<PathBuf, S
     let m = std::fs::symlink_metadata(&target).map_err(|_| gone())?;
     if !kind_matches(&m, kind) {
         return refuse("That item has changed since the scan (it is a different kind of thing now). Scan again.");
+    }
+    // The folder as it is now, not as the scan saw it: a model may have been downloaded since.
+    match models_in(&target) {
+        Models::None => {}
+        Models::Some => return refuse(if m.is_dir() { HOLDS_MODELS } else { IS_MODEL }),
+        Models::CannotTell => return refuse(CANNOT_TELL),
     }
     // What remains: a window of microseconds between this last look and the
     // move itself, in which a parent folder could still be swapped for a link.
@@ -486,6 +519,7 @@ mod tests {
             mtime_s: 0,
             protected: false,
             holds_protected: false,
+            models: false,
             unreadable: false,
             snapshot_stub: false,
             bucket_count: 0,
@@ -611,6 +645,58 @@ mod tests {
         // Even if the tree forgot to flag it.
         let t = FakeTree::with(vec![entry("/h/u/.cache/huggingface/x", |_| {})]);
         assert!(check("/h/u/.cache/huggingface/x", &env(), &t).is_err());
+    }
+
+    #[test]
+    fn trash_refuses_what_is_already_in_a_trash_and_the_trash_itself() {
+        let already = "This is already in the trash.";
+        let all = ["/h/u/.local/share/Trash", "/h/u/.local/share/Trash/files/a", "/h/u/.local/share", "/h/u/Games/.Trash-1000/files/b", "/h/u/Games/.Trash/1000/files/c", "/h/u/Videos/.Trash-1000/d"];
+        let t = FakeTree::with(all.iter().map(|p| entry(p, |_| {})).collect());
+        for p in [all[0], all[1], all[3], all[4], all[5]] {
+            assert_eq!(check(p, &env(), &t).unwrap_err(), already, "{p}");
+        }
+        assert_eq!(check(all[2], &env(), &t).unwrap_err(), "This folder holds the trash, so Lunaris will not move it.");
+    }
+
+    #[test]
+    fn the_last_look_at_the_real_files_refuses_the_trash_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("real/u/.local/share/Trash/files")).unwrap();
+        std::fs::write(root.join("real/u/.local/share/Trash/files/a"), b"x").unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("homes")).unwrap();
+        for home in [root.join("real/u"), root.join("homes/u")] {
+            let env = Env { home: home.clone(), protected: vec![], mounts: vec![] };
+            assert_eq!(resolve_real(&home.join(".local/share/Trash/files/a"), NodeKind::File, &env).unwrap_err(), "This is already in the trash.");
+        }
+    }
+
+    #[test]
+    fn a_model_file_and_a_folder_that_holds_one_are_refused_from_the_scan() {
+        let t = FakeTree::with(vec![entry("/h/u/Videos", |e| e.models = true), entry("/h/u/Videos/m.gguf", |e| { e.models = true; e.kind = NodeKind::File; })]);
+        assert_eq!(check("/h/u/Videos", &env(), &t).unwrap_err(), "This folder holds AI model files, so Lunaris will not move it.");
+        assert_eq!(check("/h/u/Videos/m.gguf", &env(), &t).unwrap_err(), "This is an AI model file, so Lunaris will not move it.");
+    }
+
+    #[test]
+    fn the_last_look_finds_models_the_scan_never_saw() {
+        use crate::scan::models::{testing::model, MODEL_MIN};
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, _root, env) = real_setup();
+        let home = &env.home;
+        std::fs::create_dir_all(home.join("work/deep/er")).unwrap();
+        std::fs::create_dir_all(home.join("shut/in")).unwrap();
+        assert!(resolve_real(&home.join("work"), NodeKind::Dir, &env).is_ok());
+        // Downloaded after the scan, so the map knows nothing of it.
+        let m = model(&home.join("work/deep/er/new.safetensors"), MODEL_MIN);
+        assert_eq!(resolve_real(&home.join("work"), NodeKind::Dir, &env).unwrap_err(), "This folder holds AI model files, so Lunaris will not move it.");
+        assert_eq!(resolve_real(&m, NodeKind::File, &env).unwrap_err(), "This is an AI model file, so Lunaris will not move it.");
+        let small = model(&home.join("work/small.safetensors"), MODEL_MIN - 1);
+        assert!(resolve_real(&small, NodeKind::File, &env).is_ok());
+        std::fs::set_permissions(home.join("shut/in"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let shut = resolve_real(&home.join("shut"), NodeKind::Dir, &env);
+        std::fs::set_permissions(home.join("shut/in"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(shut.unwrap_err().contains("cannot tell"));
     }
 
     #[test]
@@ -799,7 +885,8 @@ mod tests {
         tc.confirm(&p.token, &env(), &t, &trasher(false), &paths, 1234).unwrap();
         let text = std::fs::read_to_string(actionlog::log_path(&paths)).unwrap();
         let e: ActionEntry = serde_json::from_str(text.lines().next().unwrap()).unwrap();
-        assert_eq!((e.time, e.action.as_str(), e.ok, e.freed_bytes), (1234, "trash", true, 4096));
+        assert_eq!((e.time, e.action.as_str(), e.ok, e.freed_bytes), (1234, "trash", true, 0), "nothing is free yet");
+        assert_eq!(e.message, "Moved to the trash. 4.00 KB moved. No space is freed until the trash is emptied.");
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 use crate::config::Config;
 use crate::paths::Paths;
-use crate::scan::{builtin_protected, contains_protected, is_protected};
+use crate::scan::{contains_protected, is_protected, protected_here};
 use serde::Serialize;
 use std::path::PathBuf;
 
@@ -13,6 +13,8 @@ use std::path::PathBuf;
 pub enum Tier {
     Leftover,
     Optional,
+    /// The owner's own decision: does not come back by itself, so it is never ticked and never counted as safe.
+    Choice,
     Protected,
 }
 
@@ -39,9 +41,9 @@ pub struct CatalogEntry {
     pub busy_if_running: &'static [&'static str],
 }
 
-/// Built-in protected folders plus the owner's additions.
+/// The protected folders of this computer plus the owner's additions.
 pub fn protected_list(p: &Paths, cfg: &Config) -> Vec<PathBuf> {
-    let mut v = builtin_protected(&p.home);
+    let mut v = protected_here(&p.home);
     v.extend(cfg.protected_paths.iter().cloned());
     v
 }
@@ -70,15 +72,15 @@ fn entry(id: &'static str, label: &'static str, explain: &'static str, tier: Tie
 /// whose folders are protected (built-in or added by the owner), or contain a
 /// protected folder, is left out entirely.
 pub fn catalog(p: &Paths, cfg: &Config) -> Vec<CatalogEntry> {
-    use Tier::{Leftover as L, Optional as O};
+    use Tier::{Choice as C, Leftover as L, Optional as O};
     let c = |id, label, explain, tier, rel: &[&str], busy| entry(id, label, explain, tier, contents(p, rel), busy);
     let all = vec![
         entry("pkg-cache", "Old package versions", "Older copies of programs that stay on disk after updates. The two newest versions of each installed program are kept, so you can still go back.", L, Method::PaccacheOld, &[]),
-        entry("orphans", "Packages nothing needs any more", "Programs and libraries that were installed only to support something you have since removed. You can untick single packages.", L, Method::Orphans, &[]),
+        entry("orphans", "Packages nothing needs any more", "No other installed program needs these any more. You may still use some of them yourself, such as developer tools, so look through the list first and tick only what you do not need.", C, Method::Orphans, &[]),
         c("aur-builds", "Build leftovers from community packages", "Source code and build folders that the package helpers paru and yay keep after installing community-made programs. They are downloaded again when needed.", L, &[".cache/paru/clone", ".cache/yay"], &[]),
         entry("journal", "System logs older than 4 weeks", "The size shown is the whole system log; only the part older than four weeks is removed.", L, Method::JournalVacuum, &[]),
         c("thumbnails", "Image preview thumbnails", "Small previews of your pictures made by the file manager. They are made again when you open a folder.", L, &[".cache/thumbnails"], &[]),
-        entry("trash", "Trash", "Everything you moved to the trash, on every drive. Emptying it removes those files for good.", L, Method::EmptyTrash, &[]),
+        entry("trash", "Trash", "The last place things can be brought back from, including what Lunaris moved there. Emptying it removes everything in it for good, on every drive.", C, Method::EmptyTrash, &[]),
         c("pip", "Python package downloads (pip)", "Packages pip downloaded earlier. They are downloaded again next time.", O, &[".cache/pip"], &[]),
         c("uv", "Python tool downloads (uv)", "Packages and Python versions that uv downloaded earlier.", O, &[".cache/uv"], &[]),
         c("pnpm", "JavaScript package downloads (pnpm)", "Packages pnpm downloaded earlier.", O, &[".cache/pnpm"], &[]),
@@ -121,7 +123,8 @@ mod tests {
     fn ids_and_tiers_follow_the_spec() {
         let c = cat(&Config::default());
         let ids = |t: Tier| c.iter().filter(|e| e.tier == t).map(|e| e.id).collect::<Vec<_>>();
-        assert_eq!(ids(Tier::Leftover), ["pkg-cache", "orphans", "aur-builds", "journal", "thumbnails", "trash"]);
+        assert_eq!(ids(Tier::Leftover), ["pkg-cache", "aur-builds", "journal", "thumbnails"]);
+        assert_eq!(ids(Tier::Choice), ["orphans", "trash"]);
         assert_eq!(
             ids(Tier::Optional),
             ["pip", "uv", "pnpm", "npm", "go-build", "electron", "playwright", "debuginfod", "zen", "firefox", "chromium", "chrome", "brave", "spotify", "gpu-shaders"]

@@ -32,8 +32,19 @@ fn home() -> Home {
     file(&root.join(".cache/huggingface/hub/model.bin"), 10_000);
     file(&root.join(".local/share/Trash/files/old.txt"), 8000);
     file(&root.join(".local/share/Trash/info/old.txt.trashinfo"), 100);
+    for name in ["lib32-barlib", "libfoo-extra", "zzz-old-tool", "gtk2-compat"] {
+        record(&p, name, &format!("usr/bin/{name}"));
+    }
     let lock = root.join("db.lck");
     Home { _d: d, p, lock }
+}
+
+/// A package record in the made-up home folder, as the package manager writes them.
+fn record(p: &Paths, name: &str, owns: &str) {
+    let dir = p.home.join(format!("package-records/{name}-1-1"));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("desc"), format!("%NAME%\n{name}\n\n%VERSION%\n1-1\n\n%REASON%\n1\n\n%VALIDATION%\npgp\n\n")).unwrap();
+    fs::write(dir.join("files"), format!("%FILES%\n{owns}\n")).unwrap();
 }
 
 fn fake() -> FakeRunner {
@@ -41,6 +52,7 @@ fn fake() -> FakeRunner {
         .reply(&["gio", "version"], 0, b"2.80\n", b"")
         .reply(&["paccache", "-dk2"], 0, &fx("paccache-dk2.txt"), b"")
         .reply(&["paccache", "-duk0"], 0, &fx("paccache-duk0.txt"), b"")
+        .reply(&["paccache", "-duk2"], 0, b"==> no candidate packages found for pruning\n", b"")
         .reply(&["pacman", "-Qdtq"], 0, &fx("qdtq.txt"), b"")
         .reply(&["pacman", "-Qi"], 0, &fx("qi.txt"), b"")
         .reply(&["journalctl", "--disk-usage"], 0, b"Archived and active journals take up 45.1M in the file system.\n", b"")
@@ -79,6 +91,52 @@ fn only_leftovers_ticked() {
     assert!(item(&p, "thumbnails").ticked_by_default);
     assert!(!item(&p, "pip").ticked_by_default);
     assert_eq!(item(&p, "pip").tier, Tier::Optional);
+}
+
+#[test]
+fn the_trash_is_never_ticked_and_never_counted_as_safe_to_clear() {
+    let h = home();
+    let store = PreviewStore::new(PromptGate::new());
+    let p = prev(&h, &fake(), &[], &store);
+    let t = item(&p, "trash");
+    assert!(!t.ticked_by_default && t.disabled_reason.is_none(), "it can be chosen, never by default");
+    assert_ne!(t.tier, Tier::Leftover, "not under \"Safe to clear. Ticked for you.\"");
+    assert!(t.explain.contains("last place") && t.explain.contains("Lunaris moved") && t.explain.contains("for good"), "{}", t.explain);
+    // What the Overview and the advice call "safe to clear" is what is ticked, no more.
+    let ticked: u64 = p.items.iter().filter(|i| i.ticked_by_default && !i.upper_bound).filter_map(|i| i.size).sum();
+    assert_eq!(store.leftovers_counter().load(std::sync::atomic::Ordering::Relaxed), ticked);
+    // Emptying the trash gives space back, but takes nothing off that figure.
+    file(&h.p.home.join(".local/share/Trash/files/more"), 50_000);
+    let r = run(&h, &p.token, &sel(&["trash", "thumbnails"]), &store, &EmptyingRunner(fake(), h.p.home.join(".local/share/Trash/files"))).unwrap();
+    let freed = |id: &str| r.iter().find(|x| x.id == id).unwrap().freed;
+    assert!(freed("trash") > 50_000 && freed("thumbnails") > 0, "{r:?}");
+    assert_eq!(store.leftovers_counter().load(std::sync::atomic::Ordering::Relaxed), ticked - freed("thumbnails"));
+}
+
+/// Really empties the folder it is given when the trash tool is run.
+struct EmptyingRunner(FakeRunner, PathBuf);
+impl Runner for EmptyingRunner {
+    fn run(&self, a: &[String]) -> std::io::Result<crate::runner::Output> {
+        if a.last().is_some_and(|x| x == "--empty") {
+            fs::remove_dir_all(&self.1)?;
+            fs::create_dir(&self.1)?;
+        }
+        self.0.run(a)
+    }
+    fn stream(&self, a: &[String]) -> std::io::Result<crate::runner::StreamHandle> {
+        self.0.stream(a)
+    }
+}
+
+#[test]
+fn the_trash_is_emptied_before_anything_is_moved_into_it() {
+    let (h, _s) = games_home();
+    let pr = empty_proc();
+    let store = gstore(pr.path(), fake_trash);
+    let p = prev(&h, &fake(), &[], &store);
+    // Ticked the other way round: a Proton folder that goes to the trash must still be there afterwards.
+    let r = run(&h, &p.token, &sel(&["game:proton:200", "thumbnails", "trash"]), &store, &fake()).unwrap();
+    assert_eq!(r[0].id, "trash", "{r:?}");
 }
 
 #[test]
@@ -142,7 +200,138 @@ fn orphans_parsed_with_sizes() {
     assert_eq!(names, ["lib32-barlib", "libfoo-extra", "zzz-old-tool", "gtk2-compat"], "largest first");
     assert_eq!(o.details[0].size, (1.25 * 1073741824.0) as u64);
     assert_eq!(o.size, Some(o.details.iter().map(|d| d.size).sum()));
-    assert_eq!(o.commands, ["/usr/bin/pkexec /usr/bin/pacman -Rn --noconfirm -- lib32-barlib libfoo-extra zzz-old-tool gtk2-compat"]);
+    assert_eq!(o.commands, ["/usr/bin/pkexec /usr/bin/pacman -R --noconfirm -- lib32-barlib libfoo-extra zzz-old-tool gtk2-compat"]);
+}
+
+// ---- packages nothing needs: the Apps page's rules, looked at twice ----
+
+#[test]
+fn unneeded_packages_are_the_owners_choice_never_ticked() {
+    let h = home();
+    let p = prev(&h, &fake(), &[], &PreviewStore::new(PromptGate::new()));
+    let o = item(&p, "orphans");
+    assert!(!o.ticked_by_default && o.disabled_reason.is_none() && o.tier == Tier::Choice);
+    assert!(o.explain.contains("developer tools"), "says that they may still be in use: {}", o.explain);
+    assert!(o.kept.is_empty());
+}
+
+/// zzz-old-tool runs right now, gtk2-compat is a part of the running desktop.
+fn busy_packages(p: &Paths) -> (crate::apps::Env, Vec<PathBuf>) {
+    let (mut env, _) = store::test_packages(p);
+    env.desktop_programs = vec!["/usr/bin/gtk2-compat".into()];
+    env.self_exe = Some("/usr/bin/lunaris-by-another-name".into());
+    (env, vec!["/usr/bin/zzz-old-tool".into(), "/usr/bin/lunaris-by-another-name".into()])
+}
+
+#[test]
+fn a_package_the_apps_page_would_lock_is_kept_and_says_why() {
+    use crate::apps::protect;
+    let h = home();
+    let listed = b"libfoo-extra\nzzz-old-tool\nlib32-barlib\ngtk2-compat\nsof-firmware\nlunaris-git\nno-record\n";
+    record(&h.p, "sof-firmware", "usr/lib/firmware/sof");
+    record(&h.p, "lunaris-git", "usr/bin/lunaris-by-another-name");
+    record(&h.p, "needs-it", "usr/bin/needs-it");
+    let desc = h.p.home.join("package-records/needs-it-1-1/desc");
+    fs::write(&desc, fs::read_to_string(&desc).unwrap() + "%DEPENDS%\nlib32-barlib>=1\n\n").unwrap();
+    let r = fake().reply(&["pacman", "-Qdtq"], 0, listed, b"");
+    let store = PreviewStore::new(PromptGate::new()).with_hooks(store::Hooks { packages: busy_packages, ..Default::default() });
+    let p = prev(&h, &r, &[], &store);
+    let o = item(&p, "orphans");
+    assert_eq!(o.details.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["libfoo-extra"]);
+    let kept: Vec<(&str, &str)> = o.kept.iter().map(|k| (k.name.as_str(), k.reason.as_str())).collect();
+    assert_eq!(
+        kept,
+        [
+            ("zzz-old-tool", protect::CLOSE_FIRST),
+            ("lib32-barlib", protect::NEEDED_BY_OTHERS),
+            ("gtk2-compat", protect::DESKTOP_IN_USE),
+            ("sof-firmware", protect::SYSTEM_NEEDS),
+            ("lunaris-git", protect::LUNARIS_ITSELF),
+            ("no-record", "Lunaris could not find its record"),
+        ]
+    );
+    assert_eq!(o.commands, ["/usr/bin/pkexec /usr/bin/pacman -R --noconfirm -- libfoo-extra"]);
+    assert_eq!(o.size, Some(o.details[0].size), "what stays is not counted");
+    run(&h, &p.token, &sel(&["orphans"]), &store, &r).unwrap();
+    assert_eq!(pkexec_calls(&r), vec![elevate::pacman_remove_exact(&["libfoo-extra".to_string()]).unwrap()]);
+}
+
+#[test]
+fn a_list_where_everything_is_kept_offers_nothing() {
+    let h = home();
+    let r = fake().reply(&["pacman", "-Qdtq"], 0, b"gtk2-compat\n", b"");
+    let store = PreviewStore::new(PromptGate::new()).with_hooks(store::Hooks { packages: busy_packages, ..Default::default() });
+    let p = prev(&h, &r, &[], &store);
+    let o = item(&p, "orphans");
+    assert!(o.disabled_reason.is_some() && o.details.is_empty() && o.kept.len() == 1 && o.commands.is_empty(), "{o:?}");
+}
+
+#[test]
+fn records_that_cannot_be_read_switch_the_package_row_off() {
+    let h = home();
+    let store = PreviewStore::new(PromptGate::new());
+    let r = fake();
+    let good = prev(&h, &r, &[], &store);
+    fs::write(h.p.home.join("package-records/zzz-old-tool-1-1/desc"), "%NAME%\nzzz-old").unwrap();
+    let p = prev(&h, &r, &[], &store);
+    assert!(item(&p, "orphans").disabled_reason.as_deref().unwrap().contains("could not be read"));
+    // And when they became unreadable after the list was shown, nothing goes.
+    let res = run(&h, &good.token, &sel(&["orphans"]), &store, &r).unwrap();
+    assert!(res[0].skipped && res[0].message.contains("could not be read"), "{res:?}");
+    fs::remove_dir_all(h.p.home.join("package-records")).unwrap();
+    assert!(item(&prev(&h, &r, &[], &store), "orphans").disabled_reason.is_some(), "no records at all");
+    assert!(pkexec_calls(&r).is_empty());
+}
+
+#[test]
+fn at_confirm_only_what_is_on_both_lists_goes_and_the_rest_is_named() {
+    let h = home();
+    let store = PreviewStore::new(PromptGate::new());
+    let p = prev(&h, &fake(), &[], &store);
+    // Since then something came to need libfoo-extra, and another package turned up that nobody agreed to.
+    record(&h.p, "newcomer", "usr/bin/newcomer");
+    let later = fake().reply(&["pacman", "-Qdtq"], 0, b"zzz-old-tool\nlib32-barlib\ngtk2-compat\nnewcomer\n", b"");
+    let s = vec![Selection { id: "orphans".into(), exclude: vec!["gtk2-compat".into()] }];
+    let res = run(&h, &p.token, &s, &store, &later).unwrap();
+    assert_eq!(pkexec_calls(&later), vec![elevate::pacman_remove_exact(&["lib32-barlib".to_string(), "zzz-old-tool".to_string()]).unwrap()]);
+    assert!(res[0].ok && res[0].message.contains("Left alone: libfoo-extra") && !res[0].message.contains("newcomer"), "{}", res[0].message);
+    let sizes = |names: &[&str]| item(&p, "orphans").details.iter().filter(|d| names.contains(&d.name.as_str())).map(|d| d.size).sum::<u64>();
+    assert_eq!(res[0].freed, sizes(&["lib32-barlib", "zzz-old-tool"]), "what stayed is not counted as freed");
+}
+
+#[test]
+fn at_confirm_a_package_that_runs_by_then_is_left_and_an_unreadable_list_stops_everything() {
+    let h = home();
+    let store = PreviewStore::new(PromptGate::new());
+    let p = prev(&h, &fake(), &[], &store);
+    let store = store.with_hooks(store::Hooks { packages: busy_packages, ..Default::default() });
+    let r = fake();
+    let res = run(&h, &p.token, &sel(&["orphans"]), &store, &r).unwrap();
+    assert_eq!(pkexec_calls(&r), vec![elevate::pacman_remove_exact(&["lib32-barlib".to_string(), "libfoo-extra".to_string()]).unwrap()]);
+    assert!(res[0].message.contains("zzz-old-tool (Close it first)"), "{}", res[0].message);
+    // The package manager does not answer, or nothing of the list is left: no password window at all.
+    for (status, text) in [(255, &b""[..]), (1, &b""[..]), (0, &b"zzz-old-tool\n"[..])] {
+        let r = fake().reply(&["pacman", "-Qdtq"], status, text, b"");
+        let p = prev(&h, &fake(), &[], &store);
+        let res = run(&h, &p.token, &sel(&["orphans"]), &store, &r).unwrap();
+        assert!(res[0].skipped && !res[0].ok && res[0].freed == 0, "{res:?}");
+        assert!(pkexec_calls(&r).is_empty(), "{status}");
+    }
+}
+
+#[test]
+fn more_packages_than_one_removal_carries_asks_to_untick_some() {
+    let h = home();
+    let names: Vec<String> = (0..=elevate::MAX_REMOVE_NAMES).map(|i| format!("p{i}")).collect();
+    names.iter().for_each(|n| record(&h.p, n, &format!("usr/bin/{n}")));
+    let r = fake().reply(&["pacman", "-Qdtq"], 0, names.join("\n").as_bytes(), b"");
+    let store = PreviewStore::new(PromptGate::new());
+    let p = prev(&h, &r, &[], &store);
+    assert_eq!(item(&p, "orphans").details.len(), names.len());
+    let all = describe(&p.token, &sel(&["orphans"]), &store).unwrap_err();
+    assert!(all.contains("Untick some"), "{all}");
+    let one_less = vec![Selection { id: "orphans".into(), exclude: vec!["p7".into()] }];
+    assert!(describe(&p.token, &one_less, &store).is_ok());
 }
 
 #[test]
@@ -156,6 +345,113 @@ fn pkg_cache_size_from_both_dry_runs_or_unknown() {
     let i = item(&p, "pkg-cache");
     assert_eq!(i.size, None, "unknown, not hidden and not guessed");
     assert!(i.disabled_reason.is_none());
+}
+
+#[test]
+fn an_old_version_of_a_program_that_is_gone_is_counted_once() {
+    let h = home();
+    let dry = |n: u64, mib: &str| format!("==> finished dry run: {n} candidates (disk space saved: {mib} MiB)\n").into_bytes();
+    let r = fake().reply(&["paccache", "-dk2"], 0, &dry(5, "3.5"), b"").reply(&["paccache", "-duk0"], 0, &dry(4, "2.25"), b"").reply(&["paccache", "-duk2"], 0, &dry(2, "1.5"), b"");
+    let p = prev(&h, &r, &[], &PreviewStore::new(PromptGate::new()));
+    let i = item(&p, "pkg-cache");
+    assert_eq!(i.size, Some((4.25 * 1048576.0) as u64));
+    let rows: Vec<(&str, u64)> = i.details.iter().map(|d| (d.name.as_str(), d.size)).collect();
+    assert_eq!(rows, [("Older versions of installed programs (3 files)", 2 << 20), ("Programs that are no longer installed (4 files)", (2.25 * 1048576.0) as u64)]);
+    // What is on both lists cannot be told: no guess.
+    let r = r.reply(&["paccache", "-duk2"], 1, b"", b"error");
+    let p = prev(&h, &r, &[], &PreviewStore::new(PromptGate::new()));
+    assert_eq!((item(&p, "pkg-cache").size, item(&p, "pkg-cache").disabled_reason.as_deref()), (None, None));
+}
+
+fn shelf_on(at: &str) -> held::Kept {
+    use std::os::unix::fs::MetadataExt;
+    held::Kept { dev: fs::metadata(at).unwrap().dev(), shelf: "/nowhere/.snapshots".into(), newest_s: None }
+}
+
+fn log_lines(h: &Home) -> Vec<actionlog::ActionEntry> {
+    fs::read_to_string(actionlog::log_path(&h.p)).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+#[test]
+fn what_snapshots_may_still_hold_is_removed_but_not_called_freed() {
+    let h = home();
+    let store = PreviewStore::new(PromptGate::new()).with_hooks(store::Hooks { snapshots: |_, _| Some(vec![shelf_on(&std::env::temp_dir().to_string_lossy())]), ..Default::default() });
+    let r = fake();
+    let p = prev(&h, &r, &[], &store);
+    assert_eq!((item(&p, "thumbnails").held, item(&p, "trash").held), (Held::May, Held::May));
+    let before = store.leftovers_counter().load(std::sync::atomic::Ordering::Relaxed);
+    let res = run(&h, &p.token, &sel(&["thumbnails"]), &store, &r).unwrap();
+    assert_eq!((res[0].ok, res[0].freed > 0, res[0].held), (true, true, Held::May));
+    assert_eq!(res[0].message, "Your snapshots may still hold it; if so, the space comes back as they are deleted.");
+    let e = &log_lines(&h)[0];
+    assert_eq!((e.freed_bytes, e.message.clone()), (0, format!("Removed {}. {}", crate::size::bytes(res[0].freed), res[0].message)));
+    // The leftovers themselves are gone, whoever holds their space.
+    assert_eq!(store.leftovers_counter().load(std::sync::atomic::Ordering::Relaxed), before - res[0].freed);
+}
+
+#[test]
+fn a_folder_that_is_not_in_the_snapshots_comes_back_at_once() {
+    let h = home();
+    // Another subvolume has a device number of its own; and one without any snapshot holds nothing.
+    let empty = h.p.home.join("no-snapshots");
+    fs::write(&empty, "").unwrap();
+    let mut elsewhere = shelf_on(&std::env::temp_dir().to_string_lossy());
+    let act = store::Act::Contents { roots: vec![h.p.home.join(".cache/thumbnails")] };
+    assert_eq!(held::held(&act, None, Some(std::slice::from_ref(&elsewhere))), Held::May);
+    elsewhere.shelf = empty;
+    assert_eq!(held::held(&act, None, Some(std::slice::from_ref(&elsewhere))), Held::No);
+    elsewhere.shelf = "/nowhere/.snapshots".into();
+    elsewhere.dev += 1;
+    assert_eq!(held::held(&act, None, Some(&[elsewhere])), Held::No);
+    assert_eq!(held::held(&act, None, Some(&[])), Held::No);
+    // Not installed, or nothing there.
+    for r in [FakeRunner::new(), FakeRunner::new().reply(&["snapper"], 0, br#"{"configs":[{"config":"root","subvolume":"/nowhere/at/all"}]}"#, b"")] {
+        assert!(held::kept(&r, None).is_some_and(|k| k.is_empty()));
+    }
+}
+
+#[test]
+fn a_snapshot_tool_that_does_not_answer_is_not_known_to_hold_nothing() {
+    assert!(held::kept(&crate::runner::Stuck, None).is_none(), "it took too long");
+    for r in [FakeRunner::new().reply(&["snapper"], 0, b"garbage", b""), FakeRunner::new().reply(&["snapper"], 1, b"", b"no access")] {
+        assert!(held::kept(&r, None).is_none());
+    }
+    let h = home();
+    let act = store::Act::Contents { roots: vec![h.p.home.join(".cache/thumbnails")] };
+    assert_eq!((held::not_known(&act, |_| true), held::not_known(&act, |_| false)), (Held::Unknown, Held::No), "only btrfs has snapshots");
+    assert!(held::sentence(Held::Unknown).starts_with("Not known"));
+    // The size of the log is not known either, and nothing waits for it for ever.
+    assert_eq!(super::exec::journal_bytes(&crate::runner::Stuck), None);
+}
+
+#[test]
+fn packages_older_than_the_newest_snapshot_are_known_to_be_in_it() {
+    let h = home();
+    let names: Vec<String> = ["libfoo-extra", "gtk2-compat"].map(String::from).into();
+    let db = h.p.home.join("package-records");
+    assert_eq!(held::installed_last(&db, &names), None, "a record without a date");
+    for (n, at) in [("libfoo-extra", 100), ("gtk2-compat", 300)] {
+        fs::write(db.join(format!("{n}-1-1/desc")), format!("%NAME%\n{n}\n\n%INSTALLDATE%\n{at}\n\n")).unwrap();
+    }
+    assert_eq!(held::installed_last(&db, &names), Some(300));
+    assert_eq!(held::installed_last(&db, &["not-there".to_string()]), None);
+    let act = store::Act::Orphans { names: vec![] };
+    let shelf = |newest_s| [held::Kept { newest_s, ..shelf_on("/usr") }];
+    assert_eq!(held::held(&act, Some(300), Some(&shelf(Some(301)))), Held::Yes);
+    assert_eq!(held::held(&act, Some(300), Some(&shelf(Some(300)))), Held::May);
+    assert_eq!(held::held(&act, Some(300), Some(&shelf(None))), Held::May);
+    assert_eq!(held::held(&act, None, Some(&shelf(Some(301)))), Held::May);
+}
+
+#[test]
+fn only_a_fresh_list_of_snapshots_counts_as_known() {
+    let snap = |number, time_s| crate::snapshots::Snap { number, kind: crate::snapshots::SnapKind::Hourly, time_s, description: String::new(), pair: None, kept: false, locked: false, used_bytes: None };
+    let l = crate::snapshots::Listing { config: "root".into(), configs: vec![], loaded_at: 1000, out_of_date: false, in_use_known: true, snaps: vec![snap(0, Some(999)), snap(4, Some(500)), snap(3, Some(700))] };
+    assert_eq!(known_snapshots(Some(&l), 1500), Some(KnownSnapshots { config: "root".into(), newest_s: 700 }));
+    assert_eq!(known_snapshots(Some(&l), 1000 + 3600), None);
+    assert_eq!(known_snapshots(Some(&crate::snapshots::Listing { out_of_date: true, ..l.clone() }), 1500), None);
+    assert_eq!(known_snapshots(Some(&crate::snapshots::Listing { snaps: vec![snap(0, Some(999))], ..l }), 1500), None);
+    assert_eq!(known_snapshots(None, 1500), None);
 }
 
 #[test]
@@ -177,7 +473,7 @@ fn execute_runs_exact_argv_in_order() {
     // Ticked in the "wrong" order on purpose.
     let res = run(&h, &p.token, &sel(&["journal", "orphans", "pkg-cache"]), &store, &r).unwrap();
     let names = ["lib32-barlib", "libfoo-extra", "zzz-old-tool", "gtk2-compat"].map(String::from);
-    assert_eq!(pkexec_calls(&r), vec![elevate::paccache_keep2(), elevate::paccache_uninstalled(), elevate::remove_packages(&names).unwrap(), elevate::vacuum_journal()]);
+    assert_eq!(pkexec_calls(&r), vec![elevate::paccache_keep2(), elevate::paccache_uninstalled(), elevate::pacman_remove_exact(&names).unwrap(), elevate::vacuum_journal()]);
     assert_eq!(res.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["pkg-cache", "orphans", "journal"]);
     assert!(res.iter().all(|x| x.ok && !x.skipped), "{res:?}");
 }
@@ -191,7 +487,7 @@ fn execute_excludes_unticked_orphans() {
     let s = vec![Selection { id: "orphans".into(), exclude: vec!["libfoo-extra".into(), "gtk2-compat".into()] }];
     let d = describe(&p.token, &s, &store).unwrap();
     run(&h, &p.token, &s, &store, &r).unwrap();
-    let want = elevate::remove_packages(&["lib32-barlib".to_string(), "zzz-old-tool".to_string()]).unwrap();
+    let want = elevate::pacman_remove_exact(&["lib32-barlib".to_string(), "zzz-old-tool".to_string()]).unwrap();
     assert_eq!(pkexec_calls(&r), vec![want.clone()]);
     assert_eq!(d[0].commands, [want.join(" ")], "the dialog shows what will run");
     assert_eq!(d[0].prompts, 1);
@@ -234,7 +530,7 @@ fn cancelled_prompt_skips_and_continues() {
     let names = ["lib32-barlib", "libfoo-extra", "zzz-old-tool", "gtk2-compat"].map(String::from);
     assert_eq!(
         pkexec_calls(&r),
-        vec![elevate::paccache_keep2(), elevate::remove_packages(&names).unwrap()],
+        vec![elevate::paccache_keep2(), elevate::pacman_remove_exact(&names).unwrap()],
         "no second prompt for the item whose first prompt was closed, and none after a refused password"
     );
     let pk = res.iter().find(|x| x.id == "pkg-cache").unwrap();
@@ -293,7 +589,7 @@ fn elevated_commands_write_to_files_not_pipes() {
     impl Runner for Spy {
         fn run(&self, a: &[String]) -> std::io::Result<crate::runner::Output> {
             self.0.lock().unwrap().push((a[0].clone(), false));
-            Ok(crate::runner::Output { status: 0, stdout: vec![], stderr: vec![] })
+            Ok(crate::runner::Output { status: 0, stdout: if a[0] == "pacman" { fx("qdtq.txt") } else { vec![] }, stderr: vec![] })
         }
         fn run_to_files(&self, a: &[String], _: &Path) -> std::io::Result<crate::runner::Output> {
             self.0.lock().unwrap().push((a[0].clone(), true));
@@ -399,7 +695,7 @@ fn protected_id_rejected_and_ai_model_caches_cannot_be_removed_any_way() {
     let cache = h.p.home.join(".cache");
     let models = [".cache/huggingface", ".cache/huggingface/hub", ".cache/whisper", ".cache/torch", ".ollama", ".cache/lm-studio", ".lmstudio"];
     for root in [cache.clone()].into_iter().chain(models.iter().map(|m| h.p.home.join(m))) {
-        let evil = vec![Stored { id: "evil".into(), label: "evil".into(), tier: Tier::Optional, disabled: None, busy: &[], act: store::Act::Contents { roots: vec![root.clone()] } }];
+        let evil = vec![Stored { id: "evil".into(), label: "evil".into(), tier: Tier::Optional, disabled: None, busy: &[], installed_last: None, act: store::Act::Contents { roots: vec![root.clone()] } }];
         let tok = store.put(evil).unwrap();
         let res = run(&h, &tok, &sel(&["evil"]), &store, &r).unwrap();
         assert!(!res[0].ok && !res[0].skipped, "{root:?}: {res:?}");
@@ -502,7 +798,7 @@ fn leftovers_total_ignores_journal_and_disabled_items() {
     let h = home();
     let store = PreviewStore::new(PromptGate::new());
     let p = prev(&h, &fake(), &[], &store);
-    let want: u64 = ["pkg-cache", "orphans", "aur-builds", "thumbnails", "trash"].iter().filter_map(|i| item(&p, i).size).sum();
+    let want: u64 = ["pkg-cache", "aur-builds", "thumbnails"].iter().filter_map(|i| item(&p, i).size).sum();
     assert_eq!(store.leftovers_counter().load(std::sync::atomic::Ordering::Relaxed), want);
     assert!(want > 0);
 }
@@ -529,6 +825,7 @@ fn partly_failed_removal_is_not_ok_and_keeps_the_freed_space() {
 #[test]
 fn absurd_sizes_saturate_instead_of_overflowing() {
     let h = home();
+    ["a", "b"].iter().for_each(|n| record(&h.p, n, "usr/bin/x"));
     let big = b"==> finished dry run: 5 candidates (disk space saved: 99999999999 PiB)\n";
     let qi = "Name : a\nInstalled Size  : 18446744073709551615 B\n\nName : b\nInstalled Size  : 18446744073709551615 B\n";
     let r = fake()
@@ -710,11 +1007,11 @@ fn parsed_read_only_tools_run_in_the_c_locale_and_pkexec_never_does() {
 fn the_hourly_measure_walks_only_the_leftover_rows() {
     let h = home();
     let r = fake();
-    let (items, stored) = build_inner(&h.p, &Config::default(), &r, &[], &h.lock, &|_| true, true);
+    let (items, stored) = build(&h.p, &Config::default(), &r, &[], &h.lock, &|_| true, Look::Leftovers);
     assert!(!items.is_empty() && items.iter().all(|i| i.tier == Tier::Leftover), "{:?}", items.iter().map(|i| &i.id).collect::<Vec<_>>());
     assert_eq!(items.len(), stored.len());
     assert!(!items.iter().any(|i| i.id == "pip" || i.id == "firefox"));
-    let (all, _) = build_inner(&h.p, &Config::default(), &r, &[], &h.lock, &|_| true, false);
+    let (all, _) = build(&h.p, &Config::default(), &r, &[], &h.lock, &|_| true, Look::Everything(&store::Hooks::default()));
     assert!(all.iter().any(|i| i.tier == Tier::Optional) && all.iter().any(|i| i.tier == Tier::Protected));
     // same total as the full measure
     assert_eq!(leftovers_sum(&items), leftovers_sum(&all));
@@ -777,6 +1074,151 @@ fn the_cleaner_holds_the_gate_for_the_whole_run_and_frees_it_after() {
     assert_eq!(gate.busy(), None);
 }
 
+// ---- AI model files: no row can take one along ----
+
+fn model(at: PathBuf) -> PathBuf {
+    crate::scan::models::testing::model(&at, crate::scan::models::MODEL_MIN)
+}
+
+#[test]
+fn a_row_whose_folder_holds_a_model_is_shown_but_cannot_be_ticked() {
+    let h = home();
+    let m = model(h.p.home.join(".cache/yay/pkg/base.safetensors"));
+    let store = PreviewStore::new(PromptGate::new());
+    let p = prev(&h, &fake(), &[], &store);
+    let it = item(&p, "aur-builds");
+    assert_eq!(it.disabled_reason.as_deref(), Some("This folder holds AI model files, so Lunaris will not clear it."));
+    assert!(!it.ticked_by_default);
+    assert!(run(&h, &p.token, &sel(&["aur-builds"]), &store, &fake()).is_err());
+    assert!(m.exists());
+    // One that came after the list was shown stops the row at the last look, before anything goes.
+    let p = prev(&h, &fake(), &[], &store);
+    let late = model(h.p.home.join(".cache/pip/http/late.pt"));
+    let r = run(&h, &p.token, &sel(&["pip"]), &store, &fake()).unwrap();
+    assert!(!r[0].ok && r[0].freed == 0 && r[0].message.contains("AI model files"), "{r:?}");
+    assert!(late.exists() && h.p.home.join(".cache/pip/http/x").exists());
+}
+
+#[test]
+fn a_trash_that_holds_a_model_is_not_emptied() {
+    let h = home();
+    let store = PreviewStore::new(PromptGate::new());
+    let r = fake();
+    let early = prev(&h, &r, &[], &store);
+    let m = model(h.p.home.join(".local/share/Trash/files/old project/base.ckpt"));
+    // Put there after the list was shown.
+    let res = run(&h, &early.token, &sel(&["trash"]), &store, &r).unwrap();
+    assert!(res[0].skipped && res[0].message.contains("AI model files"), "{res:?}");
+    assert!(!r.calls().iter().any(|c| c.last().is_some_and(|x| x == "--empty")), "the trash tool was not run");
+    let p = prev(&h, &r, &[], &store);
+    assert!(item(&p, "trash").disabled_reason.as_deref().unwrap().contains("AI model files"));
+    assert!(run(&h, &p.token, &sel(&["trash"]), &store, &r).is_err());
+    fs::remove_file(m).unwrap();
+    assert!(item(&prev(&h, &r, &[], &store), "trash").disabled_reason.is_none());
+}
+
+fn trash_store(trashes: fn(&Paths) -> store::TrashPlaces) -> PreviewStore {
+    PreviewStore::new(PromptGate::new()).with_hooks(store::Hooks { trashes, ..Default::default() })
+}
+
+#[test]
+fn a_trash_that_is_a_link_is_looked_at_where_it_really_is() {
+    let h = home();
+    let store = PreviewStore::new(PromptGate::new());
+    let trash = h.p.home.join(".local/share/Trash");
+    let real = h.p.home.join("elsewhere/Trash");
+    let m = model(real.join("files/base.gguf"));
+    let why = |store: &PreviewStore| item(&prev(&h, &fake(), &[], store), "trash").disabled_reason.clone();
+    // Only its files folder is a link.
+    fs::remove_dir_all(trash.join("files")).unwrap();
+    std::os::unix::fs::symlink(real.join("files"), trash.join("files")).unwrap();
+    assert!(why(&store).unwrap().contains("holds AI model files"));
+    // The whole trash is one.
+    fs::remove_dir_all(&trash).unwrap();
+    std::os::unix::fs::symlink(&real, &trash).unwrap();
+    assert!(why(&store).unwrap().contains("holds AI model files"));
+    fs::remove_file(m).unwrap();
+    assert_eq!(why(&store), None);
+    // Another trash is a link that leads nowhere (or round in a circle): it cannot be looked at.
+    let broken = trash_store(|p| store::TrashPlaces { look: vec![trash_dir(p), p.home.join("usb/.Trash-1000")], ..Default::default() });
+    assert_eq!(why(&broken), None, "a trash that is not there is no reason");
+    fs::create_dir_all(h.p.home.join("usb")).unwrap();
+    std::os::unix::fs::symlink(h.p.home.join("gone"), h.p.home.join("usb/.Trash-1000")).unwrap();
+    assert!(why(&broken).unwrap().contains("cannot tell"));
+}
+
+#[test]
+fn a_list_of_drives_that_cannot_be_read_switches_the_trash_off_and_a_far_away_drive_is_named() {
+    let h = home();
+    let r = fake();
+    let unread = trash_store(|p| store::trash_places(None, 1000, trash_dir(p)));
+    let ok = prev(&h, &r, &[], &trash_store(|p| store::trash_places(Some("/dev/a / ext4 rw 0 0\n"), 1000, trash_dir(p))));
+    assert_eq!(item(&ok, "trash").disabled_reason, None);
+    assert!(!item(&ok, "trash").explain.contains("look into"));
+    assert!(item(&prev(&h, &r, &[], &unread), "trash").disabled_reason.as_deref().unwrap().contains("could not read the list of drives"));
+    let far = prev(&h, &r, &[], &trash_store(|p| store::trash_places(Some("nas:/x /mnt/nas nfs4 rw 0 0\nsrv:/z /mnt/ssh fuse.sshfs rw 0 0\n"), 1000, trash_dir(p))));
+    assert_eq!(item(&far, "trash").disabled_reason, None);
+    assert!(item(&far, "trash").explain.ends_with(" Lunaris does not look into /mnt/nas and /mnt/ssh, where a trash may be emptied too, with any AI model files in it."), "{}", item(&far, "trash").explain);
+    let places = store::trash_places(Some("/dev/a /mnt/win fuseblk rw 0 0\n"), 1000, "/h/u/Trash".into());
+    assert_eq!(places.look, ["/h/u/Trash", "/mnt/win/.Trash-1000", "/mnt/win/.Trash/1000"].map(PathBuf::from));
+}
+
+#[test]
+fn a_removal_another_program_stands_in_the_way_of_says_so_first_and_the_technical_line_after() {
+    let h = home();
+    let store = PreviewStore::new(PromptGate::new());
+    let r = fake().reply(&["/usr/bin/pkexec", "/usr/bin/pacman"], 1, b"checking dependencies...\n:: removing libfoo-extra breaks dependency 'libfoo-extra' required by example-player\n", b"error: failed to prepare transaction (could not satisfy dependencies)\n");
+    let p = prev(&h, &r, &[], &store);
+    let res = run(&h, &p.token, &sel(&["orphans"]), &store, &r).unwrap();
+    assert!(!res[0].ok && res[0].freed == 0);
+    assert_eq!(res[0].message, "Another program needs one of these, so nothing was removed.\n:: removing libfoo-extra breaks dependency 'libfoo-extra' required by example-player");
+    // One that dropped out is named in the sentence, not in the technical line.
+    let p = prev(&h, &r, &[], &store);
+    let res = run(&h, &p.token, &sel(&["orphans"]), &store, &fake().reply(&["pacman", "-Qdtq"], 0, b"libfoo-extra\n", b"").reply(&["/usr/bin/pkexec", "/usr/bin/pacman"], 1, b"", b"error: failed to prepare transaction (could not satisfy dependencies)\n")).unwrap();
+    let (say, line) = res[0].message.split_once('\n').unwrap();
+    assert!(say.starts_with("Another program needs one of these, so nothing was removed. Left alone: ") && say.contains("zzz-old-tool"), "{say}");
+    assert_eq!(line, "error: failed to prepare transaction (could not satisfy dependencies)");
+    // Any other trouble keeps its own words.
+    let r = fake().reply(&["/usr/bin/pkexec", "/usr/bin/pacman"], 1, b"", b"error: failed to init transaction (unable to lock database)\n");
+    let p = prev(&h, &r, &[], &store);
+    let res = run(&h, &p.token, &sel(&["orphans"]), &store, &r).unwrap();
+    assert!(res[0].message.starts_with("The command stopped with an error (code 1)."), "{res:?}");
+}
+
+#[test]
+fn a_package_that_brought_a_model_file_is_kept() {
+    let h = home();
+    let m = model(h.p.home.join("opt/voice/en.onnx"));
+    record(&h.p, "zzz-old-tool", &format!("usr/bin/zzz-old-tool\n{}", m.to_string_lossy().trim_start_matches('/')));
+    let p = prev(&h, &fake(), &[], &PreviewStore::new(PromptGate::new()));
+    let o = item(&p, "orphans");
+    assert_eq!(o.kept.iter().map(|k| (k.name.as_str(), k.reason.as_str())).collect::<Vec<_>>(), [("zzz-old-tool", "It holds AI model files")]);
+    assert!(!o.commands[0].contains("zzz-old-tool"));
+}
+
+#[test]
+fn a_game_folder_that_holds_a_model_is_listed_only() {
+    let (h, s) = games_home();
+    let in_proton = model(s.join("steamapps/compatdata/200/pfx/drive_c/tts/voice.pth"));
+    let in_shader = model(s.join("steamapps/shadercache/200/odd.gguf"));
+    let pr = empty_proc();
+    let store = gstore(pr.path(), fake_trash);
+    let p = prev(&h, &fake(), &[], &store);
+    for id in ["game:proton:200", "game:shader:200"] {
+        let it = item(&p, id);
+        assert_eq!(it.disabled_reason.as_deref(), Some("This folder holds AI model files, so Lunaris only lists it."), "{id}");
+        assert!(!it.ticked_by_default, "{id}");
+        assert!(run(&h, &p.token, &sel(&[id]), &store, &fake()).is_err(), "{id}");
+    }
+    assert!(in_proton.exists() && in_shader.exists());
+    // One that appears between the list and the confirm.
+    let p = prev(&h, &fake(), &[], &store);
+    let late = model(s.join("steamapps/compatdata/300/pfx/late.gguf"));
+    let r = run(&h, &p.token, &sel(&["game:proton:300"]), &store, &fake()).unwrap();
+    assert!(!r[0].ok && r[0].message.contains("AI model files"), "{r:?}");
+    assert!(late.exists());
+}
+
 // ---- game leftovers ----
 
 fn fake_trash(p: &Path) -> Result<(), String> {
@@ -789,7 +1231,7 @@ fn refusing_trash(_: &Path) -> Result<(), String> {
 
 /// A store whose process folder is an empty one (no real programs in the way) and whose trash is a rename.
 fn gstore(proc: &Path, trash: fn(&Path) -> Result<(), String>) -> PreviewStore {
-    PreviewStore::new(PromptGate::new()).with_hooks(store::Hooks { proc_root: proc.to_path_buf(), trash, scan_budget: std::time::Duration::from_secs(2) })
+    PreviewStore::new(PromptGate::new()).with_hooks(store::Hooks { proc_root: proc.to_path_buf(), trash, scan_budget: std::time::Duration::from_secs(2), ..Default::default() })
 }
 
 fn empty_proc() -> TempDir {
@@ -903,6 +1345,7 @@ fn the_preview_lists_exactly_what_goes_proton_to_the_trash_shader_for_good() {
     let p = prev(&h, &fake(), &[], &store);
     assert_eq!(item(&p, "game:proton:200").commands[0], format!("Move to the trash: {}", s.join("steamapps/compatdata/200").display()));
     assert_eq!(item(&p, "game:shader:200").commands[0], format!("Remove for good: {}", s.join("steamapps/shadercache/200").display()));
+    assert!(item(&p, "game:proton:200").to_trash && !item(&p, "game:shader:200").to_trash && !item(&p, "thumbnails").to_trash);
     let ids = ["game:shader:200", "game:proton:200"];
     let d = describe(&p.token, &sel(&ids), &store).unwrap();
     assert!(d[1].commands[0].starts_with("Move to the trash:") || d[0].commands[0].starts_with("Move to the trash:"));
@@ -911,7 +1354,8 @@ fn the_preview_lists_exactly_what_goes_proton_to_the_trash_shader_for_good() {
     assert!(!s.join("steamapps/shadercache/200").exists(), "the shader cache is removed");
     assert!(!s.join("steamapps/compatdata/200").exists());
     assert!(s.join("steamapps/compatdata/200.trashed/pfx/drive_c/windows/a.dll").exists(), "the Proton folder was moved, not deleted");
-    assert!(r.iter().find(|x| x.id == "game:proton:200").unwrap().message.contains("trash"));
+    let moved = r.iter().find(|x| x.id == "game:proton:200").unwrap();
+    assert!(moved.freed == 0 && moved.trashed > 0 && moved.message == actionlog::moved_text(moved.trashed), "{moved:?}");
     assert!(s.join("steamapps/shadercache").is_dir() && s.join("steamapps/compatdata").is_dir());
     assert!(s.join("steamapps/shadercache/100/a.bin").exists());
     assert!(s.join("steamapps/compatdata/300/pfx/drive_c/users/steamuser/Documents/g/save.sav").exists());
@@ -1042,7 +1486,7 @@ fn a_scan_that_runs_out_of_time_refuses() {
     let (h, s) = games_home();
     let pr = empty_proc();
     fs::create_dir_all(pr.path().join("5")).unwrap();
-    let store = PreviewStore::new(PromptGate::new()).with_hooks(store::Hooks { proc_root: pr.path().to_path_buf(), trash: fake_trash, scan_budget: std::time::Duration::ZERO });
+    let store = PreviewStore::new(PromptGate::new()).with_hooks(store::Hooks { proc_root: pr.path().to_path_buf(), trash: fake_trash, scan_budget: std::time::Duration::ZERO, ..Default::default() });
     let p = prev(&h, &fake(), &[], &store);
     let r = run(&h, &p.token, &sel(&["game:shader:200"]), &store, &fake()).unwrap();
     assert!(r[0].skipped && !r[0].ok && r[0].message.contains("could not finish"), "{r:?}");
@@ -1067,7 +1511,7 @@ fn a_stored_game_item_pointing_elsewhere_is_stopped() {
     let (h, s) = games_home();
     let store = PreviewStore::new(PromptGate::new());
     let bad = |folder: PathBuf, base: PathBuf| {
-        vec![Stored { id: "game:evil".into(), label: "x".into(), tier: Tier::Optional, disabled: None, busy: &[], act: store::Act::Games { folders: vec![store::GameFolder { appid: "1".into(), folder, base, manifest: None, to_trash: false, expect_removed: false }] } }]
+        vec![Stored { id: "game:evil".into(), label: "x".into(), tier: Tier::Optional, disabled: None, busy: &[], installed_last: None, act: store::Act::Games { folders: vec![store::GameFolder { appid: "1".into(), folder, base, manifest: None, to_trash: false, expect_removed: false }] } }]
     };
     let cases = [
         (h.p.home.join(".cache/thumbnails"), s.join("steamapps/shadercache")),
@@ -1121,7 +1565,7 @@ fn a_scan_for_running_games_that_runs_out_of_time_refuses() {
     let pr = empty_proc();
     fs::create_dir_all(pr.path().join("5")).unwrap();
     // Budget zero: the very first look gives up, and the in-use check would also; the message is the running one.
-    let store = PreviewStore::new(PromptGate::new()).with_hooks(store::Hooks { proc_root: pr.path().to_path_buf(), trash: fake_trash, scan_budget: std::time::Duration::ZERO });
+    let store = PreviewStore::new(PromptGate::new()).with_hooks(store::Hooks { proc_root: pr.path().to_path_buf(), trash: fake_trash, scan_budget: std::time::Duration::ZERO, ..Default::default() });
     let p = prev(&h, &fake(), &[], &store);
     let r = run(&h, &p.token, &sel(&["game:shader:200"]), &store, &fake()).unwrap();
     assert!(r[0].skipped && r[0].message.contains("which games are running"), "{r:?}");

@@ -223,7 +223,7 @@ fn places_for_the_copy_are_proposed_checked_and_nothing_with_too_little_room_is_
     let v = r.conv.view(&r.cx);
     assert!(v.proposals.as_ref().unwrap().iter().all(|p| !p.ok));
     let said = v.paragraphs.join(" ");
-    assert!(said.contains("No place has enough room") && said.contains("short by 2.2 GB"), "{said}");
+    assert!(said.contains("No place has enough room") && said.contains("short by 2.00 GB"), "{said}");
     let id = v.proposals.unwrap()[0].id.clone();
     let e = r.act_arg("pick_dest", &id).unwrap_err();
     assert!(e.contains("Not enough room"), "{e}");
@@ -569,7 +569,7 @@ fn identity_after_the_reformat_is_the_new_filesystem_on_the_same_place() {
     r3.act("show_reformat").unwrap();
     reformat_the_drive(&r3, "btrfs");
     r3.edit_source(|b| b.drive_serial = "OTHER".into());
-    assert!(r3.act("check_reformat").unwrap_err().contains("not connected"));
+    assert!(r3.act("check_reformat").unwrap_err().contains("another serial number or model"));
     assert_eq!(r3.state(), "awaiting_reformat");
     // Formatted again as NTFS by Windows: explained, stays.
     let r4 = Rig::new();

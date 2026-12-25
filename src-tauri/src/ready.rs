@@ -7,6 +7,7 @@
 use crate::procs::{self, By};
 use crate::sample::pressure::Level;
 use crate::sample::Sample;
+use crate::size::bytes as size;
 use serde::Serialize;
 use std::path::Path;
 
@@ -82,10 +83,6 @@ pub struct Ready {
 
 fn f(kind: &'static str, text: String, page: &'static str) -> Finding {
     Finding { kind, text, page, page_arg: None, action: None }
-}
-
-fn size(bytes: u64) -> String {
-    if bytes >= 1_000_000_000 { format!("{:.1} GB", bytes as f64 / 1e9) } else { format!("{:.0} MB", bytes as f64 / 1e6) }
 }
 
 /// The findings, in the order of how much they matter for a game: memory pressure, Lunaris's own heavy
@@ -210,7 +207,7 @@ pub struct Known<'a> {
 
 pub fn collect(known: &Known, proc_root: &Path, my_uid: u32, wait: &dyn Fn()) -> Snapshot {
     let Programs { mem: top_mem, cpu: top_cpu, runners } = programs(proc_root, my_uid, wait);
-    let main_drive = known.sample.and_then(|s| s.drives.iter().find(|d| d.mount == Path::new("/"))).filter(|d| d.total_bytes > 0).map(|d| DriveSpace { used_pct: d.used_bytes as f64 * 100.0 / d.total_bytes as f64, free_bytes: d.total_bytes.saturating_sub(d.used_bytes), limit_pct: known.drive_limit_pct });
+    let main_drive = known.sample.and_then(|s| s.drives.iter().find(|d| d.mount == Path::new("/"))).and_then(|d| Some(DriveSpace { used_pct: d.used_pct()?, free_bytes: d.avail_bytes, limit_pct: known.drive_limit_pct }));
     Snapshot { top_mem, top_cpu, pressure: known.sample.map(|s| s.mem.pressure_level), jobs: known.jobs.clone(), runners, main_drive, hottest: known.sample.and_then(hottest_of) }
 }
 

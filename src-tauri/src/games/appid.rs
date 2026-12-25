@@ -1,7 +1,7 @@
 //! The Steam app id of a game window, read from its process: `SteamAppId` or `SteamGameId` in the process's
 //! environment, or `AppId=<n>` in its command line, looked for in the process and then its parents (at most
 //! `MAX_WALK` levels). Only processes of the same owner are read (a process of someone else is left alone), each
-//! file is read up to `MAX_READ` bytes, and nothing here is kept but the number. Runs once per session, on the
+//! file is read up to `MAX_READ` bytes, and nothing here is kept but the number. The walk runs once per session, on the
 //! games worker (never on the sampler's thread).
 
 use std::os::unix::fs::MetadataExt;
@@ -10,9 +10,10 @@ use std::path::Path;
 pub const MAX_WALK: usize = 6;
 const MAX_READ: u64 = 64 * 1024;
 
-/// A real app id: digits, 1 to 10 of them, not zero. (A non-Steam shortcut gets a huge number: not an id.)
+/// A real app id: digits, not zero and under 2147483648. (A non-Steam shortcut gets a number above that, shared by
+/// everything it starts: not an id.)
 fn real(v: &str) -> Option<String> {
-    (!v.is_empty() && v.len() <= 10 && v.bytes().all(|b| b.is_ascii_digit()) && v.bytes().any(|b| b != b'0')).then(|| v.trim_start_matches('0').to_string())
+    (!v.is_empty() && v.len() <= 10 && v.bytes().all(|b| b.is_ascii_digit()) && !super::summary::is_shortcut_number(v)).then(|| v.trim_start_matches('0').to_string())
 }
 
 fn read_capped(p: &Path) -> Option<Vec<u8>> {
@@ -85,6 +86,14 @@ pub struct Seen {
 fn windows_base(arg0: &str) -> &str {
     let base = arg0.rsplit(['\\', '/']).next().unwrap_or("");
     if base.len() > 4 && base.is_char_boundary(base.len() - 4) && base[base.len() - 4..].eq_ignore_ascii_case(".exe") { &base[..base.len() - 4] } else { base }
+}
+
+/// Launcher programs, as their Windows names in lower case. None of them is a game.
+const LAUNCHER_PROGRAMS: [&str; 12] = ["battle.net", "battle.net launcher", "eadesktop", "ealauncher", "upc", "ubisoftconnect", "epicgameslauncher", "galaxyclient", "socialclubhelper", "riotclientservices", "riotclientux", "hyp"];
+
+/// Whether the window's process is a launcher.
+pub fn is_launcher(root: &Path, pid: i64, my_uid: u32) -> bool {
+    matches!(program_of(root, pid, my_uid), Program::Name(n) if LAUNCHER_PROGRAMS.contains(&n.strip_prefix("wine-").unwrap_or(&n).to_ascii_lowercase().as_str()))
 }
 
 /// The program name for the process `pid` (a directory under `root`), the way MangoHud derives it: the

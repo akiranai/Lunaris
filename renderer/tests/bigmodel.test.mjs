@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { agoText, bigRowView, LISTS, NOTE_STALE, toggleSet, selectionLine, batchOutcome, previewLine, sharedSentence } from '../js/lib/bigmodel.js';
+import { keptWords, NOTE_LARGEST, agoText, bigRowView, LISTS, NOTE_STALE, staleWords, toggleSet, selectionLine, batchOutcome, previewLine, sharedSentence } from '../js/lib/bigmodel.js';
 
 const NOW = 1_800_000_000;
 const DAY = 86400;
@@ -30,6 +30,43 @@ test('the two lists are named, and the second carries the honest note about open
   assert.equal(LISTS[0].label, 'Largest files');
   assert.equal(LISTS[1].label, 'Not opened in a year');
   assert.match(NOTE_STALE, /do not (record|keep|update)/i);
+});
+
+test('what stays says why: protected folders, folders that hold one, and AI model files', () => {
+  assert.equal(keptWords({ kind: 'Dir' }), null);
+  assert.equal(keptWords({ kind: 'Dir', protected: true, models: true }).chip, 'protected');
+  assert.equal(keptWords({ kind: 'Dir', holds_protected: true }).chip, 'contains a protected folder');
+  assert.deepEqual(keptWords({ kind: 'Dir', models: true }), { chip: 'AI models', note: 'This folder holds AI model files, so Lunaris will not move it.' });
+  assert.deepEqual(keptWords({ kind: 'File', models: true }), { chip: 'AI model', note: 'This is an AI model file, so Lunaris will not move it.' });
+  assert.match(NOTE_LARGEST, /AI model files are never listed/);
+});
+
+test('on a drive that does not note opening, the list and its rows go by the last change and say so', () => {
+  const quiet = { name: 'a', folder: '~', path: '/a', size: 1, mtime_s: NOW - 800 * DAY, atime_s: NOW - 400 * DAY, opened_known: false };
+  const noting = { ...quiet, path: '/b', opened_known: true };
+  assert.equal(bigRowView(quiet, 'stale', NOW).when, 'changed 2 years ago');
+  assert.equal(bigRowView(noting, 'stale', NOW).when, 'opened 1 year ago');
+  const all = staleWords({ stale: [quiet], opened_known: false });
+  assert.equal(all.label, 'Not changed in a year');
+  assert.equal(all.note, 'This drive does not note when files are opened, so you may still use some of these.');
+  const usual = staleWords({ stale: [noting], opened_known: true });
+  assert.deepEqual([usual.label, usual.note], ['Not opened in a year', NOTE_STALE]);
+});
+
+test('a list from more than one kind of drive says which is which', () => {
+  const m = staleWords({ stale: [{ opened_known: true }, { opened_known: false }], opened_known: true });
+  assert.equal(m.label, 'Not opened (or not changed) in a year');
+  assert.match(m.note, /does not note when files are opened/);
+  assert.match(m.note, /last change/);
+  // Rows decide, not the home folder's drive.
+  assert.equal(staleWords({ stale: [{ opened_known: true }], opened_known: false }).label, 'Not opened in a year');
+});
+
+test('an empty list goes by the home folder, and before anything is known the usual words stand', () => {
+  assert.equal(staleWords({ stale: [], opened_known: false }).label, 'Not changed in a year');
+  assert.match(staleWords({ stale: [], opened_known: false }).none, /unchanged for a year/);
+  assert.match(staleWords({ stale: [], opened_known: true }).none, /unopened for a year/);
+  assert.equal(staleWords(null).label, 'Not opened in a year');
 });
 
 test('toggling a path never changes the set it was given', () => {

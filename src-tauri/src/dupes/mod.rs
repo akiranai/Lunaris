@@ -5,6 +5,7 @@
 //! move-to-trash step as the Storage page (`trashcan::move_checked`), with a fresh look at the content
 //! first and a hard guarantee that one copy of every group stays.
 
+mod blocks;
 mod find;
 mod remove;
 #[cfg(test)]
@@ -15,7 +16,7 @@ pub use remove::{DupTree, RemoveDone, RemovePreview, Skipped};
 
 use crate::paths::lossy_path;
 pub use crate::paths::tilde;
-use crate::scan::is_protected;
+use crate::scan::{is_in_trash, is_protected, OpenTimes, Trashes};
 use find::{Found, Group, Progress};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
@@ -35,6 +36,7 @@ pub const MAX_SHOWN: usize = 300;
 pub const BUSY: &str = "A check is already running. Stop it or wait for it to finish.";
 pub const NOT_INSIDE_HOME: &str = "Pick a folder inside your home folder.";
 pub const PROTECTED: &str = "That folder is protected (it holds AI models), so Lunaris will not look through it.";
+pub const IN_TRASH: &str = "That folder is in the trash, so Lunaris will not look through it.";
 pub const NOT_A_FOLDER: &str = "Lunaris could not open that folder.";
 pub const A_LINK: &str = "That is a link to a folder, not a folder. Pick the folder itself.";
 pub const CAPPED: &str = "Lunaris stopped after 200,000 files. Pick a smaller folder to check the rest.";
@@ -107,6 +109,8 @@ pub struct Status {
     pub unreadable: u64,
     pub groups: u32,
     pub wasted_bytes: u64,
+    /// `wasted_bytes` is the most it could be.
+    pub at_most: bool,
     pub note: Option<String>,
 }
 
@@ -118,12 +122,16 @@ pub struct CopyView {
     pub path: PathBuf,
     pub mtime_s: i64,
     pub atime_s: i64,
+    /// False where the drive does not note when files are opened: `atime_s` then says nothing.
+    pub opened_known: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GroupView {
     pub size: u64,
     pub wasted: u64,
+    /// `wasted` is the most it could be: some of it is shared with something else, or that cannot be told.
+    pub at_most: bool,
     pub copies: Vec<CopyView>,
 }
 
@@ -156,7 +164,7 @@ pub fn validate_root(raw: &Path, home: &Path, protected: &[PathBuf]) -> Result<P
         return Err(NOT_INSIDE_HOME.into());
     }
     let all: Vec<PathBuf> = protected.iter().cloned().chain(protected.iter().filter_map(|p| std::fs::canonicalize(p).ok())).collect();
-    if is_protected(&canon, &all) || is_protected(raw, &all) {
+    if is_protected(&canon, &all) || is_protected(raw, &all) || crate::scan::models::in_store(&canon) {
         return Err(PROTECTED.into());
     }
     // Back in the owner's own spelling of home (home may be reached through a link), so every path found
@@ -218,6 +226,10 @@ impl DupeStore {
     /// Checks `folder` on a worker thread. The folder is validated again here, whoever asks.
     pub fn start(self: &Arc<Self>, folder: &Path, home: &Path, protected: Vec<PathBuf>, limits: Limits) -> Result<(), String> {
         let root = validate_root(folder, home, &protected)?;
+        let trashes = Trashes::here(home);
+        if is_in_trash(&root, &trashes) {
+            return Err(IN_TRASH.into());
+        }
         let (cancel, progress, gen) = {
             let mut g = self.state();
             if g.state == State::Running {
@@ -238,7 +250,7 @@ impl DupeStore {
         let me = self.clone();
         let spawned = std::thread::Builder::new().name("lunaris-dupes".into()).spawn(move || {
             be_gentle();
-            let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| find::find(&root, &protected, &limits, &cancel, &progress)));
+            let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| find::find(&root, &protected, &trashes, &limits, &cancel, &progress)));
             let mut g = me.state();
             if g.gen != gen {
                 return;
@@ -338,11 +350,16 @@ impl DupeStore {
             unreadable: if finished { g.unreadable } else { p.unreadable.load(Ordering::Relaxed) },
             groups: if finished { g.groups.len() as u32 } else { 0 },
             wasted_bytes: if finished { g.groups.values().map(Group::wasted).sum() } else { 0 },
+            at_most: finished && g.groups.values().any(Group::at_most),
             note,
         }
     }
 
     pub fn results(&self, home: &Path) -> Results {
+        self.results_with(home, &OpenTimes::here(home))
+    }
+
+    fn results_with(&self, home: &Path, opens: &OpenTimes) -> Results {
         let g = self.state();
         if g.state != State::Done {
             return Results { groups: vec![], total_groups: 0 };
@@ -354,6 +371,7 @@ impl DupeStore {
             .map(|grp| GroupView {
                 size: grp.size,
                 wasted: grp.wasted(),
+                at_most: grp.at_most(),
                 copies: grp
                     .copies
                     .iter()
@@ -363,6 +381,7 @@ impl DupeStore {
                         path: c.path.clone(),
                         mtime_s: c.mtime_s,
                         atime_s: c.atime_s,
+                        opened_known: opens.noted(&c.path),
                     })
                     .collect(),
             })

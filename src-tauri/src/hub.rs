@@ -28,6 +28,9 @@ pub struct Shared {
     save_lock: Mutex<()>,
 }
 
+/// When free space was first counted as `df` does (seconds since 1970).
+const SPACE_SINCE_FILE: &str = "space-since.json";
+
 impl Shared {
     /// `settings_trouble` as found at start-up (see `config::load_startup`); it is
     /// also written to the state file so it survives a restart.
@@ -49,6 +52,28 @@ impl Shared {
         let _order = lock(&self.save_lock);
         let snapshot = lock(&self.state).clone();
         let _ = save_state(&self.paths, &snapshot);
+    }
+
+    /// Since when free space is counted as `df` does. The first call notes the time; call it before the first reading.
+    /// An older version drops the field from the state file, so the very first time also has a small file of its own.
+    pub fn space_since(&self, now_s: i64) -> crate::history::Since {
+        let (last, fresh) = {
+            let mut st = lock(&self.state);
+            let fresh = st.space_since == 0;
+            if fresh {
+                st.space_since = now_s;
+            }
+            (st.space_since, fresh)
+        };
+        let own = self.paths.state_dir.join(SPACE_SINCE_FILE);
+        let first = std::fs::read(&own).ok().and_then(|b| serde_json::from_slice::<i64>(&b).ok()).filter(|t| (1..=last).contains(t));
+        if fresh {
+            if first.is_none() {
+                let _ = crate::history::ring::save_bytes(&own, last.to_string().as_bytes());
+            }
+            self.persist_state();
+        }
+        crate::history::Since { first: first.unwrap_or(last), last }
     }
 
     pub fn trouble(&self) -> Option<String> {
@@ -114,7 +139,7 @@ fn look_text(a: &ActiveAlert) -> String {
 }
 
 /// 128 random bits as hex, from the system's random source.
-fn random_hex() -> String {
+pub(crate) fn random_hex() -> String {
     use std::io::Read;
     let mut b = [0u8; 16];
     if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).is_err() {
@@ -137,14 +162,15 @@ pub struct AlertHub {
     notifier: Arc<dyn Notifier>,
     runner: Arc<dyn Runner>,
     bundled: PathBuf,
-    /// When each (kind, subject) last left an `alert` line in the action log.
-    logged: Mutex<std::collections::HashMap<(Kind, String), i64>>,
     /// A game is fullscreen right now: quiet notices that can wait stay unsent.
     game_open: std::sync::atomic::AtomicBool,
-    /// A quiet notice that came while a game was fullscreen: sent once when the session ends.
+    /// A quiet notice that came while a game was fullscreen or alerts were muted: sent once when that ends.
     held_notice: Mutex<Option<(String, String)>>,
-    /// Drive-health alerts raised by a finished self-test while a game was fullscreen: sent when it ends.
+    /// Drive-health alerts raised by a finished self-test while a game was fullscreen: sent when it ends (and no mute runs).
     held_drive: Mutex<Vec<AlertEvent>>,
+    /// The latest reading in which a file system's error counter had risen while a game was fullscreen or alerts
+    /// were muted: looked at again when that ends.
+    held_counts: Mutex<Vec<crate::health::DriveHealth>>,
     /// Asks the game tracker for a look that is not older than ten seconds (set once at start-up).
     game_refresh: Mutex<Option<GameRefresh>>,
     /// How many alert lines were written to the action log (the weekly card is made again when it changes).
@@ -153,13 +179,10 @@ pub struct AlertHub {
 
 type GameRefresh = Arc<dyn Fn() + Send + Sync>;
 
-/// The same alert is written to the action log at most once in this long.
-const ALERT_LOG_EVERY_S: i64 = 600;
-
 impl AlertHub {
     pub fn new(shared: Arc<Shared>, notifier: Arc<dyn Notifier>, runner: Arc<dyn Runner>, bundled: PathBuf) -> AlertHub {
         let since = lock(&shared.state).last_shown;
-        AlertHub { shared, engine: Mutex::new(Engine::new()), providers: Mutex::new(Vec::new()), crashes: Mutex::new(Vec::new()), look_since: Mutex::new(since), notifier, runner, bundled, logged: Mutex::new(Default::default()), game_open: Default::default(), held_notice: Mutex::new(None), held_drive: Mutex::new(Vec::new()), game_refresh: Mutex::new(None), alerts_logged: Default::default() }
+        AlertHub { shared, engine: Mutex::new(Engine::new()), providers: Mutex::new(Vec::new()), crashes: Mutex::new(Vec::new()), look_since: Mutex::new(since), notifier, runner, bundled, game_open: Default::default(), held_notice: Mutex::new(None), held_drive: Mutex::new(Vec::new()), held_counts: Mutex::new(Vec::new()), game_refresh: Mutex::new(None), alerts_logged: Default::default() }
     }
 
     /// The game tracker says whether a game is fullscreen. When it ends, a quiet notice that was held back
@@ -171,14 +194,26 @@ impl AlertHub {
     pub fn set_game_open_at(&self, open: bool, now_s: i64) {
         self.game_open.store(open, std::sync::atomic::Ordering::Relaxed);
         if !open {
-            let held = lock(&self.held_notice).take();
-            if let Some((title, body)) = held {
-                self.after_update_notice(&title, &body, now_s);
-            }
-            let drive: Vec<AlertEvent> = std::mem::take(&mut *lock(&self.held_drive));
-            for ev in drive {
-                self.send(&ev, now_s);
-            }
+            self.send_held(now_s);
+        }
+    }
+
+    /// What was held back is told once, as soon as no game is fullscreen and no mute runs.
+    fn send_held(&self, now_s: i64) {
+        if self.game_open.load(std::sync::atomic::Ordering::Relaxed) || self.muted_until(now_s).is_some() {
+            return;
+        }
+        let held = lock(&self.held_notice).take();
+        if let Some((title, body)) = held {
+            self.after_update_notice(&title, &body, now_s);
+        }
+        let drive: Vec<AlertEvent> = std::mem::take(&mut *lock(&self.held_drive));
+        for ev in drive {
+            self.send(&ev, now_s);
+        }
+        let counted = std::mem::take(&mut *lock(&self.held_counts));
+        if !counted.is_empty() {
+            self.check_counts(&counted, now_s);
         }
     }
 
@@ -197,10 +232,11 @@ impl AlertHub {
     }
 
     /// The quiet "worth a look" after an update. Same path as every alert (so Mute applies), no sound. While a
-    /// game is fullscreen it is held (the first one) and sent when the session ends; returns whether it was sent.
+    /// game is fullscreen or alerts are muted it is held (the first one) and sent when that ends; returns whether it
+    /// was sent.
     pub fn after_update_notice(&self, title: &str, body: &str, now_s: i64) -> bool {
         self.fresh_game();
-        if self.game_open.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.game_open.load(std::sync::atomic::Ordering::Relaxed) || self.muted_until(now_s).is_some() {
             lock(&self.held_notice).get_or_insert((title.to_string(), body.to_string()));
             return false;
         }
@@ -264,17 +300,8 @@ impl AlertHub {
         lock(&self.engine).active()
     }
 
-    /// An alert fired: one line in the action log, so History can mark it on its time axis.
-    /// Not again for the same kind and subject within ten minutes.
+    /// An alert is shown: one line in the action log, so History can mark it on its time axis.
     fn record_alert(&self, ev: &AlertEvent, now_s: i64) {
-        {
-            let mut seen = lock(&self.logged);
-            let key = (ev.kind, ev.subject.clone());
-            if seen.get(&key).is_some_and(|&t| now_s >= t && now_s - t < ALERT_LOG_EVERY_S) {
-                return;
-            }
-            seen.insert(key, now_s);
-        }
         let entry = ActionEntry { time: now_s, action: ALERT_ACTION.into(), target: format!("{:?}", ev.kind), freed_bytes: 0, ok: true, message: ev.title.clone() };
         let _ = crate::actionlog::append(&self.shared.paths, &entry);
         self.alerts_logged.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -285,35 +312,37 @@ impl AlertHub {
         self.alerts_logged.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Shows an alert and counts it; while muted neither.
     fn send(&self, ev: &AlertEvent, now_s: i64) {
         self.fresh_game();
-        self.record_alert(ev, now_s);
         let cfg = self.shared.config.read().unwrap_or_else(|e| e.into_inner()).clone();
         let st = lock(&self.shared.state).clone();
+        if st.muted_until(now_s).is_some() {
+            return;
+        }
+        self.record_alert(ev, now_s);
         deliver(ev, &cfg, &st, now_s, &*self.notifier, &*self.runner, &self.shared.paths, &self.bundled);
     }
 
     /// Called after every sample.
     pub fn on_sample(&self, sample: &Sample) {
         let cfg = self.shared.config.read().unwrap_or_else(|e| e.into_inner()).alerts.clone();
-        let events = lock(&self.engine).step(sample.t_ms, &metrics(sample), &cfg);
+        let now_s = sample.t_ms / 1000;
+        // Asked once: an alert is either kept for after the mute, or shown and counted.
+        let muted = self.muted_until(now_s).is_some();
+        let events = lock(&self.engine).step_with(sample.t_ms, &metrics(sample), &cfg, muted);
         for ev in events {
+            self.record_alert(&ev, now_s);
             // Playing a sound takes a moment; keep the sampling thread free.
-            self.deliver_detached(ev, sample.t_ms / 1000);
+            self.deliver_detached(ev, now_s);
         }
     }
 
+    /// Shows an alert on a thread of its own, whatever the mute says: whoever calls this has looked at it.
     fn deliver_detached(&self, ev: AlertEvent, now_s: i64) {
-        self.record_alert(&ev, now_s);
-        self.deliver_with(ev, now_s, false);
-    }
-
-    fn deliver_with(&self, ev: AlertEvent, now_s: i64, ignore_mute: bool) {
         let cfg = self.shared.config.read().unwrap_or_else(|e| e.into_inner()).clone();
         let mut st = lock(&self.shared.state).clone();
-        if ignore_mute {
-            st.mute_until = 0;
-        }
+        st.mute_until = 0;
         let (n, r, p, b) = (self.notifier.clone(), self.runner.clone(), self.shared.paths.clone(), self.bundled.clone());
         let refresh = lock(&self.game_refresh).clone();
         std::thread::spawn(move || {
@@ -324,8 +353,9 @@ impl AlertHub {
         });
     }
 
-    /// Look for new crashes (called once a minute) and announce them quietly.
+    /// Look for new crashes (called once a minute) and announce them quietly; also tells what waited for a mute to end.
     pub fn check_crashes(&self, now_s: i64) {
+        self.send_held(now_s);
         let all = list_crashes(&*self.runner);
         let fresh = {
             let mut st = lock(&self.shared.state);
@@ -376,21 +406,61 @@ impl AlertHub {
         if hold_in_game {
             self.fresh_game();
         }
-        let (worse, changed) = {
+        let (events, changed) = {
             let mut st = lock(&self.shared.state);
-            let muted = now_s < st.mute_until;
+            let muted = st.muted_until(now_s).is_some();
             crate::health::worsening(&mut st.drive_verdicts, drives, muted)
         };
         if changed {
             self.shared.persist_state();
         }
-        for w in worse {
+        for ev in events.into_iter().map(|w| w.event) {
             if hold_in_game && self.game_open.load(std::sync::atomic::Ordering::Relaxed) {
-                lock(&self.held_drive).push(w.event);
+                lock(&self.held_drive).push(ev);
             } else {
-                self.send(&w.event, now_s);
+                self.send(&ev, now_s);
             }
         }
+        self.check_counts(drives, now_s);
+    }
+
+    /// Tells of file systems whose error counters rose. Never over a game or in a mute, whichever look found it: the
+    /// reading is kept and looked at again when that ends. The state file has a rise as told only once its notice went out, so
+    /// closing Lunaris before that loses nothing.
+    fn check_counts(&self, drives: &[crate::health::DriveHealth], now_s: i64) {
+        self.fresh_game();
+        let playing = self.game_open.load(std::sync::atomic::Ordering::Relaxed);
+        let (rose, changed, muted) = {
+            let mut st = lock(&self.shared.state);
+            let muted = now_s < st.mute_until;
+            let (rose, changed) = crate::health::fscount::observe(&mut st.fs_counts, drives, muted || playing);
+            (rose, changed, muted)
+        };
+        // Only the latest reading may wait: an older one looked at after it would read as a counter that was reset.
+        let wait = (playing || muted) && !rose.is_empty();
+        *lock(&self.held_counts) = if wait { drives.to_vec() } else { Vec::new() };
+        if !wait {
+            rose.iter().for_each(|ev| self.send(ev, now_s));
+        }
+        if changed {
+            self.shared.persist_state();
+        }
+    }
+
+    /// What is remembered of the file systems' own error counters.
+    pub fn fs_counts(&self) -> std::collections::BTreeMap<String, crate::health::fscount::Remembered> {
+        lock(&self.shared.state).fs_counts.clone()
+    }
+
+    /// "I checked this drive": remembers the totals the owner saw, if `now` still says the same.
+    pub fn drive_checked(&self, shown: &[(String, u64)], now: &[crate::health::fscount::FsCount]) -> crate::health::fscount::Checked {
+        let done = crate::health::fscount::confirm(&mut lock(&self.shared.state).fs_counts, shown, now);
+        if done == crate::health::fscount::Checked::Remembered {
+            // A reading that waits is older than this one. Another drive's rise is met again at the next look.
+            lock(&self.held_counts).clear();
+            self.shared.persist_state();
+        }
+        done
     }
 
     pub fn worth_a_look(&self) -> Vec<Look> {
@@ -419,8 +489,7 @@ impl AlertHub {
 
     /// When the mute ends, if alerts are muted right now.
     pub fn muted_until(&self, now_s: i64) -> Option<i64> {
-        let until = lock(&self.shared.state).mute_until;
-        (now_s < until).then_some(until)
+        lock(&self.shared.state).muted_until(now_s)
     }
 
     pub fn mute_for(&self, minutes: u32, now_s: i64) {
@@ -431,7 +500,7 @@ impl AlertHub {
     /// A sample Alarm of the given kind, so the owner can hear its sound.
     pub fn test_alert(&self, kind: Kind, now_s: i64) {
         let ev = crate::commands::sample_alarm(kind);
-        self.deliver_with(ev, now_s, true);
+        self.deliver_detached(ev, now_s);
     }
 }
 
@@ -497,6 +566,7 @@ mod tests {
         assert_eq!(rec.0.lock().unwrap().len(), 2, "Mute applies to a held notice too");
         h.after_update_notice("muted", "body", 1_796_400_300);
         assert_eq!(rec.0.lock().unwrap().len(), 2, "Mute applies");
+        assert_eq!(h.alerts_logged(), 2, "what was not shown is not counted");
         assert_eq!(crate::notify::sound_for(Kind::AfterUpdate), None);
     }
 
@@ -524,22 +594,113 @@ mod tests {
         assert_eq!(marks[0].t_s, 1_796_400_000);
         assert_eq!(marks[0].text, "A program crashed: a program");
         assert_eq!(h.alerts_logged(), 1, "the weekly card is made again after a new alert");
-        // the same alert again within ten minutes adds no line; after ten minutes it does
+        // the same crash is not told again, so it adds no line
         h.check_crashes(1_796_400_060);
         assert_eq!(crate::history::marks_since(&h.shared().paths, 0).len(), 1);
         assert_eq!(h.alerts_logged(), 1);
-        let ev = crate::commands::sample_alarm(Kind::DiskFull);
-        h.record_alert(&ev, 1000);
-        h.record_alert(&ev, 1000 + 599);
-        assert_eq!(crate::history::marks_since(&h.shared().paths, 0).len(), 2);
-        h.record_alert(&ev, 1000 + 600);
-        assert_eq!(crate::history::marks_since(&h.shared().paths, 0).len(), 3);
-        let other = AlertEvent { subject: "/data".into(), ..ev.clone() };
-        h.record_alert(&other, 1000 + 601);
-        assert_eq!(crate::history::marks_since(&h.shared().paths, 0).len(), 4);
         // a test alert is not a real one and leaves no mark
         h.test_alert(Kind::DiskFull, 5);
-        assert_eq!(crate::history::marks_since(&h.shared().paths, 0).len(), 4);
+        assert_eq!(crate::history::marks_since(&h.shared().paths, 0).len(), 1);
+    }
+
+    /// Waits for `n` notices (they go out on their own threads) and gives them.
+    fn shown(rec: &Rec, n: usize) -> Vec<String> {
+        for _ in 0..200 {
+            if rec.0.lock().unwrap().len() >= n {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        rec.0.lock().unwrap().clone()
+    }
+
+    fn reading(s: i64, temp: f32, full_pct: u64) -> Sample {
+        use crate::sample::{CpuView, MemView, Rates, Rates2};
+        let drive = crate::sample::disks::Drive { mount: "/".into(), device: "sda1".into(), fs: "ext4".into(), total_bytes: 100, used_bytes: full_pct, avail_bytes: 100 - full_pct, model: None, temp_c: None, disk: None, disks: vec![] };
+        Sample {
+            t_ms: s * 1000,
+            cpu: CpuView { load_pct: 0.0, per_thread: vec![], temp_c: Some(temp), freq_mhz: None, watts: None, model: String::new() },
+            gpus: vec![],
+            mem: MemView { total_kb: 0, used_kb: 0, swap_total_kb: 0, swap_used_kb: 0, stick_temps_c: vec![], pressure: None, pressure_level: crate::sample::pressure::Level::None, swap_kind: crate::sample::swap::SwapKind::None },
+            drives: vec![drive],
+            unmounted: vec![],
+            io: Rates { read_bps: 0, write_bps: 0 },
+            net: Rates2 { rx_bps: 0, tx_bps: 0 },
+            batteries: vec![],
+            locked: vec![],
+            fans: vec![],
+            volts: vec![],
+            uptime_secs: 0,
+        }
+    }
+
+    #[test]
+    fn every_alert_that_is_shown_counts_once() {
+        let d = tempfile::tempdir().unwrap();
+        let (h, rec) = hub(&d, State { installed_at: 1, ..State::default() }, Config::default());
+        // A drive going up and down around its limit is told every time, so it counts every time.
+        for i in 0..16 {
+            h.on_sample(&reading(1_796_400_000 + i * 5, 40.0, if i % 2 == 0 { 91 } else { 87 }));
+        }
+        assert_eq!(shown(&rec, 8).len(), 8);
+        assert_eq!((crate::history::marks_since(&h.shared().paths, 0).len(), h.alerts_logged()), (8, 8));
+    }
+
+    #[test]
+    fn an_alert_raised_in_a_mute_is_not_counted_and_is_told_when_the_mute_ends() {
+        let start = 1_796_400_000;
+        let d = tempfile::tempdir().unwrap();
+        let (h, rec) = hub(&d, State { installed_at: 1, ..State::default() }, Config::default());
+        h.mute_for(30, start);
+        for s in (0..30 * 60).step_by(5) {
+            h.on_sample(&reading(start + s, 88.0, 92));
+        }
+        assert!(shown(&rec, 0).is_empty());
+        assert_eq!((crate::history::marks_since(&h.shared().paths, 0).len(), h.alerts_logged()), (0, 0), "nothing was shown, so nothing is counted");
+        assert_eq!(h.active().len(), 2, "the Overview shows it all the same");
+        for s in (30 * 60..60 * 60).step_by(5) {
+            h.on_sample(&reading(start + s, 88.0, 92));
+        }
+        let mut got = shown(&rec, 2);
+        got.sort();
+        assert_eq!(got, ["Main drive is 92% full", "Processor is running hot \u{2014} 88 \u{b0}C"]);
+        let marks = crate::history::marks_since(&h.shared().paths, 0);
+        assert_eq!(marks.iter().map(|m| m.t_s).collect::<Vec<_>>(), [start + 1800, start + 1800]);
+    }
+
+    #[test]
+    fn what_waited_for_a_game_waits_for_the_mute_as_well() {
+        use crate::health::Verdict::*;
+        let d = tempfile::tempdir().unwrap();
+        let (h, rec, _) = health_hub(&d, State::default());
+        h.check_drive_health(&[drive("a", Healthy)], 1000);
+        h.set_game_open_at(true, 1010);
+        h.check_drive_health_after_selftest(&[drive("a", Replace)], 1020);
+        h.after_update_notice("after the update", "body", 1030);
+        h.mute_for(30, 1040);
+        h.set_game_open_at(false, 1050);
+        h.check_crashes(1100);
+        assert!(rec.0.lock().unwrap().is_empty() && h.alerts_logged() == 0);
+        // The verdict was saved when it was found, so nothing else would tell it later.
+        h.check_crashes(1040 + 30 * 60);
+        assert_eq!(rec.0.lock().unwrap().len(), 2);
+        assert_eq!(h.alerts_logged(), 2);
+        h.check_crashes(1040 + 31 * 60);
+        assert_eq!(rec.0.lock().unwrap().len(), 2, "only once");
+    }
+
+    #[test]
+    fn a_warm_evening_counts_exactly_the_alerts_that_were_sent() {
+        let d = tempfile::tempdir().unwrap();
+        let (h, rec) = hub(&d, State { installed_at: 1, ..State::default() }, Config::default());
+        // Three hours up and down around 85 degrees; two minutes after the first alert it is briefly 96.
+        for s in (0..3 * 3600).step_by(5) {
+            h.on_sample(&reading(1_796_400_000 + s, if (150..200).contains(&s) { 96.0 } else if s / 60 % 4 < 2 { 88.0 } else { 81.0 }, 10));
+        }
+        let marks = crate::history::marks_since(&h.shared().paths, 0).len();
+        assert_eq!((marks, h.alerts_logged()), (2, 2), "worth a look, then not good");
+        assert_eq!(shown(&rec, marks).len(), marks);
     }
 
     #[test]
@@ -553,9 +714,10 @@ mod tests {
         assert_eq!(h.shared().state.lock().unwrap().announced_crashes.len(), 4);
 
         let d2 = tempfile::tempdir().unwrap();
-        let (h, rec) = hub(&d2, State { installed_at: 1, mute_until: i64::MAX, ..State::default() }, Config::default());
+        let (h, rec) = hub(&d2, State { installed_at: 1, mute_until: 2_000_000_000 + 3000, ..State::default() }, Config::default());
         h.check_crashes(2_000_000_000);
         assert!(rec.0.lock().unwrap().is_empty());
+        assert_eq!(h.alerts_logged(), 0, "not shown, not counted");
     }
 
     fn drive(id: &str, v: crate::health::Verdict) -> crate::health::DriveHealth {
@@ -587,6 +749,116 @@ mod tests {
         assert!(rec2.0.lock().unwrap().is_empty());
         h2.check_drive_health(&[drive("a", Replace)], 2060);
         assert_eq!(rec2.0.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_time_free_space_began_to_count_as_df_does_is_noted_once() {
+        let d = tempfile::tempdir().unwrap();
+        let (h, _, _) = health_hub(&d, State::default());
+        let since = |first, last| crate::history::Since { first, last };
+        assert_eq!((h.shared().space_since(500), h.shared().space_since(900)), (since(500, 500), since(500, 500)));
+        let mut st = crate::config::load_state(&h.shared().paths);
+        assert_eq!(st.space_since, 500);
+        let (h, _, _) = health_hub(&d, st.clone());
+        assert_eq!(h.shared().space_since(1000), since(500, 500), "a restart changes nothing");
+        // The old version ran in between: it does not know the field and drops it from the state file.
+        st.space_since = 0;
+        let (h, _, _) = health_hub(&d, st);
+        assert_eq!((h.shared().space_since(2000), h.shared().space_since(3000)), (since(500, 2000), since(500, 2000)));
+    }
+
+    /// A healthy drive whose file system has counted `total` errors.
+    fn with(st: &std::collections::BTreeMap<String, crate::health::fscount::Remembered>, total: u64) -> Vec<crate::health::DriveHealth> {
+        use crate::health::{fscount, DriveHealth, Verdict};
+        let mut v = vec![DriveHealth { reason: "no warnings, no errors".into(), files: vec![fscount::FsCount { parts: vec![("0123456789".into(), total)], checks: total, members: 1, ..Default::default() }], ..drive("a", Verdict::Healthy) }];
+        fscount::settle(&mut v, st);
+        v
+    }
+
+    #[test]
+    fn a_counter_rise_waits_for_the_end_of_a_game_whichever_look_found_it_and_quitting_loses_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let (h, rec, fr) = health_hub(&d, State::default());
+        let told = || crate::config::load_state(&h.shared().paths).fs_counts["0123456789"].seen;
+        h.check_drive_health(&with(&h.fs_counts(), 158), 1000);
+        // The hourly look.
+        h.set_game_open_at(true, 1010);
+        h.check_drive_health(&with(&h.fs_counts(), 168), 1020);
+        assert!(rec.0.lock().unwrap().is_empty() && fr.calls().is_empty(), "no notice and no sound over a game");
+        assert_eq!(told(), 158, "not saved as told");
+        // Lunaris is closed during the game: the next run tells it.
+        let (h2, rec2, _) = health_hub(&d, crate::config::load_state(&h.shared().paths));
+        h2.check_drive_health(&with(&h2.fs_counts(), 168), 1100);
+        assert_eq!(*rec2.0.lock().unwrap(), vec!["Samsung SSD 970 PRO: its file system counted 10 more errors"]);
+        // It stays open: told when the game ends, once, with all that came during it.
+        h.check_drive_health(&with(&h.fs_counts(), 170), 1200);
+        h.set_game_open_at(false, 1300);
+        h.set_game_open_at(false, 1310);
+        h.check_drive_health(&with(&h.fs_counts(), 170), 1400);
+        assert_eq!(*rec.0.lock().unwrap(), vec!["Samsung SSD 970 PRO: its file system counted 12 more errors"]);
+        assert_eq!(told(), 170);
+        // Muted when the game ends: still not told, and kept for after the mute.
+        h.set_game_open_at(true, 1500);
+        h.check_drive_health(&with(&h.fs_counts(), 171), 1510);
+        h.mute_for(60, 1520);
+        h.set_game_open_at(false, 1530);
+        assert_eq!((rec.0.lock().unwrap().len(), told()), (1, 170));
+        h.check_crashes(1530 + 3600);
+        h.check_crashes(1530 + 3660);
+        assert_eq!(rec.0.lock().unwrap()[1..], ["Samsung SSD 970 PRO: its file system counted 1 more error"], "told once when the mute is over");
+        assert_eq!(told(), 171);
+    }
+
+    #[test]
+    fn a_reading_that_waited_is_never_looked_at_after_a_newer_one() {
+        let d = tempfile::tempdir().unwrap();
+        let (h, rec, _) = health_hub(&d, State::default());
+        h.check_drive_health(&with(&h.fs_counts(), 158), 1000);
+        h.set_game_open_at(true, 1010);
+        h.check_drive_health(&with(&h.fs_counts(), 168), 1020);
+        // The owner runs the check on a second screen during the game and says so at the newer number.
+        let now = with(&h.fs_counts(), 170).remove(0).files;
+        assert_eq!(h.drive_checked(&[("0123456789".into(), 170)], &now), crate::health::fscount::Checked::Remembered);
+        h.set_game_open_at(false, 1300);
+        assert!(rec.0.lock().unwrap().is_empty(), "168 after 170 would read as a reset counter with 168 new errors");
+        let r = h.fs_counts()["0123456789"];
+        assert_eq!((r.base, r.seen, r.checked), (170, 170, true));
+        // A reset during the game: the older, higher reading is dropped too.
+        h.set_game_open_at(true, 1400);
+        h.check_drive_health(&with(&h.fs_counts(), 175), 1410);
+        h.check_drive_health(&with(&h.fs_counts(), 0), 1420);
+        h.set_game_open_at(false, 1500);
+        assert!(rec.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_file_system_counter_that_rises_is_told_once_also_after_a_restart_and_never_on_first_sight() {
+        use crate::health::fscount;
+        let d = tempfile::tempdir().unwrap();
+        let (h, rec, fr) = health_hub(&d, State::default());
+        h.check_drive_health(&with(&h.fs_counts(), 158), 1000);
+        assert!(rec.0.lock().unwrap().is_empty(), "an old total is no news");
+        let now = with(&h.fs_counts(), 158).remove(0).files;
+        assert_eq!(h.drive_checked(&[("ffffffffff".into(), 158)], &now), fscount::Checked::Gone);
+        assert_eq!(h.drive_checked(&[("0123456789".into(), 158)], &now), fscount::Checked::Remembered);
+        // Muted: nothing is sent, and it is told once the mute has ended.
+        h.mute_for(60, 1100);
+        h.check_drive_health(&with(&h.fs_counts(), 168), 1200);
+        assert!(rec.0.lock().unwrap().is_empty() && fr.calls().is_empty());
+        h.mute_for(0, 1300);
+        h.check_drive_health(&with(&h.fs_counts(), 168), 1400);
+        h.check_drive_health(&with(&h.fs_counts(), 168), 1500);
+        assert_eq!(*rec.0.lock().unwrap(), vec!["Samsung SSD 970 PRO: its file system counted 10 more errors"]);
+        // What is remembered survives a restart; a rise since the last run is told, but not over a game.
+        let (h2, rec2, _) = health_hub(&d, crate::config::load_state(&h.shared().paths));
+        assert_eq!(h2.fs_counts()["0123456789"], fscount::Remembered { base: 158, checked: true, seen: 168 });
+        h2.set_game_open_at(true, 1600);
+        h2.check_drive_health_after_selftest(&with(&h2.fs_counts(), 170), 1610);
+        assert!(rec2.0.lock().unwrap().is_empty(), "held while a game is open");
+        h2.set_game_open_at(false, 1700);
+        assert_eq!(*rec2.0.lock().unwrap(), vec!["Samsung SSD 970 PRO: its file system counted 2 more errors"]);
+        // The saved file never holds the file system's own id or the word for it.
+        assert!(h2.shared().state.lock().unwrap().drive_verdicts.get("a").is_some_and(|v| v == "healthy"));
     }
 
     #[test]
@@ -630,6 +902,11 @@ mod tests {
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
         h.check_crashes(10);
         assert!(asked.load(std::sync::atomic::Ordering::SeqCst) >= 2, "a crash notice asks too");
+        let sent = rec.0.lock().unwrap().len();
+        h.check_drive_health(&with(&h.fs_counts(), 158), 30);
+        h.game_open.store(false, std::sync::atomic::Ordering::Relaxed);
+        h.check_drive_health(&with(&h.fs_counts(), 168), 40);
+        assert_eq!(rec.0.lock().unwrap().len(), sent, "a counter that rose waits for a game that started a moment ago");
     }
 
     #[test]
@@ -663,7 +940,7 @@ mod tests {
     #[test]
     fn health_test_alert_plays_the_health_sound_and_bypasses_mute() {
         let d = tempfile::tempdir().unwrap();
-        let (h, rec, fr) = health_hub(&d, State { mute_until: i64::MAX, ..State::default() });
+        let (h, rec, fr) = health_hub(&d, State { mute_until: 3000, ..State::default() });
         h.test_alert(crate::commands::kind_from_name("health").unwrap(), 10);
         for _ in 0..200 {
             if !fr.calls().is_empty() {
@@ -688,10 +965,27 @@ mod tests {
     }
 
     #[test]
+    fn a_mute_that_would_last_longer_than_the_longest_on_offer_is_none() {
+        use crate::health::Verdict::*;
+        // Muted for an hour, then the clock was set back a day: nobody asked for a day of silence.
+        let day = 86_400;
+        let d = tempfile::tempdir().unwrap();
+        let (h, rec, _) = health_hub(&d, State::default());
+        h.mute_for(60, 10 * day);
+        assert_eq!(h.muted_until(10 * day), Some(10 * day + 3600));
+        assert_eq!(h.muted_until(9 * day), None);
+        h.check_drive_health(&[drive("a", Replace)], 9 * day);
+        assert_eq!(rec.0.lock().unwrap().len(), 1);
+        assert_eq!(h.shared().state.lock().unwrap().drive_verdicts["a"], "replace");
+        // A made-up time in the file is no mute either.
+        assert_eq!(State { mute_until: i64::MAX, ..State::default() }.muted_until(-5), None);
+    }
+
+    #[test]
     fn mute_is_respected() {
         use crate::health::Verdict::*;
         let d = tempfile::tempdir().unwrap();
-        let (h, rec, fr) = health_hub(&d, State { mute_until: i64::MAX, ..State::default() });
+        let (h, rec, fr) = health_hub(&d, State { mute_until: 3000, ..State::default() });
         h.check_drive_health(&[drive("a", Replace)], 10);
         assert!(rec.0.lock().unwrap().is_empty() && fr.calls().is_empty());
         // The muted worsening is not recorded as seen, so the first check after the mute announces it.
@@ -706,7 +1000,7 @@ mod tests {
     fn an_improvement_during_a_mute_is_still_saved() {
         use crate::health::Verdict::*;
         let d = tempfile::tempdir().unwrap();
-        let st = State { mute_until: i64::MAX, drive_verdicts: [("a".to_string(), "replace".to_string())].into(), ..State::default() };
+        let st = State { mute_until: 3000, drive_verdicts: [("a".to_string(), "replace".to_string())].into(), ..State::default() };
         let (h, rec, _) = health_hub(&d, st);
         h.check_drive_health(&[drive("a", Watch)], 10);
         assert!(rec.0.lock().unwrap().is_empty());
@@ -808,7 +1102,7 @@ mod tests {
     #[test]
     fn test_alert_bypasses_mute() {
         let d = tempfile::tempdir().unwrap();
-        let (h, rec) = hub(&d, State { mute_until: i64::MAX, ..State::default() }, Config::default());
+        let (h, rec) = hub(&d, State { mute_until: 3000, ..State::default() }, Config::default());
         h.test_alert(Kind::DiskFull, 10);
         for _ in 0..200 {
             if !rec.0.lock().unwrap().is_empty() {

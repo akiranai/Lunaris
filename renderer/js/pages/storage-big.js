@@ -1,11 +1,12 @@
-// Storage > Big files: the biggest files and the ones not opened for a year, from the finished home scan.
+// Storage > Big files: the biggest files and the ones not opened (or, on a drive that does not note opening, not
+// changed) for a year, from the finished home scan.
 // Removal goes through the same preview, confirm and trash steps as the Folders tab (trash_preview then
 // trash_confirm), one file at a time. Names and folders are inserted with textContent only.
 import { call } from '../api.js';
 import { bytes } from '../lib/format.js';
 import { confirm } from '../lib/dialog.js';
 import { everyWhileShown } from '../lib/visibility.js';
-import { LISTS, NOTE_LARGEST, NOTE_STALE, bigRowView, toggleSet, selectionLine, batchOutcome, previewLine } from '../lib/bigmodel.js';
+import { LISTS, NOTE_LARGEST, staleWords, bigRowView, toggleSet, selectionLine, batchOutcome, previewLine } from '../lib/bigmodel.js';
 
 function h(tag, cls, text) {
   const n = document.createElement(tag);
@@ -52,7 +53,9 @@ export function mountBig(box, onChanged = () => {}) {
       tabFor[l.id].classList.toggle('on', l.id === me.list);
       tabFor[l.id].setAttribute('aria-pressed', String(l.id === me.list));
     }
-    note.textContent = me.list === 'stale' ? NOTE_STALE : NOTE_LARGEST;
+    const words = staleWords(me.view);
+    tabFor.stale.textContent = words.label;
+    note.textContent = me.list === 'stale' ? words.note : NOTE_LARGEST;
     const v = me.view;
     const ready = !!v?.ready;
     status.textContent = me.msg || (ready ? '' : v?.note || 'Reading…');
@@ -63,7 +66,7 @@ export function mountBig(box, onChanged = () => {}) {
     sel.textContent = selectionLine(me.picked, list);
     trash.disabled = me.busy || me.picked.size === 0;
     if (!ready) { rows.replaceChildren(); return; }
-    if (!list.length) { rows.replaceChildren(h('p', 'muted', me.list === 'stale' ? 'No large files that have gone unopened for a year.' : 'No files found.')); return; }
+    if (!list.length) { rows.replaceChildren(h('p', 'muted', me.list === 'stale' ? words.none : 'No files found.')); return; }
     const nodes = list.map((r) => {
       const m = bigRowView(r, me.list, nowS());
       const row = h('div', 'big-row');
@@ -120,7 +123,7 @@ export function mountBig(box, onChanged = () => {}) {
       const ul = h('ul', 'big-confirm-list');
       for (const f of pv.files.slice(0, 12)) ul.append(h('li', null, previewLine(f)));
       if (pv.files.length > 12) ul.append(h('li', 'muted', `and ${pv.files.length - 12} more`));
-      body.append(ul, h('p', 'muted', 'They go to the trash, so you can still get them back. The space is freed when the trash is emptied.'));
+      body.append(ul, h('p', 'muted', 'They go to the trash, so you can still get them back. Up to that much space is freed when the trash is emptied.'));
       const n = pv.files.length;
       const yes = await confirm({ title: `Move ${n} ${n === 1 ? 'file' : 'files'} to the trash?`, bodyHtml: body, actionLabel: `Move ${n} to trash`, danger: true });
       if (yes) {

@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { hasLine, indexAt, fracOf, agoText, readout, latest } from '../js/lib/overviewgraph.js';
 import { routeKey, shouldRemount, pageFromHash } from '../js/lib/route.js';
 
-const SLOTS = 300; // five minutes of one-a-second readings
+const NOW = 1_000_000;
+const at = (age) => ({ t_ms: NOW - age * 1000 });
 
 test('a line needs two readings', () => {
   assert.equal(hasLine(0), false);
@@ -11,15 +12,14 @@ test('a line needs two readings', () => {
   assert.equal(hasLine(2), true);
 });
 
-test('indexAt: full history maps the width onto readings; a short one leaves the left blank', () => {
-  assert.equal(indexAt(SLOTS, 0), 0);
-  assert.equal(indexAt(SLOTS, 1), SLOTS - 1);
-  assert.equal(indexAt(0, 0.5), -1);
-  assert.equal(indexAt(10, 0.2), -1);
-  assert.equal(indexAt(10, 1), 9);
-  assert.equal(indexAt(10, fracOf(10, 4)), 4);
-  assert.equal(indexAt(10, 5), 9);
-  assert.equal(indexAt(10, -3), -1);
+test('indexAt: the pointer finds the reading of that moment, and nothing where there is none', () => {
+  const h = [at(300), at(299), at(100), at(0)];
+  assert.equal(indexAt(h, 0, NOW), 0);
+  assert.equal(indexAt(h, 1, NOW), 3);
+  assert.equal(indexAt(h, fracOf(h[2].t_ms, NOW), NOW), 2);
+  assert.equal(indexAt(h, 0.3, NOW), -1);
+  assert.equal(indexAt(h, 5, NOW), 3);
+  assert.equal(indexAt([], 0.5, NOW), -1);
 });
 
 test('agoText', () => {

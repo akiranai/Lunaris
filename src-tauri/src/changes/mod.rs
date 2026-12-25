@@ -14,7 +14,7 @@ pub mod timeline;
 use crate::history::{Metric, Point};
 use crate::worker::{self, Flight};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -36,6 +36,9 @@ const NAMES_SHOWN: usize = 6;
 const MAX_APPS: usize = 4000;
 const MAX_STARTUP: usize = 600;
 const MAX_FAILED: usize = 200;
+const MAX_INSTALLED: usize = 20_000;
+/// A saved "new" or "gone" line is only called wrong when the package was installed at least this long before it.
+const LONG_INSTALLED_S: i64 = 30 * 86_400;
 pub const CHECK_EVERY_S: i64 = 1800;
 pub const FIRST_CHECK_S: i64 = 300;
 
@@ -81,6 +84,10 @@ pub struct Snap {
     pub apps: Option<BTreeMap<String, String>>,
     pub startup: Option<BTreeMap<String, (String, bool)>>,
     pub failed: Option<Vec<String>>,
+    /// Every installed package at that look (the app list holds only some of them).
+    pub installed: Option<BTreeSet<String>>,
+    /// Ids (or their beginnings, like `game:`) that could not be listed at that look: a drive was not there.
+    pub away: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -117,6 +124,35 @@ impl Data {
         if self.snap.failed.as_ref().is_some_and(|m| m.len() > MAX_FAILED) {
             self.snap.failed = None;
         }
+        if self.snap.installed.as_ref().is_some_and(|m| m.len() > MAX_INSTALLED) {
+            self.snap.installed = None;
+        }
+    }
+
+    /// Drops saved "New app" and "App gone" lines about a package that the package log proves wrong: it is
+    /// installed now, and was installed long before the line with no removal in between. (Older versions
+    /// compared the app list, which holds only some packages.) Grouped lines and everything else stay.
+    fn drop_false_package_lines(&mut self, installed: &BTreeSet<String>, others: &BTreeSet<String>, log: &str) {
+        self.notes.retain(|n| {
+            if n.ev.kind != K_APPS {
+                return true;
+            }
+            let Some(name) = n.ev.title.strip_prefix("New app: ").or_else(|| n.ev.title.strip_prefix("App gone: ")) else { return true };
+            if !installed.contains(name) || others.contains(name) {
+                return true;
+            }
+            // The last time the log installed or removed it, up to the line's own time.
+            let mut last: Option<(i64, bool)> = None;
+            for line in log.lines() {
+                let Some((stamp, rest)) = line.strip_prefix('[').and_then(|l| l.split_once("] [ALPM] ")) else { continue };
+                let mut words = rest.split(' ');
+                let (Some(what @ ("installed" | "removed")), Some(pkg)) = (words.next(), words.next()) else { continue };
+                if let Some(t) = crate::updates::pacmanlog::parse_stamp(stamp).filter(|t| pkg == name && *t <= n.ev.t) {
+                    last = Some((t, what == "installed"));
+                }
+            }
+            !last.is_some_and(|(t, there)| there && n.ev.t - t >= LONG_INSTALLED_S)
+        });
     }
 
     /// Adds a note; one with the same non-empty key is replaced.
@@ -147,10 +183,13 @@ pub fn names_text(names: &[String]) -> String {
 
 // ---- differences (pure) ----
 
-/// Apps that appeared or went between two looks (id to name).
-pub fn diff_apps(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>, t: i64) -> Vec<Note> {
-    let added: Vec<String> = new.iter().filter(|(k, _)| !old.contains_key(*k)).map(|(_, v)| cut(v, 60)).collect();
-    let gone: Vec<String> = old.iter().filter(|(k, _)| !new.contains_key(*k)).map(|(_, v)| cut(v, 60)).collect();
+/// Apps that appeared or went between two looks (id to name). A package row (`pkg:<name>`) is in the list
+/// only some of the time, so it is new only when the package was not installed at the last look (`had`), and
+/// gone only when it is not installed now (`has`); when that is not known, nothing is said about it.
+pub fn diff_apps(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>, had: Option<&BTreeSet<String>>, has: Option<&BTreeSet<String>>, t: i64) -> Vec<Note> {
+    let really = |id: &str, set: Option<&BTreeSet<String>>| id.strip_prefix("pkg:").is_none_or(|p| set.is_some_and(|s| !s.contains(p)));
+    let added: Vec<String> = new.iter().filter(|(k, _)| !old.contains_key(*k) && really(k, had)).map(|(_, v)| cut(v, 60)).collect();
+    let gone: Vec<String> = old.iter().filter(|(k, _)| !new.contains_key(*k) && really(k, has)).map(|(_, v)| cut(v, 60)).collect();
     let mut out = Vec::new();
     for (names, one, many) in [(added, "New app", "new apps"), (gone, "App gone", "apps gone")] {
         match names.len() {
@@ -195,30 +234,58 @@ pub fn off_periods(points: &[Point]) -> Vec<(i64, i64)> {
     points.windows(2).filter(|w| w[1].t_s - w[0].t_s >= OFF_GAP_S).map(|w| (w[0].t_s, w[1].t_s)).collect()
 }
 
+/// How long a stretch was. Up to a week it is exact to the minute, so that it agrees with the two times next to it.
 fn span_text(s: i64) -> String {
     let m = (s + 30) / 60;
-    if m >= 1440 {
-        let d = (m + 360) / 1440;
-        format!("{d} day{}", if d == 1 { "" } else { "s" })
-    } else if m >= 60 {
-        format!("{} h {:02} min", m / 60, m % 60)
-    } else {
-        format!("{m} min")
+    let days = |d: i64| format!("{d} day{}", if d == 1 { "" } else { "s" });
+    let rest = |m: i64| if m >= 60 { format!("{} h {:02} min", m / 60, m % 60) } else { format!("{m} min") };
+    match (m / 1440, m % 1440) {
+        (0, r) => rest(r),
+        (7.., _) => days((m + 720) / 1440),
+        (d, 0) => days(d),
+        (d, r) => format!("{} {}", days(d), rest(r)),
     }
+}
+
+/// "on Friday from about 0:50 to 8:00", "from about Tuesday 17:50 to Wednesday 18:40". The days are always named,
+/// because the line is kept and read again on later days; from six days on the dates are there too.
+fn stretch_text(a: i64, b: i64, off: &dyn Fn(i64) -> i64) -> String {
+    use crate::letter::months::{civil_from_days, MONTH_NAMES};
+    use crate::timeutil::day_of;
+    // Day 0, 1 January 1970, was a Thursday.
+    const DAYS: [&str; 7] = ["Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"];
+    let (from, to) = (day_of(a, off), day_of(b, off));
+    let clock = |t: i64| {
+        let l = (t + off(t)).rem_euclid(86_400);
+        format!("{}:{:02}", l / 3600, (l % 3600) / 60)
+    };
+    let name = |day: i64| {
+        let n = DAYS[day.rem_euclid(7) as usize];
+        let (_, m, d) = civil_from_days(day);
+        if to - from < 6 { n.to_string() } else { format!("{n} {d} {}", MONTH_NAMES[m as usize - 1]) }
+    };
+    if from == to {
+        return format!("on {} from about {} to {}", name(from), clock(a), clock(b));
+    }
+    format!("from about {} {} to {} {}", name(from), clock(a), name(to), clock(b))
+}
+
+fn off_note(a: i64, b: i64, off: &dyn Fn(i64) -> i64) -> Note {
+    note(b, K_POWER, format!("Back on after {}", span_text(b - a)), format!("Nothing was running {}: the PC was off or asleep, or Lunaris was closed.", stretch_text(a, b, off)), "history", format!("off:{a}"))
 }
 
 /// Notes for the off periods in a set of readings.
 pub fn off_notes(points: &[Point], off: &dyn Fn(i64) -> i64) -> Vec<Note> {
-    off_periods(points)
-        .into_iter()
-        .map(|(a, b)| {
-            let clock = |t: i64| {
-                let l = (t + off(t)).rem_euclid(86_400);
-                format!("{}:{:02}", l / 3600, (l % 3600) / 60)
-            };
-            note(b, K_POWER, format!("Back on after {}", span_text(b - a)), format!("Nothing was running from about {} to {}: the PC was off or asleep, or Lunaris was closed.", clock(a), clock(b)), "history", format!("off:{a}"))
-        })
-        .collect()
+    off_periods(points).into_iter().map(|(a, b)| off_note(a, b, off)).collect()
+}
+
+/// Notes kept by a version that left out the days say them now: both times are in the note itself.
+fn reword_off_notes(d: &mut Data, off: &dyn Fn(i64) -> i64) {
+    for n in &mut d.notes {
+        if let Some(a) = n.key.strip_prefix("off:").and_then(|a| a.parse::<i64>().ok()).filter(|a| *a < n.ev.t) {
+            *n = off_note(a, n.ev.t, off);
+        }
+    }
 }
 
 /// Per local day, how much the main drive's used space changed (read from the readings, hour by hour); a day
@@ -250,8 +317,8 @@ pub fn drive_notes(points: &[Point], total_bytes: Option<u64>, off: &dyn Fn(i64)
         }
         // The hour with the biggest move in the direction of the net change.
         let at = s.windows(2).max_by(|a, b| ((a[1].1 - a[0].1) * net.signum()).total_cmp(&((b[1].1 - b[0].1) * net.signum()))).map_or(s[0].0, |w| w[1].0);
-        let gb = (net.abs() / 1e9).round();
-        let title = if net > 0.0 { format!("Free space on the main drive fell by about {gb:.0} GB") } else { format!("Free space on the main drive grew by about {gb:.0} GB") };
+        let moved = crate::size::bytes(net.abs().round() as u64);
+        let title = if net > 0.0 { format!("Free space on the main drive fell by about {moved}") } else { format!("Free space on the main drive grew by about {moved}") };
         out.push(note(at, K_DRIVE, title, "Measured within one day on the drive that holds the system.".into(), "storage", format!("drive:{day}")));
     }
     out
@@ -272,6 +339,12 @@ pub struct Observed {
     pub apps: Option<BTreeMap<String, String>>,
     pub startup: Option<BTreeMap<String, (String, bool)>>,
     pub failed: Option<Vec<String>>,
+    /// The installed packages, from the same read as `apps`.
+    pub installed: Option<BTreeSet<String>>,
+    /// Ids (or their beginnings) that cannot be listed just now.
+    pub away: BTreeSet<String>,
+    /// The package log, read only once (to tidy lines saved before `installed` was kept).
+    pub package_log: Option<PathBuf>,
     pub crashes: Vec<crate::crashes::Crash>,
     pub points: Vec<Point>,
     pub total_bytes: Option<u64>,
@@ -310,8 +383,11 @@ pub fn load_checked(path: &std::path::Path, now_s: i64) -> Option<Data> {
 
 impl ChangeLog {
     pub fn open(path: PathBuf, now_s: i64) -> ChangeLog {
-        let loaded = load_checked(&path, now_s);
+        let mut loaded = load_checked(&path, now_s);
         let readable = AtomicBool::new(loaded.is_some());
+        if let Some(d) = &mut loaded {
+            reword_off_notes(d, &crate::timeutil::local_offset_s);
+        }
         ChangeLog { path, data: Mutex::new(loaded.unwrap_or_default()), pace: Mutex::new(None), flight: Arc::new(AtomicBool::new(false)), readable }
     }
 
@@ -338,12 +414,31 @@ impl ChangeLog {
             g.started = now_s;
         }
         if let Some(new) = o.apps {
-            if let Some(old) = g.snap.apps.take() {
-                for n in diff_apps(&old, &new, now_s) {
+            let had = g.snap.installed.take();
+            if let (None, Some(has), Some(log)) = (&had, &o.installed, &o.package_log) {
+                if let Some(text) = crate::updates::pacmanlog::read_tail(log, crate::updates::pacmanlog::TAIL_BYTES) {
+                    // Names that rows which are not packages carry, then or now: their lines may be about those.
+                    let others = g.snap.apps.iter().flatten().chain(&new).filter(|(id, _)| !id.starts_with("pkg:")).map(|(_, v)| cut(v, 60)).collect();
+                    g.drop_false_package_lines(has, &others, &text);
+                }
+            }
+            // What cannot be listed now is kept as it was and not compared; what could not be listed last time
+            // is not called new.
+            let was_away = std::mem::replace(&mut g.snap.away, o.away);
+            let in_set = |set: &BTreeSet<String>, id: &str| set.iter().any(|p| id.starts_with(p.as_str()));
+            let mut new = new;
+            new.retain(|id, _| !in_set(&g.snap.away, id));
+            new.extend(g.snap.apps.iter().flatten().filter(|(id, _)| in_set(&g.snap.away, id)).map(|(k, v)| (k.clone(), v.clone())));
+            if let Some(mut old) = g.snap.apps.take() {
+                for (id, name) in new.iter().filter(|(id, _)| in_set(&was_away, id)) {
+                    old.entry(id.clone()).or_insert_with(|| name.clone());
+                }
+                for n in diff_apps(&old, &new, had.as_ref(), o.installed.as_ref(), now_s) {
                     g.put(n);
                 }
             }
             g.snap.apps = Some(new);
+            g.snap.installed = o.installed;
         }
         if let Some(new) = o.startup {
             if let Some(old) = g.snap.startup.take() {

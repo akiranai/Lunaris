@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   yMax, yTicks, tempTone, tempChip, memChip, driveChip, healthFor, sortHottest, diskTag, pushRing, sparkPath,
   headline, lockedText, spanWindow, spanPeak, xLabels, fanBar, FAN_GOLD_RPM, splitUnit, gbPair, pillText, SPANS,
-  runPaths, liveRuns, spanRuns,
+  runPaths, liveRuns, spanRuns, liveWindow, driveTempRows, volumeTemp,
 } from '../js/lib/overviewmodel.js';
 
 test('Y axis: round the highest value up to the next 20 % step, never under 60 % or over 100 %', () => {
@@ -73,6 +73,8 @@ test('drive chip: "Low space" under 10 % free wins; otherwise the health verdict
   assert.deepEqual(driveChip(d(40), 'healthy'), { text: 'Healthy', tone: 'cool' });
   assert.deepEqual(driveChip(d(40), 'watch'), { text: 'Keep an eye on it', tone: 'warm' });
   assert.deepEqual(driveChip(d(40), 'replace'), { text: 'Replace soon', tone: 'alarm' });
+  assert.deepEqual(driveChip(d(40), 'attention'), { text: 'Needs attention', tone: 'hot' });
+  assert.deepEqual(driveChip(d(9), 'attention'), { text: 'Needs attention', tone: 'hot' }, 'damaged files matter more than room');
   assert.equal(driveChip(d(40), 'unknown'), null);
   // The worse one wins.
   assert.deepEqual(driveChip(d(9), 'replace'), { text: 'Replace soon', tone: 'alarm' });
@@ -201,9 +203,10 @@ test('run paths: a line and a filled area per unbroken run, the area closed down
 
 test('series runs: readings split at missing ones (5 minutes) and at gaps (longer spans)', () => {
   // 5 minutes: 300 slots, right-aligned; y on a 60 % scale.
-  const r = liveRuns([30, null, 60, 0], 60, 300, 1000);
+  const at = (age, cpu) => ({ t_ms: 1_000_000 - age * 1000, cpu });
+  const r = liveRuns([at(3, 30), at(2, null), at(1, 60), at(0, 0)], 'cpu', 60, 1_000_000, 1000);
   assert.equal(r.length, 2);
-  assert.deepEqual(r[0], [[(296 / 299) * 1000, 500]]);
+  assert.deepEqual(r[0], [[990, 500]]);
   assert.deepEqual(r[1].map(([, y]) => y), [0, 1000]);
   // Longer spans: x from the time range, a jump of more than 2.5 steps breaks the line.
   const pts = [{ t: 0, v: [[10, 20]] }, { t: 60, v: [[20, 30]] }, { t: 600, v: [[40, 50]] }];
@@ -211,6 +214,56 @@ test('series runs: readings split at missing ones (5 minutes) and at gaps (longe
   assert.equal(s.length, 2);
   assert.deepEqual(s[0], [[0, 875], [100, 750]]);
   assert.deepEqual(s[1], [[1000, 500]]);
+});
+
+test('5 minutes: readings sit at their time, older ones are dropped and a stretch without readings is a gap', () => {
+  const now = 2_000_000;
+  const at = (age) => ({ t_ms: now - age * 1000, cpu: 30 });
+  // Hidden for a while: 300 readings, 5 s apart, reach 25 minutes back. Only the last five minutes are drawn.
+  const hidden = Array.from({ length: 300 }, (_, i) => at((299 - i) * 5));
+  const drawn = liveRuns(hidden, 'cpu', 60, now, 300);
+  assert.equal(drawn.length, 1);
+  assert.equal(drawn[0].length, 61);
+  assert.equal(drawn[0][0][0], 0);
+  assert.equal(drawn[0].at(-1)[0], 300);
+  assert.equal(liveWindow(hidden, now).length, 61);
+  // Asleep for two minutes: no line across it.
+  const slept = [at(200), at(195), at(75), at(70)];
+  assert.deepEqual(liveRuns(slept, 'cpu', 60, now, 300).map((r) => r.map(([x]) => Math.round(x))), [[100, 105], [225, 230]]);
+});
+
+test('a volume over two drives takes the verdict of the worse one', () => {
+  const list = [{ id: 'a', device: '/dev/sda', verdict: 'healthy' }, { id: 'b', device: '/dev/sdb', verdict: 'replace' }];
+  assert.equal(healthFor({ device: '/dev/mapper/pool', disk: 'sda', disks: ['sda', 'sdb'] }, list).id, 'b');
+  // One drive not listed, or with no verdict: nothing good can be said. A warning is still said.
+  assert.equal(healthFor({ device: '/dev/mapper/pool', disk: 'sda', disks: ['sda', 'sdc'] }, list), null);
+  assert.equal(healthFor({ disk: 'sda', disks: ['sda', 'sdc'] }, [list[0], { id: 'c', device: '/dev/sdc', verdict: 'unknown' }]), null);
+  assert.equal(healthFor({ disk: 'sdb', disks: ['sdb', 'sdc'] }, list).id, 'b');
+});
+
+test('a volume over two drives shows the hotter one', () => {
+  const list = [{ device: '/dev/sda', temp_c: 35 }, { device: '/dev/sdb', temp_c: 61 }];
+  assert.equal(volumeTemp({ temp_c: 40, disk: 'sda', disks: ['sda', 'sdb'] }, list), 61);
+  assert.equal(volumeTemp({ temp_c: 70, disk: 'sda', disks: ['sda', 'sdb'] }, list), 70);
+  assert.equal(volumeTemp({ temp_c: 40, disk: 'sda', disks: ['sda'] }, list), 40);
+  assert.equal(volumeTemp({ temp_c: null, disk: 'sda' }, list), null);
+});
+
+test('the temperature list has one row for each drive, also for two of one model', () => {
+  const at = (disk, temp_c, model = 'Samsung SSD 990 1TB') => ({ device: `/dev/${disk}1`, disk, temp_c, model });
+  const short = (m) => (m ?? '').replace('Samsung SSD ', '').replace(' 1TB', '');
+  assert.deepEqual(driveTempRows([at('sda', 40), at('sda', 40), at('sdb', 78), at('sdc', 30, 'Other'), at('sdd', null)], short), [
+    ['drive:sda', '990 (sda)', 40], ['drive:sdb', '990 (sdb)', 78], ['drive:sdc', 'Other', 30],
+  ]);
+  assert.deepEqual(driveTempRows([{ device: '/dev/sde1', temp_c: 33, model: null }], short), [['drive:sde1', 'sde1', 33]]);
+});
+
+test('a clock set back: readings kept from before it, later than the newest, are dropped', () => {
+  const at = (t_ms) => ({ t_ms, cpu: 1 });
+  const h = [at(100000), at(200000), at(201000), at(150000), at(151000)];
+  assert.deepEqual(liveWindow(h, 151000).map((p) => p.t_ms), [100000, 150000, 151000]);
+  // And they do not come back once the clock has passed them again.
+  assert.deepEqual(liveWindow([...h, at(202000)], 202000).map((p) => p.t_ms), [100000, 150000, 151000, 202000]);
 });
 
 test('the health row is matched by device, never by model alone when two drives share one', () => {

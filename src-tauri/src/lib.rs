@@ -15,6 +15,7 @@ pub mod commands_v5;
 pub mod commands_v7;
 pub mod config;
 pub mod convert;
+pub mod devbat;
 pub mod diagnose;
 pub mod dupes;
 pub mod crashes;
@@ -37,6 +38,7 @@ pub mod ready;
 pub mod report;
 pub mod runner;
 pub mod scan;
+pub mod size;
 pub mod snapshots;
 pub mod startup;
 pub mod sample;
@@ -151,7 +153,9 @@ pub(crate) fn hide_main(app: &tauri::AppHandle) {
 /// `--print-sample`: read the machine twice, a second apart, print the second
 /// reading as JSON. Used to check the readings against other tools.
 pub fn print_sample() {
-    let mut c = sample::Collector::system();
+    let devices = std::sync::Arc::new(devbat::Devices::new("/".into(), std::sync::Arc::new(runner::RealRunner)));
+    devices.ask_upower(now_s());
+    let mut c = sample::Collector::system().with_devices(devices);
     let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
     c.collect(now());
     std::thread::sleep(std::time::Duration::from_secs(1));
@@ -236,7 +240,7 @@ fn clean_look(hub: &Arc<hub::AlertHub>, shared: Arc<hub::Shared>, bytes: Arc<std
         if n < ONE_GB {
             return vec![];
         }
-        vec![notify::Look { id: "leftovers".into(), text: format!("About {:.1} GB of leftovers can be cleaned up", n as f64 / 1e9), page: "cleanup".into() }]
+        vec![notify::Look { id: "leftovers".into(), text: format!("About {} of leftovers can be cleaned up", size::bytes(n)), page: "cleanup".into() }]
     }));
 }
 
@@ -256,8 +260,8 @@ fn drive_health_jobs(hub: Arc<hub::AlertHub>, reader: Arc<health::Reader>, sampl
         loop {
             let wait = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let read = reader.read();
-                // Only a fresh reading may raise the alert; a stale one never does.
-                if let health::Read::Fresh(drives) = &read {
+                // Only a reading of this moment may raise the alert; a stale one never does.
+                if let Some(drives) = read.current() {
                     // A self-test that ended since the last look is noticed here (logged once).
                     selftests.note_drives(drives, now_s());
                     hub.check_drive_health(drives, now_s());
@@ -281,7 +285,7 @@ pub fn run(hidden: bool) {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![commands::get_latest, commands::get_history, commands::drives_health, commands::selftest_start, commands::selftest_stop, commands::selftest_status, commands::worth_a_look, commands::test_alert, commands::top_programs, commands::memory_detail, commands::ready_to_play, commands::end_program, commands::busy_list, commands::get_autostart, commands::set_autostart, commands::start_line_check, commands::scan_home, commands::scan_whole_drive, commands::scan_status, commands::storage_list, commands::cancel_scan, commands::big_files, commands::logs_summary, commands::logs_raw, commands::logs_context, commands::logs_ignore, commands::logs_unignore, commands::open_in_file_manager, commands::trash_preview, commands::trash_confirm, commands::trash_batch_preview, commands::trash_batch_confirm, commands::trash_cancel, commands::get_theme, commands::get_config, commands::set_config, commands::get_settings_info, commands::open_action_log, commands::clean_preview, commands::clean_describe, commands::clean_execute, commands::settings_are_fine, commands::is_window_visible, commands::toggle_mini, commands::close_mini, commands::show_overview, commands::mini_rule, commands::report_preview, commands::report_save, commands::snap_configs, commands::snap_load, commands::snap_cached, commands::snap_delete_preview, commands::snap_delete_confirm, commands::snap_create, commands::unlock_info, commands::unlock_status, commands::unlock_try, commands::startup_info, commands::startup_switch_preview, commands::startup_switch_confirm, commands::startup_undo, commands::startup_open_in_editor, commands::history_range, commands::history_summary, commands::week_summary, commands::updates_view, commands::updates_check_now, commands::news_view, commands::news_way_back, commands::news_open, commands::apps_list, commands::apps_remove_preview, commands::apps_remove_confirm, commands::apps_leftovers, commands::apps_leftovers_preview, commands::apps_leftovers_confirm, commands::advice_list, commands::advice_hide, commands::advice_hidden, commands::advice_show_again, commands::mount_list, commands::mount_start, commands::unmount_start, commands::network_poll, commands::network_close, commands::network_week, commands::dupes_start, commands::dupes_status, commands::dupes_results, commands::dupes_cancel, commands::dupes_clear, commands::dupes_remove_preview, commands::dupes_remove_confirm, commands_v5::games_list, commands_v5::game_sessions_of, commands_v5::temp_baseline, commands_v5::battery_devices, commands_v5::battery_history, commands_v5::changes_timeline, commands_v5::game_overlay_view, commands_v5::game_overlay_preview, commands_v5::game_overlay_confirm, commands_v5::game_overlay_open_folder, commands_v5::fixit_open, commands_v5::fixit_explain, commands_convert::convert_candidates, commands_convert::convert_choose, commands_convert::convert_view, commands_convert::convert_act, commands_convert::convert_trash_preview, commands_convert::convert_trash_confirm, commands_convert::convert_card, commands_v5::game_page, commands_v5::letter_status, commands_v5::letter_get, commands_v5::letter_dismiss, commands::mute_alerts, commands::set_mini_view, commands_v7::diagnose_check, commands_v7::logs_ignore_many, commands_v7::ask_status, commands_v7::ask_forget, commands_v7::ask_forget_all, commands_v7::ask_preview, commands_v7::ask_reselect, commands_v7::ask_send, commands_v7::ask_cancel, commands_v7::ask_close])
+        .invoke_handler(tauri::generate_handler![commands::get_latest, commands::get_history, commands::drives_health, commands::drive_checked, commands::selftest_start, commands::selftest_stop, commands::selftest_status, commands::test_alert, commands::top_programs, commands::memory_detail, commands::ready_to_play, commands::end_program, commands::busy_list, commands::get_autostart, commands::set_autostart, commands::start_line_check, commands::scan_home, commands::scan_whole_drive, commands::scan_status, commands::storage_list, commands::cancel_scan, commands::big_files, commands::logs_summary, commands::logs_raw, commands::logs_context, commands::logs_ignore, commands::logs_unignore, commands::open_in_file_manager, commands::trash_preview, commands::trash_confirm, commands::trash_batch_preview, commands::trash_batch_confirm, commands::trash_cancel, commands::get_theme, commands::get_config, commands::set_config, commands::get_settings_info, commands::open_action_log, commands::clean_preview, commands::clean_describe, commands::clean_execute, commands::settings_are_fine, commands::is_window_visible, commands::toggle_mini, commands::close_mini, commands::show_overview, commands::mini_rule, commands::report_preview, commands::report_save, commands::snap_configs, commands::snap_load, commands::snap_cached, commands::snap_delete_preview, commands::snap_delete_confirm, commands::snap_create, commands::unlock_info, commands::unlock_status, commands::unlock_try, commands::startup_info, commands::startup_switch_preview, commands::startup_switch_confirm, commands::startup_undo, commands::startup_open_in_editor, commands::history_range, commands::history_summary, commands::week_summary, commands::updates_view, commands::updates_check_now, commands::news_view, commands::news_way_back, commands::news_open, commands::apps_list, commands::apps_remove_preview, commands::apps_remove_confirm, commands::apps_leftovers, commands::apps_leftovers_preview, commands::apps_leftovers_confirm, commands::advice_list, commands::advice_hide, commands::advice_hidden, commands::advice_show_again, commands::mount_list, commands::mount_start, commands::unmount_start, commands::network_poll, commands::network_close, commands::network_week, commands::dupes_start, commands::dupes_status, commands::dupes_results, commands::dupes_cancel, commands::dupes_clear, commands::dupes_remove_preview, commands::dupes_remove_confirm, commands_v5::games_list, commands_v5::game_sessions_of, commands_v5::temp_baseline, commands_v5::battery_devices, commands_v5::battery_unlisted, commands_v5::battery_history, commands_v5::changes_timeline, commands_v5::game_overlay_view, commands_v5::game_overlay_preview, commands_v5::game_overlay_confirm, commands_v5::game_overlay_open_folder, commands_v5::fixit_open, commands_v5::fixit_explain, commands_convert::convert_candidates, commands_convert::convert_choose, commands_convert::convert_view, commands_convert::convert_act, commands_convert::convert_trash_preview, commands_convert::convert_trash_confirm, commands_convert::convert_card, commands_v5::game_page, commands_v5::letter_status, commands_v5::letter_get, commands_v5::letter_dismiss, commands::mute_alerts, commands::set_mini_view, commands_v7::diagnose_check, commands_v7::logs_ignore_many, commands_v7::ask_status, commands_v7::ask_forget, commands_v7::ask_forget_all, commands_v7::ask_preview, commands_v7::ask_reselect, commands_v7::ask_send, commands_v7::ask_cancel, commands_v7::ask_close])
         .setup(move |app| {
             let paths = paths::Paths::from_env();
             runner::clean_old_run_files(&paths.state_dir.join("run"), std::time::SystemTime::now());
@@ -322,10 +326,18 @@ pub fn run(hidden: bool) {
             app.manage(dupe_store.clone());
             watch_lifetime(app.handle().clone(), scan_state, trashcan, dupe_store);
             app.manage(Arc::new(mini::ViewState::new(!hidden)));
-            let fan_watch = Arc::new(advice::fanwatch::FanWatch::default());
+            let fan_watch = Arc::new(advice::fanwatch::FanWatch::new(sample::hwmon::cpu_crit_c(std::path::Path::new("/"))));
             app.manage(fan_watch.clone());
-            let sampler = Sampler::start(app.handle().clone(), sample::Collector::system(), !hidden);
-            let health_reader = Arc::new(health::Reader::new(Arc::new(runner::RealRunner), health::READ_LIMIT, alert_hub.install_salt()));
+            // Batteries of connected devices from UPower and HeadsetControl: the sampler only merges their last answers.
+            let devices = Arc::new(devbat::Devices::new("/".into(), Arc::new(runner::RealRunner)));
+            app.manage(devices.clone());
+            // Before the first reading: from now on free space counts as `df` does (see `history::one_rule`).
+            shared.space_since(now_s());
+            let sampler = Sampler::start(app.handle().clone(), sample::Collector::system().with_devices(devices.clone()), !hidden);
+            let health_reader = Arc::new(health::Reader::new(Arc::new(runner::RealRunner), health::READ_LIMIT, alert_hub.install_salt()).with_counts(health::fscount::Places::system(), {
+                let hub = alert_hub.clone();
+                Arc::new(move || hub.fs_counts())
+            }));
             app.manage(health_reader.clone());
             // Drive self-tests go through the system's own drive service (its own password window), behind the same gate.
             let selftests = Arc::new(health::selftest::SelfTests::new(prompt_gate_for_selftest, Arc::new(health::selftest::BusctlBus::new(Arc::new(runner::RealRunner), alert_hub.install_salt())), paths.clone()));
@@ -365,6 +377,10 @@ pub fn run(hidden: bool) {
             // Waiting package updates: a check at most every six hours on a worker, never while a password window is open.
             let updates = Arc::new(
                 updates::Updates::new(Arc::new(runner::RealRunner), "/var/log/pacman.log".into(), "/usr/bin/paru".into())
+                    .with_yay("/usr/bin/yay".into())
+                    .with_flatpak(vec!["/var/lib/flatpak".into(), paths.home.join(".local/share/flatpak")])
+                    .with_foreign_probe()
+                    .with_pacman_db("/var/lib/pacman/local".into())
                     .with_gate_busy({
                         let h = app.handle().clone();
                         move || gate_busy(&h)
@@ -477,7 +493,7 @@ pub fn run(hidden: bool) {
             // free space once a day (a few bytes, written on a worker).
             {
                 app.manage(Arc::new(letter::store::Letters::new(&paths.state_dir)));
-                let ledger = Arc::new(letter::store::Ledger::open(paths.state_dir.join(letter::store::DAYS_FILE)));
+                let ledger = Arc::new(letter::store::Ledger::open(&paths.state_dir));
                 app.manage(ledger.clone());
                 let ah = app.handle().clone();
                 sampler.subscribe(Box::new(move |s| {
@@ -486,12 +502,20 @@ pub fn run(hidden: bool) {
                         return;
                     }
                     let day = timeutil::day_of(s.t_ms.div_euclid(1000), &timeutil::local_offset_s);
-                    if let Some(body) = ledger.note(day, d.total_bytes.saturating_sub(d.used_bytes)) {
+                    if let Some(body) = ledger.note(day, d.avail_bytes, d.total_bytes.saturating_sub(d.usable_bytes())) {
                         let path = ledger.path().to_path_buf();
                         worker::spawn("letter-days", move || {
                             let _ = history::ring::save_bytes(&path, &body);
                         });
                     }
+                }));
+            }
+            // Workers ask UPower and the headsets, sooner while a window shows and at once when a device comes or goes.
+            {
+                let (ah, sh, sp) = (app.handle().clone(), shared.clone(), sampler.clone());
+                sampler.subscribe(Box::new(move |_| {
+                    let ask = sh.config.read().unwrap_or_else(|e| e.into_inner()).ask_headsets;
+                    devices.tick(now_s(), sp.is_visible(), ask, || gate_busy(&ah) || ah.try_state::<Arc<games::Games>>().is_some_and(|g| g.is_open()));
                 }));
             }
             // Wireless battery log: the sampler only compares levels in memory; a worker writes the file.
@@ -512,8 +536,9 @@ pub fn run(hidden: bool) {
                 sampler.subscribe(Box::new(move |_| {
                     let (a2, sh2, sp2) = (ah.clone(), sh.clone(), sp.clone());
                     log.tick(now_s(), || gate_busy(&ah) || ah.try_state::<Arc<games::Games>>().is_some_and(|g| g.is_open()), move || {
-                        let points = a2.try_state::<Arc<history::History>>().map(|h| h.range(history::Span::Week)).unwrap_or_default();
-                        let total = sp2.latest().and_then(|s| s.drives.iter().find(|d| d.mount == std::path::Path::new("/")).map(|d| d.total_bytes));
+                        let main = sp2.latest().and_then(|s| s.drives.iter().find(|d| d.mount == std::path::Path::new("/")).cloned());
+                        let points = a2.try_state::<Arc<history::History>>().map(|h| history::one_rule(h.range(history::Span::Week), sh2.space_since(now_s()), main.as_ref())).unwrap_or_default();
+                        let total = main.map(|d| d.usable_bytes());
                         let cache = a2.try_state::<Arc<apps::AppsCache>>();
                         changes::gather::observe(&sh2.paths, &runner::RealRunner, cache.as_deref().map(|c| &**c), points, total, now_s())
                     });

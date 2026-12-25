@@ -3,22 +3,52 @@
 //! command); Advice only asks it for a copy of its conclusions. Its lock is held for nothing
 //! but that pass or that copy.
 //!
-//! The sensor list only holds fans that are turning (a header that reads 0 is left out), so a fan
-//! that "reads 0" is one that was seen turning earlier in this session and is missing now while
-//! other fans still report. A fan never seen turning is never accused: many boards report
-//! unconnected headers as 0.
+//! A fan is known by its chip and number (two chips can both have a "Fan 1"). One that was never
+//! seen turning is never accused: many boards report unconnected headers as 0. One that is no
+//! longer in the readings at all did not stop either: its chip or driver went away.
+//!
+//! Many fans stand still on purpose: a graphics card's own (never spoken of here) and those of a
+//! board with a quiet mode. A fan named for the processor or a pump is reported whenever its part
+//! is hot. Any other one may be the processor's too (many boards name none), so once the processor
+//! is so hot that no fan should stand still, each one that does is reported. Below that heat it is
+//! said soon of one that was turning at the very heat there is now, the processor's and the graphics
+//! card's both (which of the two a board's fan listens to is not known), and of any other one after a
+//! quarter of an hour in the warmth. A heat that a fan stood still in and came back from by itself,
+//! twice since Lunaris started, is one it rests at: that is not said again.
 
-use crate::sample::fanheat::{pair, temps_of};
+use crate::sample::fanheat::{is_graphics, is_processor, pair, temps_of};
 use crate::sample::Sample;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 
 /// A part above this with its fan not turning is worth a card.
 pub const HOT_C: f32 = 70.0;
 /// "Everything is cool" below this.
 pub const COOL_C: f32 = 55.0;
-/// How long the fan must have been missing, in seconds.
+/// How long the fan must have stood still in the heat, in seconds.
 pub const STOPPED_FOR_S: i64 = 60;
+/// The same for a fan that is not named for the processor: a quiet mode may be about to start it again.
+pub const RESTED_FOR_S: i64 = 180;
+/// No fan should stand still with the processor this hot for a minute, or at the lower one of the two for three.
+const TOP_C: f32 = 92.0;
+const HIGH_C: f32 = 85.0;
+/// The same two for a processor whose own critical heat is known: this far below it, if that is lower.
+const TOP_BELOW_CRIT: f32 = 8.0;
+const HIGH_BELOW_CRIT: f32 = 15.0;
+const HIGH_FOR_S: i64 = 180;
+/// Any fan that has stood still this long with a part above `HOT_C` is told, in seconds. The time adds up over dips;
+/// time out of the warmth takes a share of itself back, so an idle evening ends it.
+pub const WARM_FOR_S: i64 = 900;
+const WARM_BACK: i64 = 3;
+/// Once said, it stays until it has been out of the warmth for this long.
+const WARM_ENDS_S: i64 = 300;
+/// Heat is averaged over this long before it says what a fan does at it (a processor's temperature jumps about).
+const MEAN_S: i64 = 60;
+/// How long a fan must have been turning before its stop in the heat says something, in seconds: longer than a board
+/// lets a fan run on after things have cooled.
+const STEADY_S: i64 = 300;
+/// "The same heat" allows for this many degrees less.
+const SAME_C: f32 = 2.0;
 /// How long a fan must have run near full speed while everything is cool, in seconds.
 pub const LOUD_FOR_S: i64 = 600;
 /// "Near full speed": at least this share of the fastest the fan has been seen.
@@ -42,10 +72,69 @@ const STALE_S: i64 = 120;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoppedFan {
+    pub id: String,
     pub label: String,
-    /// What it sits next to (a guess from its name) and how hot that is.
+    /// What is hot and how hot: the part the fan is named for, else the hotter of the processor and the graphics card.
     pub part: String,
     pub temp_c: f32,
+    /// The fan's own name says that it cools the processor.
+    pub named: bool,
+    /// The part is so hot that no fan should stand still, whatever is known about this one.
+    pub very_hot: bool,
+    /// Hotter still: said even of a fan that may stand still.
+    pub at_top: bool,
+    /// All that is known is that it has stood still for `WARM_FOR_S` in the warmth.
+    pub long_rest: bool,
+    /// Left alone, it is told again when this part is this hot for a minute.
+    pub again: (&'static str, f32),
+}
+
+/// The two heats in which no fan should stand still.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Limits {
+    top: f32,
+    high: f32,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits { top: TOP_C, high: HIGH_C }
+    }
+}
+
+impl Limits {
+    /// A sensor that gives no critical heat, or one that cannot be meant, changes nothing.
+    fn of(crit: Option<f32>) -> Limits {
+        let Some(c) = crit.filter(|c| *c > HOT_C) else { return Limits::default() };
+        Limits { top: TOP_C.min(c - TOP_BELOW_CRIT).max(HOT_C), high: HIGH_C.min(c - HIGH_BELOW_CRIT).max(HOT_C) }
+    }
+}
+
+/// What a board's fans can follow. A part that gave hardly a reading counts as 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Heat {
+    cpu: f32,
+    gpu: f32,
+}
+
+impl Heat {
+    fn hottest(self) -> f32 {
+        self.cpu.max(self.gpu)
+    }
+
+    fn max(self, o: Heat) -> Heat {
+        Heat { cpu: self.cpu.max(o.cpu), gpu: self.gpu.max(o.gpu) }
+    }
+
+    /// At least as hot as `o` in both.
+    fn reaches(self, o: Heat) -> bool {
+        self.cpu >= o.cpu && self.gpu >= o.gpu
+    }
+
+    /// A part is warm, and warmer than in `o`.
+    fn is_new(self, o: Heat) -> bool {
+        [(self.cpu, o.cpu), (self.gpu, o.gpu)].iter().any(|(now, seen)| *now > HOT_C && *now > seen + 1.0)
+    }
 }
 
 /// The tracker's conclusions at one moment.
@@ -55,19 +144,54 @@ pub struct FanFact {
     pub loud: Vec<String>,
 }
 
+impl FanFact {
+    /// Leaves out the fans the owner said may stand still (by id), unless the processor gets as hot as it may.
+    pub fn without(mut self, quiet: &BTreeMap<String, String>) -> FanFact {
+        self.stopped.retain(|f| f.at_top || !quiet.contains_key(&f.id));
+        self
+    }
+}
+
 #[derive(Default)]
 struct FanState {
+    label: String,
     seen_spinning: bool,
     max: u32,
-    /// When this session first saw it turn, and when it last reported.
+    /// When this session first saw it turn, when it last did, and when it was last read at all.
     first_s: i64,
     last_s: i64,
+    read_s: i64,
     /// Seconds spent at each speed (bucketed), to tell "ran slower for a while" from "ramped up once".
     spent: BTreeMap<u32, i64>,
+    /// Turning without a break since then, or else standing still since then.
+    turning_since: Option<i64>,
+    still_since: Option<i64>,
+    /// The last reading said something else (this), and was the first to do so: one alone is not believed.
+    odd: Option<(i64, bool)>,
+    /// The most heat (averaged) it was seen turning at.
+    top: Heat,
+    /// The heat it was turning at in the minutes before it stopped; gone once things have cooled since.
+    before_stop: Option<Heat>,
+    /// Its quiet mode, as far as it was seen: the most heat (averaged) of this rest, the most of all those it came back
+    /// from to stay, the most that was reached in two of them, and the most heat it started at.
+    rest: Heat,
+    rested_once: Heat,
+    rested_twice: Heat,
+    starts_at: Heat,
     stopped_since: Option<i64>,
+    rested_since: Option<i64>,
+    /// Every reading since then was above `HOT_C`, and whether that was so for a minute since it stopped. Averages
+    /// alone would speak of fans at rest beside a processor that only jumps into the warmth.
+    warm_since: Option<i64>,
+    warmed: bool,
+    /// Seconds in the warmth, times `WARM_BACK`, and whether that was long enough.
+    warm: i64,
+    long_rest: bool,
     loud_since: Option<i64>,
-    /// The part it sits next to while missing, for the card's words.
-    part: Option<(String, f32)>,
+    very_hot: bool,
+    at_top: bool,
+    /// What is hot while it stands still, for the card's words, and whether the fan is named for it.
+    part: Option<(String, f32, bool)>,
 }
 
 impl FanState {
@@ -75,6 +199,52 @@ impl FanState {
     fn slow_secs(&self) -> i64 {
         // A bucket counts as slow only when its fastest possible speed is slow.
         self.spent.iter().filter(|(k, _)| u64::from(**k * BUCKET_RPM + BUCKET_RPM - 1) * 100 <= u64::from(self.max) * u64::from(VARIED_PCT)).map(|(_, s)| *s).sum()
+    }
+
+    /// Not standing still in the heat.
+    fn all_well(&mut self) {
+        self.stopped_since = None;
+        self.rested_since = None;
+        self.very_hot = false;
+        self.at_top = false;
+        self.long_rest = false;
+        self.warm_since = None;
+        self.warmed = false;
+        self.part = None;
+    }
+
+    /// It turns again, and not only for a moment (a loose plug does that): it may rest at that heat. Once is no proof.
+    fn came_back(&mut self) {
+        let rest = std::mem::take(&mut self.rest);
+        let add = |new: f32, once: &mut f32, twice: &mut f32| {
+            *twice = twice.max(new.min(*once));
+            *once = once.max(new);
+        };
+        add(rest.cpu, &mut self.rested_once.cpu, &mut self.rested_twice.cpu);
+        add(rest.gpu, &mut self.rested_once.gpu, &mut self.rested_twice.gpu);
+        self.warm = 0;
+    }
+
+    /// Counts the seconds it stands still in the warmth.
+    fn count_warm(&mut self, warm: bool, step: i64) {
+        self.warm = if warm { (self.warm + step * WARM_BACK).min(WARM_FOR_S * WARM_BACK) } else { (self.warm - step).max(0) };
+        self.long_rest = self.warm >= WARM_FOR_S * WARM_BACK || self.long_rest && self.warm > WARM_FOR_S * WARM_BACK - WARM_ENDS_S;
+    }
+
+    /// It turned (or did not) at `t`: true once that is believed, which takes two readings in a row.
+    fn believe(&mut self, turning: bool, t: i64) -> bool {
+        let since = if turning { self.turning_since } else { self.still_since };
+        if since.is_some() {
+            self.odd = None;
+            return true;
+        }
+        let Some((first, _)) = self.odd.filter(|(_, said)| *said == turning) else {
+            self.odd = Some((t, turning));
+            return false;
+        };
+        self.odd = None;
+        (self.turning_since, self.still_since) = if turning { (Some(first), None) } else { (None, Some(first)) };
+        true
     }
 
     /// The fastest speed seen is a real "full speed": watched long enough, and seen to vary for a while.
@@ -85,73 +255,168 @@ impl FanState {
 
 #[derive(Default)]
 struct Inner {
+    /// By the fan's id.
     fans: BTreeMap<String, FanState>,
     last_s: Option<i64>,
+    /// The last three minutes of readings (processor, graphics card), and the averages over one minute of the last five.
+    heat: VecDeque<(i64, [Option<f32>; 2])>,
+    means: VecDeque<(i64, Heat)>,
+}
+
+impl Inner {
+    /// Takes in this reading's heat; the averages over the last minute and the last three come back.
+    fn mean(&mut self, t: i64, now: [Option<f32>; 2]) -> (Heat, Heat) {
+        self.heat.push_back((t, now));
+        while self.heat.front().is_some_and(|(at, _)| t - at >= HIGH_FOR_S) {
+            self.heat.pop_front();
+        }
+        while self.means.front().is_some_and(|(at, _)| t - at > STEADY_S) {
+            self.means.pop_front();
+        }
+        // A reading that did not come is left out; when more than half did not, nothing is known.
+        let part = |secs: i64, i: usize| {
+            let (all, n, sum) = self.heat.iter().rev().take_while(|(at, _)| t - at < secs).fold((0, 0, 0.0), |(all, n, sum), (_, h)| (all + 1, n + i32::from(h[i].is_some()), sum + h[i].unwrap_or(0.0)));
+            if n > 0 && n * 2 >= all { sum / n as f32 } else { 0.0 }
+        };
+        let over = |secs: i64| Heat { cpu: part(secs, 0), gpu: part(secs, 1) };
+        (over(MEAN_S), over(HIGH_FOR_S))
+    }
 }
 
 #[derive(Default)]
 pub struct FanWatch {
     inner: Mutex<Inner>,
+    limits: Limits,
 }
 
 impl FanWatch {
-    /// Folds one reading in. Cheap: a few fans, no allocation beyond new names.
+    /// `crit`: the critical heat the processor's own sensor names, if it does.
+    pub fn new(crit: Option<f32>) -> FanWatch {
+        FanWatch { limits: Limits::of(crit), ..Default::default() }
+    }
+
+    /// Folds one reading in. Cheap: a few fans, a few hundred kept averages, no allocation beyond new names.
     pub fn update(&self, s: &Sample) {
         let t = s.t_ms.div_euclid(1000);
         let temps = temps_of(s);
         let cool = temps.hottest.as_ref().is_some_and(|(_, h)| *h < COOL_C);
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        // The clock went backwards by a lot: start the timers again.
-        if g.last_s.is_some_and(|l| t < l - 3600) {
-            for f in g.fans.values_mut() {
-                f.stopped_since = None;
-                f.loud_since = None;
-            }
+        let g = &mut *g;
+        // After a break (the computer slept, or the clock was set) what was before says nothing about now.
+        if g.last_s.is_some_and(|l| broke(l, t)) {
+            g.heat.clear();
+            g.means.clear();
         }
         g.last_s = Some(t);
+        let now = [temps.cpu, temps.gpu.as_ref().map(|(_, c)| *c)];
+        let (mean, longer) = g.mean(t, now);
+        let hot = mean.hottest() > HOT_C;
         for fan in &s.fans {
-            let st = g.fans.entry(fan.label.clone()).or_default();
-            if !st.seen_spinning {
-                st.first_s = t;
+            let turning = fan.rpm > 0;
+            if !g.fans.contains_key(&fan.id) {
+                // The readings leave a fan out until it turns: one that turns up later stood still until now.
+                let still_since = (g.heat.len() > 1).then_some(t);
+                g.fans.insert(fan.id.clone(), FanState { label: fan.label.clone(), read_s: t, still_since, ..Default::default() });
+            }
+            let Some(st) = g.fans.get_mut(&fan.id) else { continue };
+            // The same break for one fan: its chip or driver was away, which is not a fan that stopped.
+            if broke(st.read_s, t) {
+                st.all_well();
+                (st.turning_since, st.still_since, st.odd, st.before_stop, st.loud_since) = (None, None, None, None, None);
+                (st.rest, st.warm) = (Heat::default(), 0);
+            }
+            let step = (t - st.read_s).clamp(0, MAX_STEP_S);
+            st.read_s = t;
+            let (was_turning, was_still) = (st.turning_since, st.still_since);
+            if !st.believe(turning, t) {
+                continue;
+            }
+            if turning {
+                if let Some(since) = was_still {
+                    st.starts_at = st.starts_at.max(mean).max(Heat { cpu: now[0].unwrap_or(0.0), gpu: now[1].unwrap_or(0.0) });
+                    // One that comes and goes all the time does not stand still.
+                    if t - since < MEAN_S {
+                        st.warm = 0;
+                    }
+                }
+                if !st.seen_spinning {
+                    (st.seen_spinning, st.first_s, st.last_s) = (true, t, t);
+                }
+                let step = (t - st.last_s).clamp(0, MAX_STEP_S);
                 st.last_s = t;
-            }
-            st.seen_spinning = true;
-            let step = (t - st.last_s).clamp(0, MAX_STEP_S);
-            st.last_s = t;
-            let key = fan.rpm / BUCKET_RPM;
-            if step > 0 && (st.spent.contains_key(&key) || st.spent.len() < MAX_BUCKETS) {
-                *st.spent.entry(key).or_insert(0) += step;
-            }
-            st.max = st.max.max(fan.rpm);
-            st.stopped_since = None;
-            st.part = None;
-            let near_full = u64::from(fan.rpm) * 100 >= u64::from(st.max) * u64::from(NEAR_FULL_PCT);
-            st.loud_since = if near_full && cool { st.loud_since.or(Some(t)) } else { None };
-        }
-        // With no fan reporting at all the board's driver is gone, not every fan stopped.
-        if s.fans.is_empty() {
-            for st in g.fans.values_mut() {
-                st.stopped_since = None;
-                st.loud_since = None;
-            }
-            return;
-        }
-        for (label, st) in g.fans.iter_mut() {
-            if s.fans.iter().any(|f| &f.label == label) || !st.seen_spinning {
+                let key = fan.rpm / BUCKET_RPM;
+                if step > 0 && (st.spent.contains_key(&key) || st.spent.len() < MAX_BUCKETS) {
+                    *st.spent.entry(key).or_insert(0) += step;
+                }
+                st.max = st.max.max(fan.rpm);
+                st.all_well();
+                st.before_stop = None;
+                if st.turning_since.is_some_and(|since| t - since >= MEAN_S) {
+                    st.top = st.top.max(mean);
+                    st.came_back();
+                }
+                let near_full = u64::from(fan.rpm) * 100 >= u64::from(st.max) * u64::from(NEAR_FULL_PCT);
+                st.loud_since = if near_full && cool { st.loud_since.or(Some(t)) } else { None };
                 continue;
             }
             st.loud_since = None;
-            match pair(label, &temps) {
-                Some(f) if f.temp_c > HOT_C => {
-                    st.stopped_since = st.stopped_since.or(Some(t));
-                    st.part = Some((f.name, f.temp_c));
-                }
-                _ => {
-                    st.stopped_since = None;
-                    st.part = None;
-                }
+            if fan.graphics || !st.seen_spinning {
+                continue;
             }
+            // A fan on the board that is named for the graphics card goes by the card's heat, and only by that.
+            let card = is_graphics(&st.label);
+            let still_since = st.still_since.unwrap_or(t);
+            let stood = t - still_since;
+            let (limits, last, long) = if card { (Limits::default(), mean.gpu, longer.gpu) } else { (self.limits, mean.cpu, longer.cpu) };
+            // Once said, it stays until the heat is gone: a card that comes and goes helps nobody.
+            st.at_top = stood >= MEAN_S && last >= limits.top || st.at_top && last >= limits.high;
+            st.very_hot = st.at_top || stood >= HIGH_FOR_S && long >= limits.high || st.very_hot && last > HOT_C;
+            if let Some(since) = was_turning {
+                let steady = st.last_s - since >= STEADY_S;
+                st.before_stop = g.means.iter().map(|(_, h)| *h).reduce(Heat::max).filter(|_| steady).map(|h| Heat { cpu: h.cpu - SAME_C, gpu: h.gpu - SAME_C });
+            }
+            // An average from before it stopped is no heat it rests at.
+            if stood >= MEAN_S {
+                st.rest = st.rest.max(mean);
+            }
+            // A reading that did not come is no dip.
+            let gone = |i: usize, usual: f32| now[i].is_none() && usual > 0.0;
+            if now[1].into_iter().chain(now[0].filter(|_| !card)).any(|c| c > HOT_C) {
+                st.warm_since = st.warm_since.or(Some(t));
+            } else if !(gone(1, mean.gpu) || !card && gone(0, mean.cpu)) {
+                st.warm_since = None;
+            }
+            st.warmed |= st.warm_since.is_some_and(|s| t - s >= STOPPED_FOR_S);
+            // Where it has rested before and come back, it may be resting again.
+            let news = Heat { cpu: if card { 0.0 } else { mean.cpu }, gpu: mean.gpu }.is_new(st.rested_twice);
+            st.count_warm(news, if was_turning.is_some() { stood } else { step });
+            if !hot {
+                st.before_stop = None;
+            }
+            let own = pair(&st.label, &temps).filter(|f| f.kind == "processor");
+            let own_hot = own.as_ref().is_some_and(|f| f.temp_c > HOT_C);
+            let rests = !card && news && (st.before_stop.is_some_and(|b| mean.reaches(b)) || st.top.hottest() > HOT_C && mean.reaches(st.top.max(st.starts_at)));
+            // Counted from the first of the two readings that showed it standing still.
+            let from = if was_turning.is_some() { still_since } else { t };
+            st.stopped_since = if own_hot { st.stopped_since.or(Some(from)) } else { st.stopped_since.filter(|_| gone(0, mean.cpu)) };
+            st.rested_since = if rests { st.rested_since.or(Some(from)) } else { None };
+            let named = is_processor(&st.label);
+            st.part = match own {
+                Some(f) if own_hot || st.very_hot => Some((f.name, f.temp_c, true)),
+                // Said a moment ago, and just out of the warmth: it is still about the same part.
+                _ if !(st.very_hot || rests || news) => st.part.take().filter(|_| st.long_rest),
+                _ if !card && (st.very_hot || mean.cpu >= mean.gpu) => Some(("the processor".into(), mean.cpu, named)),
+                _ => temps.gpu.as_ref().map(|(name, _)| (name.clone(), mean.gpu, named)).or_else(|| st.part.take()),
+            };
         }
+        g.means.push_back((t, mean));
+    }
+
+    /// The name shown for a fan, if it was seen turning since Lunaris started. The chip's name goes with it when
+    /// another fan has the same label.
+    pub fn name_of(&self, id: &str) -> Option<String> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.fans.get(id).is_some_and(|f| f.seen_spinning).then(|| shown_name(&g.fans, id))
     }
 
     /// What has held for long enough, as of the last reading. Nothing when the readings stopped coming.
@@ -162,18 +427,37 @@ impl FanWatch {
             return FanFact::default();
         }
         let mut out = FanFact::default();
-        for (label, st) in &g.fans {
-            if let (Some(since), Some((part, temp_c))) = (st.stopped_since, &st.part) {
-                if last - since >= STOPPED_FOR_S {
-                    out.stopped.push(StoppedFan { label: label.clone(), part: part.clone(), temp_c: *temp_c });
+        // A fan that is not in the last reading, or turned in it, is not one that reads 0.
+        for (id, st) in g.fans.iter().filter(|(_, st)| st.read_s == last && st.odd.is_none()) {
+            let long = |since: Option<i64>, secs: i64| since.is_some_and(|s| last - s >= secs);
+            if let Some((part, temp_c, named)) = &st.part {
+                let sooner = st.very_hot || long(st.stopped_since, STOPPED_FOR_S) || st.warmed && long(st.rested_since, RESTED_FOR_S);
+                if sooner || st.warmed && st.long_rest {
+                    let again = if is_graphics(&st.label) { ("the graphics card", TOP_C) } else { ("the processor", self.limits.top) };
+                    out.stopped.push(StoppedFan { id: id.clone(), label: shown_name(&g.fans, id), part: part.clone(), temp_c: *temp_c, named: *named, very_hot: st.very_hot, at_top: st.at_top, long_rest: !sooner, again });
                 }
             }
-            if st.loud_since.is_some_and(|since| last - since >= LOUD_FOR_S) && st.max_is_trusted(last) {
-                out.loud.push(label.clone());
+            if long(st.loud_since, LOUD_FOR_S) && st.max_is_trusted(last) {
+                out.loud.push(shown_name(&g.fans, id));
             }
         }
+        // The fan that cools the processor comes first: the card names one.
+        out.stopped.sort_by_key(|f| (!f.named, !f.very_hot, f.long_rest));
         out
     }
+}
+
+/// The readings from one to the next do not belong together: too long between them, or the clock went back.
+fn broke(before: i64, now: i64) -> bool {
+    now < before || now - before > STALE_S
+}
+
+fn shown_name(fans: &BTreeMap<String, FanState>, id: &str) -> String {
+    let Some(st) = fans.get(id) else { return String::new() };
+    if fans.values().filter(|o| o.seen_spinning && o.label == st.label).count() < 2 {
+        return st.label.clone();
+    }
+    format!("{} ({})", st.label, id.split('/').next().unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -185,7 +469,11 @@ mod tests {
     use crate::sample::{CpuView, MemView, Rates, Rates2};
 
     fn fan(label: &str, rpm: u32) -> Fan {
-        Fan { label: label.into(), rpm, max_rpm: rpm, follows: None::<Follows> }
+        on("board", label, rpm)
+    }
+
+    fn on(chip: &str, label: &str, rpm: u32) -> Fan {
+        Fan { id: format!("{chip}/{label}"), label: label.into(), graphics: chip == "amdgpu", rpm, max_rpm: rpm, follows: None::<Follows> }
     }
 
     fn sample(t_s: i64, cpu_c: f32, fans: Vec<Fan>) -> Sample {
@@ -219,23 +507,28 @@ mod tests {
     fn a_fan_that_was_turning_and_is_gone_while_its_part_is_hot_is_reported_after_a_minute() {
         let w = FanWatch::default();
         run(&w, 0, 100, 50.0, |_| vec![fan("CPU Fan", 1200), fan("Fan 2", 800)]);
-        // The CPU fan disappears (reads 0) with the processor at 78.
-        run(&w, 105, 50, 78.0, |_| vec![fan("Fan 2", 800)]);
+        // The CPU fan reads 0 with the processor at 78.
+        run(&w, 105, 50, 78.0, |_| vec![fan("CPU Fan", 0), fan("Fan 2", 800)]);
         assert_eq!(w.fact(155), FanFact::default(), "not yet a minute");
-        run(&w, 160, 20, 78.0, |_| vec![fan("Fan 2", 800)]);
+        run(&w, 160, 20, 78.0, |_| vec![fan("CPU Fan", 0), fan("Fan 2", 800)]);
         let f = w.fact(180);
         assert_eq!(f.stopped.len(), 1);
         assert_eq!((f.stopped[0].label.as_str(), f.stopped[0].part.as_str(), f.stopped[0].temp_c), ("CPU Fan", "the processor", 78.0));
         // It comes back: the card goes.
         w.update(&sample(185, 78.0, vec![fan("CPU Fan", 1100), fan("Fan 2", 800)]));
         assert!(w.fact(185).stopped.is_empty());
+        // A pump is told just as quickly, also when it is the only one there.
+        let w = FanWatch::default();
+        run(&w, 0, 20, 50.0, |_| vec![fan("AIO Pump", 2400)]);
+        run(&w, 25, 60, 74.0, |_| vec![fan("AIO Pump", 0)]);
+        assert_eq!(w.fact(85).stopped.iter().map(|f| (f.label.as_str(), f.named)).collect::<Vec<_>>(), [("AIO Pump", true)]);
     }
 
     #[test]
     fn a_fan_never_seen_turning_is_never_accused() {
         let w = FanWatch::default();
-        // "Fan 4" is an empty header: it was never in the list. Only Fan 2 reports.
-        run(&w, 0, 300, 90.0, |_| vec![fan("Fan 2", 800)]);
+        // "Fan 4" is an empty header: it never read anything but 0.
+        run(&w, 0, 300, 90.0, |_| vec![fan("Fan 2", 800), fan("CPU Fan", 0), fan("Fan 4", 0)]);
         assert_eq!(w.fact(300), FanFact::default());
     }
 
@@ -243,17 +536,489 @@ mod tests {
     fn a_cool_part_means_a_fan_that_stops_on_purpose_is_left_alone() {
         let w = FanWatch::default();
         run(&w, 0, 20, 40.0, |_| vec![fan("GPU Fan", 900), fan("Fan 2", 800)]);
-        run(&w, 25, 400, 60.0, |_| vec![fan("Fan 2", 800)]);
+        run(&w, 25, 400, 60.0, |_| vec![fan("GPU Fan", 0), fan("Fan 2", 800)]);
         assert!(w.fact(425).stopped.is_empty());
+    }
+
+    /// Feeds one reading every 5 s from `from` for `secs`, with the heat as a function of the time.
+    fn play(w: &FanWatch, from: i64, secs: i64, cpu_c: impl Fn(i64) -> f32, fans: impl Fn(i64) -> Vec<Fan>) -> Vec<(i64, FanFact)> {
+        (0..=secs / 5).map(|i| from + i * 5).map(|t| {
+            w.update(&sample(t, cpu_c(t), fans(t)));
+            (t, w.fact(t))
+        }).collect()
+    }
+
+    #[test]
+    fn any_fan_that_stops_in_steady_heat_is_told_after_three_minutes() {
+        let w = FanWatch::default();
+        run(&w, 0, 600, 80.0, |_| vec![fan("Fan 2", 1400), fan("Fan 3", 900)]);
+        let seen = play(&w, 605, 240, |_| 82.0, |_| vec![fan("Fan 2", 0), fan("Fan 3", 900)]);
+        let first = seen.iter().find(|(_, f)| !f.stopped.is_empty()).unwrap();
+        assert_eq!(first.0, 785);
+        assert_eq!((first.1.stopped[0].label.as_str(), first.1.stopped[0].part.as_str(), first.1.stopped[0].named), ("Fan 2", "the processor", false));
+        assert!((80.0..=82.0).contains(&first.1.stopped[0].temp_c));
+    }
+
+    #[test]
+    fn a_fan_that_dies_while_cool_is_told_once_it_is_as_hot_as_when_it_last_ran() {
+        let w = FanWatch::default();
+        run(&w, 0, 600, 80.0, |_| vec![fan("Fan 2", 1400), fan("Fan 3", 900)]);
+        run(&w, 605, 600, 50.0, |_| vec![fan("Fan 2", 700), fan("Fan 3", 900)]);
+        run(&w, 1210, 600, 50.0, |_| vec![fan("Fan 2", 0), fan("Fan 3", 900)]);
+        // Hot, but not as hot as it is known to run at: it may start later, so nothing is said yet.
+        run(&w, 1815, 600, 75.0, |_| vec![fan("Fan 2", 0), fan("Fan 3", 900)]);
+        assert!(w.fact(2415).stopped.is_empty());
+        let seen = play(&w, 2420, 600, |_| 82.0, |_| vec![fan("Fan 2", 0), fan("Fan 3", 900)]);
+        let first = seen.iter().find(|(_, f)| !f.stopped.is_empty()).unwrap();
+        assert!((2420 + RESTED_FOR_S..2420 + RESTED_FOR_S + 60).contains(&first.0), "{}", first.0);
+        assert!(!first.1.stopped[0].very_hot && !first.1.stopped[0].long_rest);
+    }
+
+    /// The same with a graphics card.
+    fn with_card(t_s: i64, cpu_c: f32, gpu_c: f32, fans: Vec<Fan>) -> Sample {
+        let mut s = sample(t_s, cpu_c, fans);
+        s.gpus.push(crate::sample::gpu::Gpu { name: "Example Card".into(), kind: crate::sample::gpu::GpuKind::Discrete, load_pct: None, temp_c: Some(gpu_c), watts: None, clock_mhz: None, vram_used_mb: None, vram_total_mb: None, volts: None, power_limit_w: None });
+        s
+    }
+
+    /// From `a` to `b` in `secs` seconds, starting at `at`, and flat before and after.
+    fn ramp(t: i64, at: i64, secs: i64, a: f32, b: f32) -> f32 {
+        a + (b - a) * ((t - at) as f32 / secs as f32).clamp(0.0, 1.0)
+    }
+
+    /// One way for a processor's fan to die on a board that calls it "Fan 2": a processor, a graphics card and the
+    /// speed of the fan over time (no speed: the computer sleeps). `from` is the moment the seconds are counted from.
+    struct Death {
+        what: &'static str,
+        from: i64,
+        /// After how many seconds the rule before this one spoke: any fan at 0 for a minute, with any part over 70.
+        before: i64,
+        at: fn(i64) -> Option<(f32, f32, u32)>,
+    }
+
+    const DEATHS: [Death; 8] = [
+        Death { what: "in a game, and the card falls from 65 to 58", from: 900, before: 60, at: |t| Some((ramp(t, 900, 60, 72.0, 95.0), ramp(t, 900, 60, 65.0, 58.0), if t < 900 { 1400 } else { 0 })) },
+        Death { what: "in a game that keeps the processor at 88", from: 900, before: 60, at: |t| Some((ramp(t, 900, 60, 74.0, 88.0), ramp(t, 900, 60, 65.0, 58.0), if t < 900 { 1400 } else { 0 })) },
+        Death { what: "in a long compile after a game", from: 1020, before: 60, at: |t| Some((if t < 900 { 76.0 } else { ramp(t, 1020, 60, 82.0, 95.0) }, ramp(t, 900, 300, 70.0, 42.0), if t < 1020 { 1400 } else { 0 })) },
+        Death { what: "at idle, five minutes before a game", from: 1500, before: 410, at: |t| Some((ramp(t, 1800, 100, if t < 900 { 76.0 } else { 45.0 }, 95.0), if t < 900 { 70.0 } else { ramp(t, 1800, 300, 40.0, 60.0) }, if t < 1500 { 700 } else { 0 })) },
+        Death { what: "while the computer sleeps", from: 4500, before: 210, at: |t| match t {
+            t if t < 900 => Some((76.0, 70.0, 1400)),
+            t if t < 4500 => None,
+            t => Some((ramp(t, 4600, 100, 45.0, 95.0), ramp(t, 4600, 300, 40.0, 60.0), 0)),
+        } },
+        Death { what: "after it was seen turning below 60 only", from: 900, before: 105, at: |t| Some((ramp(t, 900, 120, 55.0, 95.0), ramp(t, 900, 300, 45.0, 62.0), if t < 900 { 700 } else { 0 })) },
+        Death { what: "the same, and the processor stays at 87", from: 900, before: 115, at: |t| Some((ramp(t, 900, 120, 55.0, 87.0), ramp(t, 900, 300, 45.0, 62.0), if t < 900 { 700 } else { 0 })) },
+        Death { what: "with a processor that jumps up and down by 6", from: 900, before: 70, at: |t| Some((ramp(t, 900, 60, 72.0, 90.0) + if t % 10 == 0 { 6.0 } else { -6.0 }, 55.0, if t < 900 { 1400 } else { 0 })) },
+    ];
+
+    #[test]
+    fn a_dead_processor_fan_without_a_name_is_told_whatever_the_graphics_card_does() {
+        // With the window open a reading comes every second, else every five.
+        for (d, pace) in DEATHS.iter().flat_map(|d| [(d, 1), (d, 5)]) {
+            let w = FanWatch::default();
+            let told = (0..=(d.from + 1800) / pace).map(|i| i * pace).find(|t| {
+                let Some((cpu, gpu, rpm)) = (d.at)(*t) else { return false };
+                w.update(&with_card(*t, cpu, gpu, vec![fan("Fan 2", rpm), fan("Fan 3", 900), fan("Fan 5", 0)]));
+                let stopped = w.fact(*t).stopped;
+                assert!(stopped.iter().all(|f| f.label == "Fan 2") && (stopped.is_empty() || *t >= d.from), "{}: {stopped:?} at {t}", d.what);
+                !stopped.is_empty()
+            });
+            let after = told.unwrap_or_else(|| panic!("{}: never told", d.what)) - d.from;
+            assert!(after <= d.before + 180, "{}: {after} s, before {} s", d.what, d.before);
+        }
+    }
+
+    /// A fan that dies at `from`: the processor, the card and whether it turns, over time (`None`: the computer sleeps).
+    type Course = Box<dyn Fn(i64) -> Option<(Option<f32>, Option<f32>, bool)>>;
+    /// What it is, the processor's critical heat, `from`, and the course of it.
+    type Row = (String, Option<f32>, i64, Course);
+
+    fn rows() -> Vec<Row> {
+        let mut v: Vec<Row> = Vec::new();
+        let mut add = |what: String, crit: Option<f32>, from: i64, at: Course| v.push((what, crit, from, at));
+        // The card is a few degrees cooler than before in all of these.
+        let card = |t: i64| Some(ramp(t, 900, 60, 65.0, 58.0));
+        for x in [74.0, 78.0, 80.0, 82.0, 84.0, 84.9] {
+            add(format!("settles at {x}"), None, 900, Box::new(move |t| Some((Some(ramp(t, 900, 60, 76.0, x)), card(t), t < 900))));
+        }
+        for (middle, by, every) in [(85.0, 6.0, 60), (85.0, 6.0, 240), (85.0, 6.0, 900), (92.0, 3.0, 120), (80.0, 12.0, 120)] {
+            add(format!("swings by {by} around {middle} every {every} s"), None, 900, Box::new(move |t| Some((Some(middle + by * (t as f32 / every as f32 * std::f32::consts::TAU).sin()), card(t), t < 900))));
+        }
+        for (crit, x) in [None, Some(100.0)].into_iter().flat_map(|c| [85.0, 80.0, 75.0].map(|x| (c, x))) {
+            add(format!("held at {x}, critical {crit:?}"), crit, 900, Box::new(move |t| Some((Some(x), card(t), t < 900))));
+        }
+        for cpu in [None, Some(72.0), Some(40.0)] {
+            add(format!("the processor's sensor gives {cpu:?}, the card falls from 75 to 72"), None, 900, Box::new(move |t| Some((cpu, Some(ramp(t, 900, 60, 75.0, 72.0)), t < 900))));
+        }
+        for x in [88.0, 78.0] {
+            add(format!("dies at {x}, sleeps ten minutes, wakes"), None, 1530, Box::new(move |t| (!(930..1530).contains(&t)).then(|| (Some(if t < 930 { x } else { ramp(t, 1530, 100, 45.0, x) }), Some(55.0), t < 900))));
+        }
+        add("dies from 75 to 80, turns again, dies again".into(), None, 2400, Box::new(|t| {
+            let still = (900..1800).contains(&t) || t >= 2400;
+            Some((Some(if still { ramp(t, if t < 2400 { 900 } else { 2400 }, 60, 75.0, 80.0) } else { 75.0 }), Some(55.0), !still))
+        }));
+        add("a game, dies at the desktop, the same game and a cooler card".into(), None, 2400, Box::new(|t| Some((Some(if t < 1200 { 78.0 } else { ramp(t, 2400, 60, 45.0, 78.0) }), Some(if t < 1200 { 66.0 } else { ramp(t, 2400, 200, 40.0, 62.0) }), t < 1800))));
+        add("a reading is missing every 90 s, at 78".into(), None, 900, Box::new(move |t| Some(((t % 90 != 0).then_some(78.0), card(t), t < 900))));
+        add("a loose plug: ten seconds of turning every five minutes".into(), None, 900, Box::new(move |t| Some((Some(78.0), card(t), t < 900 || (t - 900) % 300 >= 290))));
+        v
+    }
+
+    /// The rule before all this, for any fan without a name: at 0 for a minute, with a part above 70 in every reading.
+    #[derive(Default)]
+    struct Minute(Option<i64>);
+
+    impl Minute {
+        fn told(&mut self, t: i64, hottest: f32, turning: bool) -> bool {
+            self.0 = if turning || hottest <= HOT_C { None } else { self.0.or(Some(t)) };
+            self.0.is_some_and(|s| t - s >= STOPPED_FOR_S)
+        }
+    }
+
+    fn reading(t: i64, cpu: Option<f32>, gpu: Option<f32>, fans: Vec<Fan>) -> Sample {
+        let mut s = with_card(t, 0.0, 0.0, fans);
+        (s.cpu.temp_c, s.gpus[0].temp_c) = (cpu, gpu);
+        s
+    }
+
+    #[test]
+    fn a_dead_fan_without_a_name_is_told_in_every_heat() {
+        for ((what, crit, from, at), pace) in rows().iter().flat_map(|r| [(r, 1), (r, 5)]) {
+            let w = FanWatch::new(*crit);
+            let told = (0..=(from + 3600) / pace).map(|i| i * pace).find(|t| {
+                let Some((cpu, gpu, turning)) = at(*t) else { return false };
+                w.update(&reading(*t, cpu, gpu, vec![fan("Fan 2", if turning { 1400 } else { 0 }), fan("Fan 3", 900)]));
+                *t >= *from && !w.fact(*t).stopped.is_empty()
+            });
+            let after = told.unwrap_or_else(|| panic!("{what}: never told")) - from;
+            // Three minutes in a heat that is dangerous, else a quarter of an hour and the time it takes to get warm.
+            let limit = if what.contains("8.0, sleeps") { 400 } else if ["held at 85", "around 85", "around 92"].iter().any(|h| what.contains(h)) { 185 } else { WARM_FOR_S + 100 };
+            assert!(after <= limit, "{what}: {after} s");
+        }
+        // Every fan of the board at once.
+        for heat in [95.0, 80.0] {
+            let w = FanWatch::default();
+            run(&w, 0, 900, heat, |_| vec![fan("Fan 1", 900), fan("Fan 2", 1400)]);
+            run(&w, 905, 200, heat, |_| vec![fan("Fan 1", 0), fan("Fan 2", 0)]);
+            assert_eq!(w.fact(1105).stopped.len(), 2, "{heat}");
+        }
+    }
+
+    #[test]
+    fn a_heat_is_one_a_fan_rests_at_only_after_it_came_back_from_it_twice() {
+        // Rests for five minutes at 78 and turns for ten at 76, some times over, then stands still at 78 for good.
+        let after = |times: i64, turns: i64| {
+            let w = FanWatch::default();
+            run(&w, 0, 600, 76.0, |_| vec![fan("Fan 2", 1400), fan("Fan 3", 900)]);
+            let mut t = 605;
+            for _ in 0..times {
+                run(&w, t, 295, 78.0, |_| vec![fan("Fan 2", 0), fan("Fan 3", 900)]);
+                run(&w, t + 300, turns - 5, 76.0, |_| vec![fan("Fan 2", 1400), fan("Fan 3", 900)]);
+                t += 300 + turns;
+            }
+            play(&w, t, 3600, |_| 78.0, |_| vec![fan("Fan 2", 0), fan("Fan 3", 900)]).iter().find(|(_, f)| !f.stopped.is_empty()).map(|(at, _)| at - t)
+        };
+        assert_eq!((after(0, 600), after(1, 600)), (Some(180), Some(180)));
+        assert_eq!(after(2, 600), None);
+        // A loose plug that lets it turn for some seconds is no quiet mode, however often.
+        assert!(after(5, 20).is_some_and(|s| s <= WARM_FOR_S));
+        // Known to rest at 78 is not known to rest at 84.
+        let w = FanWatch::default();
+        for i in 0..3 {
+            run(&w, i * 900, 295, 78.0, |_| vec![fan("Fan 2", if i == 0 { 900 } else { 0 }), fan("Fan 3", 900)]);
+            run(&w, i * 900 + 300, 595, 76.0, |_| vec![fan("Fan 2", 1400), fan("Fan 3", 900)]);
+        }
+        let seen = play(&w, 2700, 1200, |_| 84.0, |_| vec![fan("Fan 2", 0), fan("Fan 3", 900)]);
+        assert!(seen.iter().any(|(_, f)| !f.stopped.is_empty()));
+    }
+
+    #[test]
+    fn a_quarter_of_an_hour_in_the_warmth_is_told_as_that_and_goes_when_it_cools() {
+        let w = FanWatch::default();
+        run(&w, 0, 600, 60.0, |_| vec![fan("Fan 2", 900), fan("Fan 3", 900)]);
+        let still = |_: i64| vec![fan("Fan 2", 0), fan("Fan 3", 900)];
+        let seen = play(&w, 605, 1200, |_| 76.0, still);
+        let (at, first) = seen.iter().find(|(_, f)| !f.stopped.is_empty()).unwrap();
+        assert!((900..=960).contains(&(at - 605)), "{at}");
+        assert_eq!((first.stopped[0].long_rest, first.stopped[0].part.as_str(), first.stopped[0].named, first.stopped[0].again), (true, "the processor", false, ("the processor", 92.0)));
+        // A few cooler minutes do not take it away, an idle desktop does.
+        run(&w, 1810, 120, 60.0, still);
+        assert_eq!(w.fact(1930).stopped.len(), 1);
+        run(&w, 1935, 420, 50.0, still);
+        assert!(w.fact(2355).stopped.is_empty());
+        // Short bursts beside an idle desktop never add up to it.
+        let w = FanWatch::default();
+        run(&w, 0, 600, 60.0, |_| vec![fan("Fan 2", 900), fan("Fan 3", 900)]);
+        assert!(play(&w, 605, 14_400, |t| if t % 1200 < 180 { 78.0 } else { 45.0 }, still).iter().all(|(_, f)| f.stopped.is_empty()));
+        // The processor's own fan, when its sensor went away and the card is warm.
+        let w = FanWatch::new(Some(95.0));
+        (0..=400).for_each(|i| w.update(&reading(i * 5, None, Some(76.0), vec![fan("CPU Fan", if i < 120 { 900 } else { 0 })])));
+        let f = w.fact(2000).stopped;
+        assert_eq!((f[0].named, f[0].part.as_str(), f[0].again), (true, "Example Card", ("the processor", 87.0)));
+    }
+
+    #[test]
+    fn a_reading_that_did_not_come_is_not_a_cold_one() {
+        // One in 18 is missing: the time to the card stays what it was.
+        let told = |gaps: bool| {
+            let w = FanWatch::default();
+            (0..=400).map(|i| i * 5).find(|t| {
+                w.update(&reading(*t, (!gaps || t % 90 != 0).then_some(90.0), Some(55.0), vec![fan("Fan 2", if *t < 900 { 900 } else { 0 })]));
+                !w.fact(*t).stopped.is_empty()
+            })
+        };
+        assert_eq!((told(false), told(true)), (Some(1080), Some(1080)));
+        // The same for a fan named for the processor, and a card about the graphics card stays through such a moment.
+        let w = FanWatch::default();
+        (0..=40).for_each(|i| w.update(&reading(i * 5, (i % 9 != 0).then_some(78.0), Some(55.0), vec![fan("CPU Fan", if i < 20 { 900 } else { 0 })])));
+        assert_eq!(w.fact(200).stopped.len(), 1);
+        let w = FanWatch::default();
+        (0..=400).for_each(|i| w.update(&reading(i * 5, None, (i != 400).then_some(76.0), vec![fan("Fan 2", if i < 120 { 900 } else { 0 })])));
+        assert_eq!(w.fact(2000).stopped.len(), 1);
+        // One lone reading after many missing ones says nothing about the minute.
+        let w = FanWatch::default();
+        (0..=300).for_each(|i| w.update(&reading(i * 5, (i < 180 || i == 299).then_some(if i < 180 { 60.0 } else { 99.0 }), Some(55.0), vec![fan("Fan 2", if i < 180 { 900 } else { 0 })])));
+        assert!(w.fact(1500).stopped.is_empty());
+    }
+
+    #[test]
+    fn a_quiet_mode_brings_no_more_cards_than_the_old_minute_did() {
+        // Changing work over three hours, a fan that starts and stops at two heats of the processor itself or of a
+        // sensor that follows it slowly, and a processor that is steady or jumps about.
+        let (mut before, mut after) = (0, 0);
+        for (on, off) in [(60.0, 50.0), (65.0, 55.0), (70.0, 60.0), (74.0, 71.5), (75.0, 65.0), (75.0, 70.0), (78.0, 74.0), (80.0, 60.0), (80.0, 75.0), (82.0, 78.0)] {
+            for (slow, jumps) in [(5.0, 0.0), (5.0, 4.0), (300.0, 0.0), (300.0, 4.0)] {
+                let mut cards = (0, 0);
+                for seed in 1..=3u64 {
+                    let (w, mut old) = (FanWatch::default(), Minute::default());
+                    let mut dice = seed;
+                    let mut roll = |a: f32, b: f32| {
+                        dice = dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                        a + (b - a) * ((dice >> 40) as f32 / (1u64 << 24) as f32)
+                    };
+                    let (mut heat, mut sensor, mut goal, mut pace, mut until, mut on_now, mut seen, mut was) = (45.0f32, 45.0f32, 45.0f32, 60.0f32, 0, false, false, (-100, -100));
+                    for t in (0..10_800).step_by(5) {
+                        if t >= until {
+                            (until, goal, pace) = (t + roll(120.0, 2400.0) as i64, roll(42.0, 90.0), roll(20.0, 480.0));
+                        }
+                        heat += (goal - if on_now { 6.0 } else { 0.0 } - heat) * 5.0 / pace;
+                        let read = heat + roll(-jumps, jumps);
+                        sensor += (read - sensor) * 5.0 / slow;
+                        on_now = if on_now { sensor > off } else { sensor >= on };
+                        seen |= on_now;
+                        let mut fans = vec![fan("Fan 2", 900), fan("Fan 3", if on_now { 1100 } else { 0 })];
+                        fans.truncate(if seen { 2 } else { 1 });
+                        w.update(&with_card(t, read, 55.0, fans));
+                        // Gone for a minute and back is a new card.
+                        if seen && old.told(t, read, on_now) {
+                            cards.0 += i32::from(t - was.0 > 60);
+                            was.0 = t;
+                        }
+                        if !w.fact(t).stopped.is_empty() {
+                            cards.1 += i32::from(t - was.1 > 60);
+                            was.1 = t;
+                        }
+                    }
+                }
+                assert!(cards.1 <= cards.0, "{on}/{off}, sensor {slow} s, jumps {jumps}: {cards:?}");
+                (before, after) = (before + cards.0, after + cards.1);
+            }
+        }
+        assert!(before > 100 && after * 2 < before, "{before} before, {after} now");
+    }
+
+    #[test]
+    fn a_processor_that_calls_itself_too_hot_earlier_is_believed() {
+        let told = |crit: Option<f32>, cpu: f32| {
+            let w = FanWatch::new(crit);
+            run(&w, 0, 900, 55.0, |_| vec![fan("Fan 2", 700), fan("Fan 3", 900)]);
+            play(&w, 905, 600, |_| cpu, |_| vec![fan("Fan 2", 0), fan("Fan 3", 900)]).iter().find(|(_, f)| !f.stopped.is_empty()).map(|(t, _)| t - 905)
+        };
+        assert_eq!((told(None, 80.0), told(Some(100.0), 80.0), told(Some(90.0), 80.0)), (None, None, Some(180)));
+        assert_eq!((told(None, 93.0), told(Some(90.0), 83.0)), (Some(60), Some(60)));
+        // A critical heat above the usual one changes nothing, and neither does one that cannot be meant.
+        assert_eq!((told(Some(115.0), 93.0), told(Some(0.0), 80.0), told(Some(-1.0), 80.0)), (Some(60), None, None));
+    }
+
+    #[test]
+    fn a_board_fan_named_for_the_graphics_card_is_told_when_the_card_is_very_hot_and_only_then() {
+        let told = |chip: &'static str, gpu: f32| {
+            let w = FanWatch::default();
+            (0..=400).map(|i| i * 5).find_map(|t| {
+                w.update(&with_card(t, 95.0, if t < 900 { 60.0 } else { gpu }, vec![on(chip, "GPU Fan", if t < 900 { 900 } else { 0 })]));
+                w.fact(t).stopped.first().map(|f| (t - 900, f.part.clone(), f.temp_c))
+            })
+        };
+        assert_eq!(told("board", 93.0), Some((60, "Example Card".to_string(), 93.0)));
+        assert_eq!(told("board", 87.0).unwrap().0, 180);
+        // Less hot: after a quarter of an hour. The card's own fan never.
+        assert!((900..=960).contains(&told("board", 80.0).unwrap().0));
+        assert_eq!((told("board", 68.0), told("amdgpu", 93.0)), (None, None));
+    }
+
+    #[test]
+    fn one_reading_alone_changes_nothing() {
+        // A running fan reads 0 once, a minute before it dies for good in steady heat.
+        let w = FanWatch::default();
+        run(&w, 0, 800, 80.0, |t| vec![fan("Fan 2", if t == 740 { 0 } else { 1400 }), fan("Fan 3", 900)]);
+        run(&w, 805, 180, 80.0, |_| vec![fan("Fan 2", 0), fan("Fan 3", 900)]);
+        assert_eq!(w.fact(985).stopped.len(), 1);
+        // One reading of a dead fan that is not 0: at that moment nothing is said, and the time goes on.
+        w.update(&sample(990, 80.0, vec![fan("Fan 2", 300), fan("Fan 3", 900)]));
+        assert!(w.fact(990).stopped.is_empty());
+        w.update(&sample(995, 80.0, vec![fan("Fan 2", 0), fan("Fan 3", 900)]));
+        assert_eq!(w.fact(995).stopped.len(), 1);
+        // One such reading does not make a fan of an empty header, and one missing reading does not end anything.
+        let w = FanWatch::default();
+        run(&w, 0, 1800, 95.0, |t| if t == 905 { vec![fan("Fan 3", 900)] } else { vec![fan("Fan 5", if t == 300 { 200 } else { 0 }), fan("Fan 3", 900)] });
+        assert!(w.fact(1800).stopped.is_empty());
+        let w = FanWatch::default();
+        run(&w, 0, 600, 55.0, |_| vec![fan("Fan 2", 900), fan("Fan 3", 900)]);
+        run(&w, 605, 60, 95.0, |t| if t == 640 { vec![fan("Fan 3", 900)] } else { vec![fan("Fan 2", 0), fan("Fan 3", 900)] });
+        assert_eq!(w.fact(665).stopped.len(), 1);
+    }
+
+    #[test]
+    fn a_fan_that_may_stand_still_is_told_again_only_at_the_top() {
+        let quiet = BTreeMap::from([("board/Fan 2".to_string(), "Fan 2".to_string())]);
+        let w = FanWatch::default();
+        run(&w, 0, 600, 60.0, |_| vec![fan("Fan 2", 900), fan("Fan 3", 900)]);
+        let still = |_: i64| vec![fan("Fan 2", 0), fan("Fan 3", 900)];
+        run(&w, 605, 400, 88.0, still);
+        let f = w.fact(1005);
+        assert_eq!((f.stopped.len(), f.without(&quiet).stopped.len()), (1, 0));
+        run(&w, 1010, 120, 95.0, still);
+        assert_eq!(w.fact(1130).without(&quiet).stopped.len(), 1);
+        // Down again, and gone.
+        run(&w, 1135, 120, 75.0, still);
+        assert!(w.fact(1255).without(&quiet).stopped.is_empty());
+    }
+
+    #[test]
+    fn an_hour_of_quiet_mode_says_nothing() {
+        // A board that starts its case fans at 80 degrees and lets them stand still again under 60, with games and
+        // pauses, for an hour, and a jumpy processor (five degrees up and down from one reading to the next).
+        let cpu = |t: i64| {
+            let base = match t % 1200 {
+                x if x < 300 => 45.0 + x as f32 * 0.14,
+                x if x < 700 => 87.0,
+                x if x < 900 => 87.0 - (x - 700) as f32 * 0.2,
+                _ => 47.0,
+            };
+            base + if t % 10 == 0 { 5.0 } else { -5.0 }
+        };
+        let w = FanWatch::default();
+        let mut on = false;
+        let mut stops = 0;
+        for i in 0..=720 {
+            let t = i * 5;
+            let c = cpu(t);
+            let was = on;
+            on = if on { c > 60.0 } else { c > 80.0 };
+            stops += usize::from(was && !on);
+            w.update(&sample(t, c, vec![fan("Fan 2", 900), fan("Fan 3", if on { 1100 } else { 0 })]));
+            assert_eq!(w.fact(t).stopped, vec![], "at {t}, {c} degrees");
+        }
+        assert!(stops >= 3, "{stops}");
+        // The same hour at 72 degrees throughout: warm, still, and under the heat it starts at.
+        for i in 1..=720 {
+            let t = 3600 + i * 5;
+            w.update(&sample(t, 72.0, vec![fan("Fan 2", 900), fan("Fan 3", 0)]));
+            assert_eq!(w.fact(t).stopped, vec![], "at {t}");
+        }
+        // A fan that follows the graphics card: it turned in a game and stands still through an hour's compile. That
+        // looks like a dead one, so after a quarter of an hour it is said, as no more than that.
+        let w = FanWatch::default();
+        for i in 0..=900 {
+            let (t, game) = (i * 5, i < 180);
+            w.update(&with_card(t, if game { 78.0 } else { 82.0 }, if game { 70.0 } else { 42.0 }, vec![fan("Fan 2", 900), fan("Fan 3", if game { 1100 } else { 0 })]));
+            let f = w.fact(t).stopped;
+            assert!(f.iter().all(|f| f.long_rest) && f.len() == usize::from(t >= 900 + WARM_FOR_S), "at {t}: {f:?}");
+        }
+    }
+
+    /// Two hours of a fan that starts at `on` and stops at `off`: the heat goes up while it stands and down while it
+    /// turns, `slow` seconds long. How often a card came up is given back.
+    fn quiet_mode(on: f32, off: f32, slow: f32) -> usize {
+        let w = FanWatch::default();
+        let (mut c, mut turning, mut seen, mut told, mut cards) = (45.0f32, false, false, false, 0);
+        for i in 0..1440 {
+            let t = i * 5;
+            c += (if turning { off - 0.3 } else { on + 0.5 } - c) * 5.0 / slow;
+            turning = if turning { c > off } else { c >= on };
+            // The readings leave a fan out until it has turned once.
+            seen |= turning;
+            let mut fans = vec![fan("Fan 2", 900), fan("Fan 3", if turning { 1100 } else { 0 })];
+            fans.truncate(if seen { 2 } else { 1 });
+            w.update(&with_card(t, c, 55.0, fans));
+            let now = !w.fact(t).stopped.is_empty();
+            cards += usize::from(now && !told);
+            told = now;
+        }
+        cards
+    }
+
+    #[test]
+    fn a_quiet_mode_that_starts_and_stops_close_together_is_learned() {
+        let cards = |on, off| [60.0, 120.0, 240.0, 480.0].map(|slow| quiet_mode(on, off, slow));
+        // A slow one cannot be told from a dead fan at first. After it came back twice: quiet for the rest of the two hours.
+        assert_eq!((cards(80.0, 60.0), cards(74.0, 71.5)), ([0, 0, 0, 1], [0, 0, 2, 2]));
+        assert!(cards(75.0, 70.0).into_iter().chain(cards(82.0, 78.0)).all(|n| n <= 2));
+        // It still dies like any other: at a heat it never rested at.
+        let w = FanWatch::default();
+        run(&w, 0, 60, 74.0, |_| vec![fan("Fan 2", 900), fan("Fan 3", 0)]);
+        run(&w, 65, 600, 72.0, |_| vec![fan("Fan 2", 900), fan("Fan 3", 1100)]);
+        run(&w, 670, 60, 71.0, |_| vec![fan("Fan 2", 900), fan("Fan 3", 0)]);
+        run(&w, 735, 600, 78.0, |_| vec![fan("Fan 2", 900), fan("Fan 3", 1100)]);
+        run(&w, 1340, 200, 78.0, |_| vec![fan("Fan 2", 900), fan("Fan 3", 0)]);
+        assert_eq!(w.fact(1540).stopped.len(), 1);
+    }
+
+    #[test]
+    fn graphics_card_fans_are_never_reported_as_stopped() {
+        let w = FanWatch::default();
+        run(&w, 0, 900, 85.0, |_| vec![on("amdgpu", "Fan 1", 1500), fan("GPU Fan", 1500), fan("Fan 1", 900)]);
+        run(&w, 905, 900, 85.0, |_| vec![on("amdgpu", "Fan 1", 0), fan("GPU Fan", 0), fan("Fan 1", 900)]);
+        assert!(w.fact(1805).stopped.is_empty());
+    }
+
+    #[test]
+    fn two_chips_with_a_fan_1_are_two_fans() {
+        let w = FanWatch::default();
+        run(&w, 0, 600, 80.0, |_| vec![fan("Fan 1", 1400), on("examplehub", "Fan 1", 900)]);
+        run(&w, 605, 200, 80.0, |_| vec![fan("Fan 1", 1400), on("examplehub", "Fan 1", 0)]);
+        let f = w.fact(805);
+        assert_eq!(f.stopped.iter().map(|x| (x.id.as_str(), x.label.as_str())).collect::<Vec<_>>(), [("examplehub/Fan 1", "Fan 1 (examplehub)")]);
+        assert_eq!((w.name_of("board/Fan 1").as_deref(), w.name_of("board/Fan 9")), (Some("Fan 1 (board)"), None));
+    }
+
+    #[test]
+    fn a_fan_that_leaves_the_readings_did_not_stop() {
+        // Its hub was unplugged, or its driver was taken out; the other fans still report.
+        let w = FanWatch::default();
+        run(&w, 0, 600, 80.0, |_| vec![fan("CPU Fan", 1400), on("examplehub", "Fan 1", 900)]);
+        run(&w, 605, 600, 85.0, |_| vec![on("examplehub", "Fan 1", 900)]);
+        assert!(w.fact(1205).stopped.is_empty());
+    }
+
+    #[test]
+    fn a_pause_in_the_readings_starts_the_minute_again() {
+        let w = FanWatch::default();
+        run(&w, 0, 600, 80.0, |_| vec![fan("CPU Fan", 1400)]);
+        run(&w, 605, 40, 80.0, |_| vec![fan("CPU Fan", 0)]);
+        // The computer slept for an hour; on waking the fans start up a little later than the readings.
+        run(&w, 4245, 30, 80.0, |_| vec![fan("CPU Fan", 0)]);
+        assert!(w.fact(4275).stopped.is_empty());
+        run(&w, 4280, 60, 80.0, |_| vec![fan("CPU Fan", 0)]);
+        assert_eq!(w.fact(4340).stopped.len(), 1);
     }
 
     #[test]
     fn the_part_cooling_down_again_resets_the_minute() {
         let w = FanWatch::default();
         run(&w, 0, 20, 40.0, |_| vec![fan("CPU Fan", 900), fan("Fan 2", 800)]);
-        run(&w, 25, 40, 80.0, |_| vec![fan("Fan 2", 800)]);
-        run(&w, 70, 10, 50.0, |_| vec![fan("Fan 2", 800)]);
-        run(&w, 85, 40, 80.0, |_| vec![fan("Fan 2", 800)]);
+        run(&w, 25, 40, 80.0, |_| vec![fan("CPU Fan", 0), fan("Fan 2", 800)]);
+        run(&w, 70, 10, 50.0, |_| vec![fan("CPU Fan", 0), fan("Fan 2", 800)]);
+        run(&w, 85, 40, 80.0, |_| vec![fan("CPU Fan", 0), fan("Fan 2", 800)]);
         assert!(w.fact(125).stopped.is_empty(), "40 s since it got hot again");
     }
 
@@ -315,7 +1080,7 @@ mod tests {
         for t in 0..2000 {
             w.update(&sample(t * 5, 40.0, vec![fan("Fan 2", 100 + (t as u32 * 37) % 9000)]));
         }
-        assert!(w.inner.lock().unwrap().fans["Fan 2"].spent.len() <= MAX_BUCKETS);
+        assert!(w.inner.lock().unwrap().fans["board/Fan 2"].spent.len() <= MAX_BUCKETS);
     }
 
     #[test]

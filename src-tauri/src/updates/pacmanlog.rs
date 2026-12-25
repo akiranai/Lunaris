@@ -21,6 +21,8 @@ pub struct LogFacts {
     pub upgrades: Vec<i64>,
     /// The last finished transaction after a "starting full system upgrade" line (a `pacman -Syu`).
     pub last_full_update: Option<i64>,
+    /// Packages put back to an older version, with the time (the newest 64).
+    pub downgrades: Vec<(i64, String)>,
 }
 
 pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -62,6 +64,14 @@ pub fn parse_log(text: &str) -> LogFacts {
             ("PACMAN", "starting full system upgrade") => full = true,
             ("ALPM", "transaction started") => upgraded = false,
             ("ALPM", m) if m.starts_with("upgraded ") => upgraded = true,
+            ("ALPM", m) if m.starts_with("downgraded ") => {
+                if let (Some(t), Some(name)) = (parse_stamp(stamp), m.split(' ').nth(1)) {
+                    facts.downgrades.push((t, name.to_string()));
+                    if facts.downgrades.len() > KEEP_UPGRADES {
+                        facts.downgrades.remove(0);
+                    }
+                }
+            }
             ("ALPM", "transaction completed") => {
                 if let Some(t) = parse_stamp(stamp) {
                     if upgraded {

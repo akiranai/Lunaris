@@ -43,11 +43,13 @@ pub struct FakeFs {
     pub lines: Mutex<Vec<MountLine>>,
     pub free: Mutex<FreeFn>,
     pub devs: Mutex<HashMap<PathBuf, u64>>,
+    /// The drives below a folder; one that is not listed is on a drive of its own.
+    pub drives: Mutex<HashMap<PathBuf, Option<BTreeSet<String>>>>,
 }
 
 impl FakeFs {
     pub fn new() -> Arc<FakeFs> {
-        Arc::new(FakeFs { list_fault: Mutex::new(None), sync_fails: std::sync::atomic::AtomicBool::new(false), on_sync: Mutex::new(None), link_to: Mutex::new(None), lines: Mutex::new(Vec::new()), free: Mutex::new(Box::new(|_| Some(10_u64 << 40))), devs: Mutex::new(HashMap::new()) })
+        Arc::new(FakeFs { list_fault: Mutex::new(None), sync_fails: std::sync::atomic::AtomicBool::new(false), on_sync: Mutex::new(None), link_to: Mutex::new(None), lines: Mutex::new(Vec::new()), free: Mutex::new(Box::new(|_| Some(10_u64 << 40))), devs: Mutex::new(HashMap::new()), drives: Mutex::new(HashMap::new()) })
     }
 
     pub fn set_free(&self, f: impl FnMut(&Path) -> Option<u64> + Send + 'static) {
@@ -109,6 +111,10 @@ impl FsView for FakeFs {
         let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         let devs = self.devs.lock().unwrap();
         devs.iter().filter(|(k, _)| canon.starts_with(k)).max_by_key(|(k, _)| k.components().count()).map(|(_, v)| *v).or_else(|| RealFs.dev_of(p))
+    }
+    fn drives_of(&self, p: &Path) -> Option<BTreeSet<String>> {
+        let g = self.drives.lock().unwrap();
+        g.iter().find(|(k, _)| p.starts_with(k)).map_or_else(|| Some(BTreeSet::from(["nvme1n1".to_string()])), |(_, v)| v.clone())
     }
     fn mounts(&self) -> Vec<MountLine> {
         self.lines.lock().unwrap().clone()
@@ -190,6 +196,9 @@ pub fn ntfs_block() -> Block {
         drive_serial: "SERIAL-ONE".into(),
         part_number: 2,
         part_offset: 1_048_576,
+        part_uuid: "0b1c2d3e-02".into(),
+        drives: BTreeSet::from(["sdb".to_string()]),
+        direct: true,
         ..Block::default()
     }
 }
@@ -301,19 +310,48 @@ impl Drop for ReadOnly {
     }
 }
 
-/// Test folders in /dev/shm that a killed run (a timeout, a SIGKILL) left behind cannot clean themselves up.
-/// The first call of a run removes this program's own old ones: `lunaris-conv-*`, a real folder of ours, older
-/// than an hour.
-fn sweep_old_shm() {
+const SHM: &str = "/dev/shm";
+
+fn disk_base() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("convert-tests")
+}
+
+/// The run a test folder belongs to: `lunaris-conv-<pid>-x` in memory, `t-<pid>-x` on the disk. Memory is shared with
+/// every other program, so only the long name counts there.
+fn run_of(folder: &Path) -> Option<u32> {
+    let prefix = if folder.parent() == Some(Path::new(SHM)) { "lunaris-conv-" } else { "t-" };
+    folder.file_name()?.to_str()?.strip_prefix(prefix)?.split_once('-')?.0.parse().ok()
+}
+
+#[test]
+fn only_the_tests_own_folders_are_cleaned_up() {
+    assert_eq!(run_of(&Path::new(SHM).join("lunaris-conv-2026-ab")), Some(2026));
+    assert_eq!(run_of(&disk_base().join("t-2026-ab")), Some(2026));
+    for other in ["t-2026-ab", "lunaris-2026-ab", "lunaris-conv-ab"] {
+        assert_eq!(run_of(&Path::new(SHM).join(other)), None, "{other}");
+    }
+    assert_eq!(run_of(&disk_base().join("lunaris-conv-2026-ab")), None);
+}
+
+/// A run that ends in the middle (a kill, a timeout, its output cut off) cannot remove its folders itself, and those
+/// in /dev/shm are memory. So the first folder of a run starts a small helper that waits for the run to end, however it
+/// ends (its input closes then), and removes this run's own folders. What even that missed is removed by the next run.
+fn clean_up_when_the_run_ends() {
     use std::os::unix::fs::MetadataExt;
+    use std::os::unix::process::CommandExt;
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let me = unsafe { libc::geteuid() };
-        for e in std::fs::read_dir("/dev/shm").into_iter().flatten().flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let Ok(m) = std::fs::symlink_metadata(e.path()) else { continue };
-            let old = m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > Duration::from_secs(3600));
-            if name.starts_with("lunaris-conv-") && m.is_dir() && m.uid() == me && old {
+        let script = r#"trap '' INT TERM HUP; read -r _; for d in "$1"/lunaris-conv-"$3"-* "$2"/t-"$3"-*; do [ -d "$d" ] && chmod -R u+rwX "$d" && rm -rf "$d"; done"#;
+        let me = std::process::id();
+        let null = std::process::Stdio::null;
+        // (A group of its own: a kill or Ctrl+C for the whole run does not reach it.)
+        let helper = std::process::Command::new("sh").process_group(0).args(["-c", script, "sh", SHM]).arg(disk_base()).arg(me.to_string()).stdin(std::process::Stdio::piped()).stdout(null()).stderr(null()).spawn().expect("the clean-up helper");
+        // Its input is held open until this process is gone, so it is never waited for.
+        std::mem::forget(helper);
+        let uid = unsafe { libc::geteuid() };
+        for e in [PathBuf::from(SHM), disk_base()].iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten() {
+            let dead = run_of(&e.path()).is_some_and(|pid| !Path::new("/proc").join(pid.to_string()).exists());
+            if dead && std::fs::symlink_metadata(e.path()).is_ok_and(|m| m.is_dir() && m.uid() == uid) {
                 make_writable(&e.path());
                 let _ = std::fs::remove_dir_all(e.path());
             }
@@ -321,16 +359,47 @@ fn sweep_old_shm() {
     });
 }
 
+fn scratch(base: &Path, kind: &str) -> Scratch {
+    std::fs::create_dir_all(base).unwrap();
+    clean_up_when_the_run_ends();
+    Scratch(Some(tempfile::Builder::new().prefix(&format!("{kind}-{}-", std::process::id())).tempdir_in(base).unwrap()))
+}
+
 pub fn tmp_shm() -> Scratch {
-    sweep_old_shm();
-    Scratch(Some(tempfile::Builder::new().prefix("lunaris-conv-").tempdir_in("/dev/shm").unwrap()))
+    scratch(Path::new(SHM), "lunaris-conv")
 }
 
 /// A temp folder on the disk that holds the build (not under /tmp, which holding places refuse).
 pub fn tmp_disk() -> Scratch {
-    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("convert-tests");
-    std::fs::create_dir_all(&base).unwrap();
-    Scratch(Some(tempfile::Builder::new().prefix("t-").tempdir_in(base).unwrap()))
+    scratch(&disk_base(), "t")
+}
+
+const DIE: &str = "LUNARIS_TEST_DIE_WITH_FOLDERS";
+
+/// Does nothing in a normal run; the test below starts it in a run of its own, which it ends the hard way.
+#[test]
+fn a_run_that_dies_with_folders() {
+    if std::env::var_os(DIE).is_none() {
+        return;
+    }
+    let (a, b) = (tmp_shm(), tmp_disk());
+    make_tree(a.path());
+    make_tree(b.path());
+    let _guard = ReadOnly::new([a.path().join("Docs"), b.path().join("Docs")]);
+    unsafe { libc::raise(libc::SIGKILL) };
+}
+
+#[test]
+fn a_killed_run_leaves_no_folders_behind() {
+    let mut run = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "convert::testsupport::a_run_that_dies_with_folders"]).env(DIE, "1").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    let pid = run.id();
+    assert!(!run.wait().unwrap().success(), "it was killed");
+    let left = || [PathBuf::from(SHM), disk_base()].iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten().filter(|e| run_of(&e.path()) == Some(pid)).count();
+    let t = Instant::now();
+    while left() > 0 {
+        assert!(t.elapsed() < Duration::from_secs(20), "{} folders are still there", left());
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Everything a service test needs.

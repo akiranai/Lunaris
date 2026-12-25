@@ -4,6 +4,7 @@
 //! has anything to do with a protected path. It only ever calls
 //! `symlink_metadata`, `read_dir`, `remove_file` and `remove_dir`.
 
+use crate::scan::models::{is_store, model_at, models_in, Models};
 use crate::scan::{contains_protected, is_protected};
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
@@ -17,6 +18,8 @@ pub enum GuardError {
     OutsideRoot,
     RootIsSymlink,
     RootMissing,
+    /// AI model files are somewhere inside.
+    HoldsModels,
 }
 
 impl GuardError {
@@ -26,6 +29,7 @@ impl GuardError {
             GuardError::OutsideRoot => "This folder is not in a place Lunaris cleans.",
             GuardError::RootIsSymlink => "This folder is a link, so Lunaris will not touch it.",
             GuardError::RootMissing => "This folder is not there.",
+            GuardError::HoldsModels => "This folder holds AI model files, so Lunaris will not clear it.",
         }
     }
 }
@@ -76,6 +80,10 @@ pub fn check_root(root: &Path, allowed_base: &Path, protected: &[PathBuf]) -> Re
     // The base folder itself (~/.cache, ~/.npm) is never a root, only places inside it.
     if canon == base {
         return Err(GuardError::OutsideRoot);
+    }
+    // A folder inside that cannot be read is no reason to stop here: nothing in it can be removed either.
+    if models_in(&canon) == Models::Some {
+        return Err(GuardError::HoldsModels);
     }
     Ok(canon)
 }
@@ -136,11 +144,20 @@ fn purge(dir: &Path, dev: u64, prot: &[PathBuf], r: &mut Removal) -> bool {
                 empty = false;
                 continue;
             }
+            if is_store(&path) {
+                r.failed += 1;
+                empty = false;
+                continue;
+            }
             if purge(&path, dev, prot, r) && std::fs::remove_dir(&path).is_ok() {
                 r.freed += md.blocks() * 512;
             } else {
                 empty = false;
             }
+        } else if model_at(&path) != Models::None {
+            // It came after the check: it stays.
+            r.failed += 1;
+            empty = false;
         } else if std::fs::remove_file(&path).is_ok() {
             // A file with other links elsewhere gives nothing back until the last one goes.
             if md.nlink() == 1 {
@@ -239,6 +256,36 @@ mod tests {
         symlink(&outside, base.join("20")).unwrap();
         assert_eq!(remove_folder_report(&base.join("20"), &base, &[]), Err(GuardError::RootIsSymlink));
         assert!(outside.join("k").exists());
+    }
+
+    #[test]
+    fn a_folder_with_a_model_file_is_refused_before_anything_goes_and_the_file_itself_is_never_removed() {
+        use crate::scan::models::{testing::model, MODEL_MIN};
+        let e = env();
+        let root = e.cache.join("some-cache");
+        file(&root.join("a.bin"), 4096);
+        let m = model(&root.join("deep/down/base.onnx"), MODEL_MIN);
+        assert_eq!(remove_contents(&root, &e.cache, &[]), Err(GuardError::HoldsModels));
+        assert!(root.join("a.bin").exists() && m.exists(), "nothing at all went");
+        // One that turns up while the folder is being emptied.
+        let mut r = Removal::default();
+        let dev = fs::symlink_metadata(&root).unwrap().dev();
+        assert!(!purge(&root, dev, &[], &mut r));
+        assert!(m.exists() && !root.join("a.bin").exists() && r.failed == 1, "{r:?}");
+    }
+
+    #[test]
+    fn a_model_store_and_what_is_in_it_are_never_cleared() {
+        let e = env();
+        let root = e.cache.join("some-cache");
+        file(&root.join("a.bin"), 4096);
+        let store = crate::scan::models::testing::store(&root.join("hub/models--a--b"));
+        for r in [root.clone(), store.clone(), store.join("blobs")] {
+            assert_eq!(remove_contents(&r, &e.cache, &[]), Err(GuardError::HoldsModels), "{r:?}");
+        }
+        let mut r = Removal::default();
+        purge(&root, fs::symlink_metadata(&root).unwrap().dev(), &[], &mut r);
+        assert!(store.join("blobs/0a1b").exists() && store.join("refs/main").exists() && !root.join("a.bin").exists());
     }
 
     #[test]

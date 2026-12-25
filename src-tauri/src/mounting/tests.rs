@@ -646,3 +646,72 @@ fn a_mount_folder_that_is_not_utf8_still_counts_as_mounted() {
     m.mount_points.clear();
     assert_eq!(offer(&m, &[m.clone()], &no_fstab()), Some(Kind::Mount), "(control: without the folder it would be offered Mount)");
 }
+
+#[test]
+fn a_partition_the_service_names_no_drive_for_is_named_by_the_kernel() {
+    let t = tempfile::tempdir().unwrap();
+    let put = |p: &str, text: &str| {
+        let f = t.path().join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, text).unwrap();
+    };
+    put("nvme0n1/device/serial", "SERIAL-NV   \n");
+    put("nvme0n1/device/model", "Example NVMe 1TB   \n");
+    put("nvme0n1/nvme0n1p1/size", "1");
+    put("dm-0/dm/name", "vault");
+    let lost = |name: &str| Block { drive: None, drive_model: String::new(), ..blk(name) };
+    let mut v = vec![lost("nvme0n1p1"), lost("dm-0"), lost("sdz1"), Block { drive_model: "From the service".into(), ..lost("nvme0n1p1") }];
+    name_from_kernel(&mut v, t.path());
+    let got: Vec<(&str, &str)> = v.iter().map(|b| (b.drive_model.as_str(), b.drive_serial.as_str())).collect();
+    assert_eq!(got, [("Example NVMe 1TB", "SERIAL-NV"), ("", ""), ("", ""), ("From the service", "")]);
+    assert!(v[0].drive.is_none(), "what the mounting rules go by is unchanged");
+}
+
+#[test]
+fn a_drive_whose_use_cannot_be_told_is_shown_without_a_button_and_is_not_called_the_systems() {
+    let root = Block { system: SystemUse::NotKnown, ..mounted("nvme0n1p2", &["/"]) };
+    let stick = Block { system: SystemUse::NotKnown, ..mounted("sdd1", &["/run/media/someone/STICK"]) };
+    let (_d, _g, bus, m) = setup(vec![root, stick], Answer::Ok);
+    let l = m.list();
+    assert_eq!(l.rows.len(), 1, "{l:?}");
+    assert_eq!((l.rows[0].kind, l.rows[0].note.as_str()), (Kind::BySystem, "Lunaris cannot tell whether the running system uses this drive"));
+    let o = m.unmount(&id_of("sdd1"), 1);
+    assert_eq!((o.state, o.text.as_str()), ("not_allowed", "Lunaris cannot tell whether the running system uses this drive, so it was not unmounted."));
+    assert!(m.unmount(&id_of("nvme0n1p2"), 1).text.starts_with("Part of the running system"));
+    assert!(bus.changes().is_empty());
+}
+
+#[test]
+fn the_kernels_yes_is_never_overruled_by_the_service() {
+    // The service names two different drives; the kernel says the system uses this one too (swap, /home, RAID...).
+    let root = mounted("nvme0n1p2", &["/"]);
+    let data = Block { system: SystemUse::Yes, drives: BTreeSet::from(["sdf".to_string()]), direct: true, ..mounted("sdf1", &["/run/media/someone/DATA"]) };
+    let all = [root.clone(), data.clone()];
+    assert_eq!(offer(&data, &all, &no_fstab()), Some(Kind::System));
+    assert!(on_root_drive(&data, &all));
+    // And the service's yes is not overruled by the kernel's no.
+    let same = Block { system: SystemUse::No, drives: BTreeSet::from(["sdf".to_string()]), drive: root.drive.clone(), ..data };
+    let all = [root, same.clone()];
+    assert_eq!(offer(&same, &all, &no_fstab()), Some(Kind::System));
+    assert!(on_root_drive(&same, &all));
+}
+
+#[test]
+fn a_volume_in_layers_gets_no_new_unmount_button_and_is_not_called_the_systems() {
+    let root = Block { system: SystemUse::Yes, drives: BTreeSet::from(["nvme0n1".to_string()]), ..mounted("nvme0n1p2", &["/"]) };
+    // LVM, RAID, a disk image, or encryption on a drive the service does not name.
+    let layered = Block { system: SystemUse::No, drive: None, drives: BTreeSet::from(["sdd".to_string()]), direct: false, ..mounted("dm_2d7", &["/run/media/someone/VAULT"]) };
+    let all = [root.clone(), layered.clone()];
+    assert!(!on_root_drive(&layered, &all), "it is not the system's");
+    let (_d, _g, bus, m) = setup(all.to_vec(), Answer::Ok);
+    assert!(m.list().rows.is_empty(), "{:?}", m.list().rows);
+    let o = m.unmount(&id_of("dm_2d7"), 1);
+    assert_eq!((o.state, o.text.as_str()), ("not_allowed", "Lunaris does not unmount encrypted volumes, LVM, RAID or disk images here."));
+    assert!(bus.changes().is_empty());
+    // Encryption on a drive the service does name had the button before, and keeps it.
+    let crypt = Block { drive: root.drive.clone().map(|_| "/org/freedesktop/UDisks2/drives/Other".into()), ..layered.clone() };
+    assert_eq!(offer(&crypt, &[root.clone(), crypt.clone()], &no_fstab()), Some(Kind::Unmount));
+    // A partition right on an NVMe drive the service does not name gets it.
+    let plain = Block { direct: true, ..layered };
+    assert_eq!(offer(&plain, &[root, plain.clone()], &no_fstab()), Some(Kind::Unmount));
+}

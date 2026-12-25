@@ -3,12 +3,13 @@
 // "Not now" (hidden for 30 days) and "Don't suggest this" (hidden for good).
 // Everything from the backend goes in with textContent only.
 import { call } from '../api.js';
-import { everyWhileShown } from '../lib/visibility.js';
+import { adviceList } from '../lib/advicelist.js';
 import { hashFor } from '../lib/pagearg.js';
 import { copyField } from '../lib/copyfield.js';
+import { confirm } from '../lib/dialog.js';
+import { restButtons } from '../lib/fanview.js';
 import { openFix, FIX_BUTTON } from './advice-fix.js';
 
-const REFRESH_MS = 60_000;
 let S = null;
 
 function h(tag, cls, text) {
@@ -19,7 +20,7 @@ function h(tag, cls, text) {
 }
 
 export function unmount() {
-  if (S) { S.alive = false; S.timer?.stop(); }
+  if (S) { S.alive = false; S.off?.(); }
   S = null;
 }
 
@@ -53,14 +54,17 @@ function cardEl(c, me) {
   const buttons = c.no_hide ? [] : [['Not now', false, notNow]];
   // Suggestions about something that can hurt can only be hidden for a day.
   if (c.can_hide_for_good) buttons.push(["Don't suggest this", true, 'Hides this kind of suggestion until you bring it back in Settings.']);
-  for (const [label, forGood, tip] of buttons) {
+  // Except a fan that is meant to stand still: the others stay watched.
+  for (const f of restButtons(c)) buttons.push([f.label, true, f.tip, f]);
+  for (const [label, forGood, tip, fan = null] of buttons) {
     const b = h('button', 'btn adv-hide', label);
     b.type = 'button';
     b.title = tip;
     b.addEventListener('click', async () => {
+      if (fan && !await confirm({ title: fan.title, bodyHtml: fan.question, actionLabel: 'It may stand still' })) return;
       b.disabled = true;
       try {
-        await call('advice_hide', { kind: c.kind, forGood });
+        await call('advice_hide', { kind: c.kind, forGood, fan: fan?.id ?? null });
         await load(me);
       } catch (e) {
         b.disabled = false;
@@ -75,6 +79,11 @@ function cardEl(c, me) {
 }
 
 function draw(me, cards) {
+  // The list is read often; the cards are only rebuilt when something in it changed.
+  const key = JSON.stringify(cards);
+  me.error.hidden = true;
+  if (key === me.key) return;
+  me.key = key;
   me.grid.replaceChildren(...cards.map((c) => cardEl(c, me)));
   me.empty.hidden = cards.length > 0;
   me.sub.textContent = cards.length === 0 ? '' : `${cards.length} thing${cards.length === 1 ? '' : 's'} worth a look. Nothing here changes by itself.`;
@@ -82,15 +91,7 @@ function draw(me, cards) {
 
 async function load(me) {
   try {
-    const cards = await call('advice_list');
-    const conv = await call('convert_card').catch(() => null);
-    if (!me.alive) return;
-    me.error.hidden = true;
-    const list = Array.isArray(cards) ? cards : [];
-    if (conv) {
-      list.unshift({ kind: 'drive_conversion', text: conv.text, why: 'Your files may be in a holding folder right now. Nothing is changed unless you press a button there.', button: 'Open the conversion', page: 'storage', page_arg: 'convert', hide_days: 1, can_hide_for_good: false, no_hide: true });
-    }
-    draw(me, list);
+    await adviceList(call).refresh();
   } catch (e) {
     if (!me.alive) return;
     me.error.textContent = 'Advice could not be read just now.';
@@ -112,9 +113,9 @@ export async function mount(el) {
   empty.hidden = true;
   root.append(sub, error, grid, empty);
   el.append(root);
-  const me = { alive: true, grid, empty, sub, error, timer: null };
+  const me = { alive: true, grid, empty, sub, error, key: null, off: null };
   S = me;
+  // The list the sidebar's count shows; it is read again every half minute while the window shows.
+  me.off = adviceList(call).subscribe((cards) => draw(me, cards));
   await load(me);
-  // Looks again once a minute while the window is showing; stops while it is hidden.
-  me.timer = everyWhileShown(() => load(me), REFRESH_MS);
 }

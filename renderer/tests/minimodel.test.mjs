@@ -7,7 +7,7 @@ const sample = (over = {}) => ({
   cpu: { load_pct: 22, temp_c: 54 },
   gpus: [{ kind: 'integrated', load_pct: 3, temp_c: 40 }, { kind: 'discrete', load_pct: 39, temp_c: 50 }],
   mem: { used_kb: 600, total_kb: 1000 },
-  drives: [{ mount: '/data', used_bytes: 1, total_bytes: 100, temp_c: 30 }, { mount: '/', used_bytes: 66, total_bytes: 100, temp_c: 42 }],
+  drives: [{ mount: '/data', used_bytes: 1, total_bytes: 100, temp_c: 30 }, { mount: '/', used_bytes: 62.7, total_bytes: 100, avail_bytes: 32.3, temp_c: 42 }],
   ...over,
 });
 

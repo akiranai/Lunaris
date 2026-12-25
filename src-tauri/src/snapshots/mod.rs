@@ -157,7 +157,9 @@ fn first_line(s: &str) -> String {
 /// The configuration names the tool itself lists; no password needed.
 pub fn configs(runner: &dyn Runner) -> Result<Vec<String>, String> {
     let argv: Vec<String> = ["snapper", "--jsonout", "list-configs"].iter().map(|s| s.to_string()).collect();
-    let o = runner.run_c_locale(&argv).map_err(|_| "The snapshot tool (snapper) could not be started. Is it installed?".to_string())?;
+    let o = runner.run_c_timeout(&argv, std::time::Duration::from_secs(10)).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::TimedOut { "The snapshot tool (snapper) did not answer in time." } else { "The snapshot tool (snapper) could not be started. Is it installed?" }.to_string()
+    })?;
     let bad = || "The snapshot tool did not say which configurations exist.".to_string();
     if o.status != 0 {
         return Err(bad());

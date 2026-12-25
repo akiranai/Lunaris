@@ -2,25 +2,46 @@
 // the colour tone of a temperature, the small sparklines, the headline sentence. No DOM here.
 import { logoState } from './motion.js';
 import { segments } from './historygraph.js';
+import { usedPct } from './space.js';
 
 // ---- the Activity chart ----
 
 // The chart is drawn in a box `W` wide and `H` high (the SVG stretches it to the card).
 const clampY = (v, max, H) => Math.max(0, Math.min(H, (1 - v / max) * H));
 
+/** The width of the 5-minute chart, and the longest pause between two readings that still makes one line (they come every 1 to 5 s). */
+export const LIVE_MS = 300000;
+export const LIVE_BREAK_MS = 12500;
+
+/** The readings that fit under the 5-minute axis ending at `now`. One that is not earlier than every reading after it is from before the clock was set back, and is left out. */
+export function liveWindow(history, now) {
+  const out = [];
+  let next = Infinity;
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const t = history[i].t_ms;
+    if (t >= next) continue;
+    next = t;
+    if (t >= now - LIVE_MS && t <= now) out.push(history[i]);
+  }
+  return out.reverse();
+}
+
 /**
- * The last five minutes as runs of [x, y]: `slots` readings fill the width, the newest at the
- * right edge (a short record leaves the left blank); a missing reading breaks the line.
+ * The last five minutes of `key` as runs of [x, y], each reading at its own time (`now` at the right edge);
+ * a missing reading, or a stretch without any (asleep, not running), breaks the line.
  */
-export function liveRuns(values, max, slots = 300, W = 1000, H = 1000) {
+export function liveRuns(history, key, max, now, W = 1000, H = 1000) {
   const runs = [];
   let run = null;
-  const off = slots - values.length;
-  values.forEach((v, i) => {
-    if (!Number.isFinite(v)) { run = null; return; }
+  let prev = null;
+  for (const p of liveWindow(history, now)) {
+    if (prev != null && p.t_ms - prev > LIVE_BREAK_MS) run = null;
+    prev = p.t_ms;
+    const v = p[key];
+    if (!Number.isFinite(v)) { run = null; continue; }
     if (!run) runs.push(run = []);
-    run.push([((off + i) / (slots - 1)) * W, clampY(v, max, H)]);
-  });
+    run.push([((p.t_ms - (now - LIVE_MS)) / LIVE_MS) * W, clampY(v, max, H)]);
+  }
   return runs;
 }
 
@@ -142,6 +163,7 @@ export function memChip(mem) {
 const VERDICT_CHIP = {
   healthy: { text: 'Healthy', tone: 'cool' },
   watch: { text: 'Keep an eye on it', tone: 'warm' },
+  attention: { text: 'Needs attention', tone: 'hot' },
   replace: { text: 'Replace soon', tone: 'alarm' },
 };
 const LOW_SPACE = { text: 'Low space', tone: 'hot' };
@@ -149,13 +171,13 @@ const CHIP_RANK = { cool: 0, warm: 1, hot: 2, alarm: 3 };
 
 /**
  * The main drive's chip: the worse of "Low space" (under 10 % free) and the drive's health verdict
- * ("Replace soon" beats "Low space", which beats "Keep an eye on it" and "Healthy"; none when both are unknown).
+ * ("Replace soon" and "Needs attention" beat "Low space", which beats "Keep an eye on it" and "Healthy"; none when both are unknown).
  */
 export function driveChip(drive, verdict) {
   if (!drive || !(drive.total_bytes > 0)) return null;
   const health = VERDICT_CHIP[verdict] ?? null;
-  if ((drive.total_bytes - drive.used_bytes) / drive.total_bytes >= 0.1) return health;
-  return health && CHIP_RANK[health.tone] > CHIP_RANK[LOW_SPACE.tone] ? health : LOW_SPACE;
+  if (100 - usedPct(drive) >= 10) return health;
+  return health && CHIP_RANK[health.tone] >= CHIP_RANK[LOW_SPACE.tone] ? health : LOW_SPACE;
 }
 
 const baseName = (dev) => String(dev ?? '').split('/').pop();
@@ -169,6 +191,14 @@ const baseName = (dev) => String(dev ?? '').split('/').pop();
 export function healthFor(drive, list) {
   if (!drive || !Array.isArray(list) || !list.length) return null;
   const disk = drive.disk || null;
+  if (drive.disks?.length > 1) {
+    // One volume over several drives: the one in the worst state speaks for it. A warning stands on its own;
+    // "Healthy" only when every drive behind the volume has a verdict.
+    const rank = (h) => ['healthy', 'watch', 'attention', 'replace'].indexOf(h?.verdict);
+    const behind = drive.disks.map((d) => list.find((h) => baseName(h.device) === d));
+    const worst = [...behind].sort((a, b) => rank(b) - rank(a))[0];
+    return rank(worst) > 0 || behind.every((h) => rank(h) >= 0) ? worst : null;
+  }
   const dev = baseName(drive.device);
   const byDisk = disk && list.find((h) => baseName(h.device) === disk);
   if (byDisk) return byDisk;
@@ -180,6 +210,24 @@ export function healthFor(drive, list) {
   if (disk || !drive.model) return null;
   const same = list.filter((h) => h.model === drive.model);
   return same.length === 1 ? same[0] : null;
+}
+
+/** The main drive's temperature: for a volume over several drives, the hottest of them. */
+export function volumeTemp(drive, list) {
+  if (!(drive.disks?.length > 1)) return drive.temp_c ?? null;
+  const all = [drive.temp_c, ...(list ?? []).filter((h) => drive.disks.includes(baseName(h.device))).map((h) => h.temp_c)].filter(Number.isFinite);
+  return all.length ? Math.max(...all) : null;
+}
+
+/** The drives' temperature rows, one for each drive (several mounts may share it). Two drives of one name also say which device they are. */
+export function driveTempRows(drives, shortName) {
+  const by = new Map();
+  for (const d of drives) {
+    const disk = d.disk || baseName(d.device);
+    if (d.temp_c != null && !by.has(disk)) by.set(disk, { name: shortName(d.model) || disk, temp: d.temp_c });
+  }
+  const names = [...by.values()].map((r) => r.name);
+  return [...by].map(([disk, r]) => [`drive:${disk}`, names.indexOf(r.name) === names.lastIndexOf(r.name) ? r.name : `${r.name} (${disk})`, r.temp]);
 }
 
 /** Temperature rows `[key, name, degrees, …]`, hottest first (a new list; equal ones keep their order). */

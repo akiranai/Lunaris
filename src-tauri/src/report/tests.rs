@@ -18,7 +18,7 @@ fn sample() -> Sample {
         cpu: CpuView { load_pct: 10.0, per_thread: vec![], temp_c: Some(54.0), freq_mhz: None, watts: None, model: "Example CPU 9000".into() },
         gpus: vec![Gpu { name: "Example Card".into(), kind: GpuKind::Discrete, load_pct: Some(5.0), temp_c: Some(39.0), watts: None, clock_mhz: None, vram_used_mb: None, vram_total_mb: Some(24576), volts: None, power_limit_w: None }],
         mem: MemView { total_kb: 32_000_000, used_kb: 12_000_000, swap_total_kb: 8_000_000, swap_used_kb: 1_000_000, stick_temps_c: vec![], pressure: None, pressure_level: crate::sample::pressure::Level::None, swap_kind: crate::sample::swap::SwapKind::None },
-        drives: vec![Drive { mount: "/".into(), device: "nvme0n1".into(), fs: "ext4".into(), total_bytes: 1_000_000_000_000, used_bytes: 400_000_000_000, model: Some("Example SSD".into()), temp_c: Some(42.0), disk: None }],
+        drives: vec![Drive { mount: "/".into(), device: "nvme0n1".into(), fs: "ext4".into(), total_bytes: 1_000_000_000_000, used_bytes: 400_000_000_000, avail_bytes: 550_000_000_000, model: Some("Example SSD".into()), temp_c: Some(42.0), disk: None, disks: vec![] }],
         unmounted: vec![],
         io: Rates { read_bps: 0, write_bps: 0 },
         net: Rates2 { rx_bps: 0, tx_bps: 0 },
@@ -52,7 +52,25 @@ fn full_input() -> ReportInput {
 
 fn view_with(n: usize) -> crate::updates::View {
     let updates = (0..n).map(|i| crate::updates::Update { name: format!("pkg{i}"), old: "1-1".into(), new: "1-2".into(), kind: if i == 0 { crate::updates::Kind::Community } else { crate::updates::Kind::Repo } }).collect();
-    crate::updates::View { checked_at: Some(NOW - 3600), updates, error: None, community_at: None, community_note: None, days_since: Some(12), last_update_s: Some(NOW - 12 * 86_400), command: "paru".into(), paru: true }
+    crate::updates::View { checked_at: Some(NOW - 3600), updates, error: None, community_at: None, community_note: None, days_since: Some(12), last_update_s: Some(NOW - 12 * 86_400), command: "paru".into(), paru: true, helper: Some("paru".into()), shared_parts: 0, held: vec![], kinds: vec![] }
+}
+
+#[test]
+fn failed_file_checks_are_in_the_report_also_after_the_owner_checked_the_drive() {
+    use crate::health::fscount::{settle, FsCount, Remembered};
+    let mut d = [DriveHealth { files: vec![FsCount { parts: vec![("0123456789".into(), 158)], checks: 158, members: 1, ..Default::default() }], ..drive("Example SSD", "no warnings, no errors, 3 % of its rated life used") }];
+    settle(&mut d, &[("0123456789".to_string(), Remembered { base: 158, checked: true, seen: 158 })].into());
+    let t = build(&ReportInput { drives: d.to_vec(), ..full_input() }, &ctx());
+    assert!(t.contains("- Example SSD (NVMe): healthy, wear 3%, temperature 42 °C\n  the drive itself reports nothing wrong, 3 % of its rated life used\n  This drive's file system has found damaged data 158 times since its counter started."), "{t}");
+    assert!(!t.contains("no errors"), "{t}");
+    // Two file systems on it: the page says which by its folder, the report that leaves this PC does not.
+    let on = |key: &str, mount: &str| FsCount { parts: vec![(key.into(), 7)], checks: 7, members: 1, mount: Some(mount.into()), ..Default::default() };
+    let mut d = [DriveHealth { files: vec![on("0123456789", "/mnt/private-folder"), on("1234567890", "/")], ..drive("Example SSD", "no warnings, no errors") }];
+    settle(&mut d, &Default::default());
+    assert!(d[0].files[0].line.contains(" in /mnt/private-folder has found"), "{}", d[0].files[0].line);
+    let t = build(&ReportInput { drives: d.to_vec(), ..full_input() }, &ctx());
+    assert_eq!(t.matches("  This drive's file system has found damaged data 7 times since its counter started.\n").count(), 2, "{t}");
+    assert!(!t.contains("private-folder"), "{t}");
 }
 
 #[test]
@@ -83,7 +101,7 @@ fn a_full_report_has_every_section_in_plain_words() {
         "Memory: 30.5 GB in all",
         "Swap:",
         "- Example SSD (NVMe): healthy, wear 3%, temperature 42 °C",
-        "Main drive space: 600.0 GB free of 1.0 TB",
+        "Main drive space: 512 GB free of 931 GB",
         "Now: processor 54 °C; Example Card 39 °C; Example SSD 42 °C",
         "The week's peaks: processor 81 °C; graphics card 70 °C; hottest drive 55 °C",
         "Start-up took about 18 seconds. The slowest item was example-sync.service, about 6 seconds.",
@@ -92,7 +110,7 @@ fn a_full_report_has_every_section_in_plain_words() {
         "Recent crashes: 1 program.",
         "- SIGSEGV in example-app",
         "Hottest moment: 81 °C on the processor, on 2026-12-08.",
-        "Free space on the main drive: 68.0 GB less than at the start of the week.",
+        "Free space on the main drive: 63.3 GB less than at the start of the week.",
         "Alerts: 4.",
         "The PC was on for about 96 hours.",
     ] {
@@ -388,5 +406,28 @@ fn the_new_scrub_rules_reach_the_report() {
     let t = build(&i, &ctx());
     for bad in ["ABCD1234", "u:pw", "001122334455"] {
         assert!(!t.contains(bad), "{bad} left in\n{t}");
+    }
+}
+
+#[test]
+fn the_report_never_says_no_updates_wait_when_a_kind_was_not_looked_at() {
+    use crate::updates::{Kind, KindView, State};
+    let said = |u: crate::updates::View| build(&ReportInput { updates: Some(u), ..full_input() }, &ctx());
+    let kinds = vec![KindView { kind: Kind::Repo, at: Some(NOW - 3600), state: State::Fresh }, KindView { kind: Kind::Community, at: None, state: State::Never }, KindView { kind: Kind::Flatpak, at: None, state: State::Failed }];
+    let text = said(crate::updates::View { kinds, ..view_with(0) });
+    assert!(text.contains("No updates were found in what was checked"), "{text}");
+    assert!(text.contains("Not checked: community packages, Flatpak apps."), "{text}");
+    let parts = said(crate::updates::View { shared_parts: 2, ..view_with(0) });
+    assert!(parts.contains("2 updates waiting") && parts.contains("Shared parts for apps: 2"), "{parts}");
+}
+
+#[test]
+fn the_report_lists_what_answered_even_when_the_system_check_never_did() {
+    use crate::updates::{Kind, KindView, State};
+    let kinds = vec![KindView { kind: Kind::Repo, at: None, state: State::Failed }, KindView { kind: Kind::Flatpak, at: Some(NOW - 60), state: State::Fresh }];
+    let v = crate::updates::View { checked_at: None, error: Some("the tool is not installed".into()), updates: vec![crate::updates::Update { name: "Paint".into(), old: String::new(), new: "2.0".into(), kind: Kind::Flatpak }], held: vec!["mesa".into()], kinds, ..view_with(0) };
+    let text = build(&ReportInput { updates: Some(v), ..full_input() }, &ctx());
+    for want in ["1 update waiting", "- Paint 2.0 (Flatpak app)", "System packages could not be checked: the tool is not installed.", "Held back in pacman's settings, so not checked: mesa."] {
+        assert!(text.contains(want), "{want}: {text}");
     }
 }
