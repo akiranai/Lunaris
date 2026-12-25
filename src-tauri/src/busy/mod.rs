@@ -11,10 +11,10 @@ pub use gpu::{GpuProcs, NvmlProcs};
 pub use io::{IoSnap, IoStat};
 pub use windows::{HyprWindows, WindowSource};
 
-use crate::procs::{self, By, ProcSnapshot, ProgramUse};
+use crate::procs::{self, By, Names, ProcSnapshot, ProgramUse};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How many programs one listing carries (the busiest first, as `procs::top` orders them).
@@ -45,7 +45,7 @@ pub struct Busy {
     windows_cache: Mutex<Option<(Instant, Option<HashSet<u32>>)>>,
     gpu: Mutex<Box<dyn GpuProcs>>,
     prev: Mutex<Option<Prev>>,
-    cache: Mutex<procs::ProcCache>,
+    names: Arc<Names>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -62,12 +62,18 @@ impl Busy {
             windows_cache: Mutex::new(None),
             gpu: Mutex::new(gpu),
             prev: Mutex::new(None),
-            cache: Mutex::new(procs::ProcCache::default()),
+            names: Arc::default(),
         }
     }
 
+    /// The names every list of the app shares.
+    pub fn with_names(mut self, names: Arc<Names>) -> Busy {
+        self.names = names;
+        self
+    }
+
     /// One listing, labelled with fresh tokens. Run on a worker, never on the sampler thread.
-    /// No lock is held while /proc, the graphics library or hyprctl is read.
+    /// No lock of this page is held while /proc, the graphics library or hyprctl is read.
     pub fn list(&self, root: &Path, my_uid: u32) -> Vec<ProgramUse> {
         self.list_as(root, std::process::id(), my_uid)
     }
@@ -75,17 +81,11 @@ impl Busy {
     fn list_as(&self, root: &Path, self_pid: u32, my_uid: u32) -> Vec<ProgramUse> {
         let timing = std::env::var_os("LUNARIS_BUSY_TIMING").is_some();
         let t0 = Instant::now();
-        let take = || {
-            // The slow facts are kept in a cache taken out of its lock for the walk, so nothing is held while /proc is read.
-            let mut c = std::mem::take(&mut *lock(&self.cache));
-            let s = procs::snapshot_cached(root, procs::page_size(), self_pid, &mut c);
-            *lock(&self.cache) = c;
-            s
-        };
+        let take = || self.names.snapshot_as(root, procs::page_size(), self_pid);
         let prev = lock(&self.prev).take().filter(|p| p.at.elapsed() < Duration::from_secs(10));
         let prev = prev.unwrap_or_else(|| {
             let snap = take();
-            let io = io::read_all(root, &procs::top(&snap, &snap, By::Busy, my_uid, LIMIT));
+            let io = io::read_all(root, &self.names.top(&snap, &snap, By::Busy, my_uid, LIMIT));
             let at = Instant::now();
             std::thread::sleep(FIRST_GAP);
             Prev { at, snap, io }
@@ -93,7 +93,7 @@ impl Busy {
         let now_snap = take();
         let t_snap = t0.elapsed();
         // Only the rows that will be shown get the rest of the work.
-        let mut rows = procs::top(&prev.snap, &now_snap, By::Busy, my_uid, LIMIT);
+        let mut rows = self.names.top(&prev.snap, &now_snap, By::Busy, my_uid, LIMIT);
         let now_io = io::read_all(root, &rows);
         let at = Instant::now();
         let gpu = lock(&self.gpu).read();
@@ -103,7 +103,7 @@ impl Busy {
         procs::label(&mut rows);
         *lock(&self.prev) = Some(Prev { at, snap: now_snap, io: now_io });
         if timing {
-            eprintln!("busy tick: {:?} in all, {:?} reading /proc, {} slow reads so far", t0.elapsed(), t_snap, lock(&self.cache).slow_reads);
+            eprintln!("busy tick: {:?} in all, {:?} reading /proc, {} slow reads so far", t0.elapsed(), t_snap, self.names.slow_reads());
         }
         rows
     }
@@ -148,7 +148,7 @@ pub fn mark_known(rows: &mut [ProgramUse], known: &HashSet<String>, windowed: &m
     let cut = |n: &str| n.chars().take(15).collect::<String>();
     for r in rows {
         let name = r.exe.to_lowercase();
-        r.known_app = known.contains(&name) || known.iter().any(|k| cut(k) == name) || windowed.contains(&name);
+        r.known_app |= known.contains(&name) || known.iter().any(|k| cut(k) == name) || windowed.contains(&name);
     }
 }
 

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { visibleRows, rowView, unmountConfirm, outcomeView, listSignature, WAITING } from '../js/lib/mounting-model.js';
+import { visibleRows, rowView, unmountConfirm, outcomeView, listSignature, WAITING, windowsFormat } from '../js/lib/mounting-model.js';
 
 const row = (kind, extra = {}) => ({ id: 'a1b2c3d4e5', title: 'Games', drive: 'Samsung SSD 850', size_bytes: 1000204886016, kind, mount_point: null, note: '', ...extra });
 
@@ -62,4 +62,12 @@ test('the list is read again only when the drives changed', () => {
   assert.equal(a, listSignature([{ device: '/dev/sda1', mount: '/' }], [{ device: 'sdb' }]));
   assert.notEqual(a, listSignature([{ device: '/dev/sda1', mount: '/' }, { device: '/dev/sdb1', mount: '/run/media/x/S' }], []));
   assert.equal(listSignature(), '');
+});
+
+test('only a mounted drive in a Windows format is named, never the small part the PC starts from', () => {
+  const d = (mount, fs) => ({ mount, fs });
+  assert.equal(windowsFormat([d('/', 'btrfs'), d('/boot', 'vfat'), d('/boot/efi', 'vfat'), d('/efi', 'vfat')]), '');
+  assert.equal(windowsFormat([d('/', 'btrfs'), d('/mnt/old', 'ntfs3')]), '/mnt/old is in a Windows format.');
+  assert.equal(windowsFormat([d('/mnt/a', 'ntfs'), d('/mnt/b', 'exfat'), d('/mnt/c', 'vfat')]), '/mnt/a, /mnt/b and /mnt/c are in a Windows format.');
+  assert.equal(windowsFormat(), '');
 });

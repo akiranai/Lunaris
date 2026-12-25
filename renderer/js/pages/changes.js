@@ -1,11 +1,13 @@
-// What changed: a vertical, day-grouped list of what happened to this PC in the last 30 days. Filter chips per
+// History, "What changed": a vertical, day-grouped list of what happened to this PC in the last 30 days. Filter chips per
 // kind (kept for the session), "Something feels off since..." (a date and time, or a day heading) narrows it to
 // the three days before with one line per kind. A click on an event opens the page it is about. Event texts are
 // built in the backend from names of programs, packages and units, and still go in with textContent only.
-// The list is asked for once when the page opens and every five minutes while it is on screen; each day shows
+// The list is asked for once when the tab opens and every five minutes while it is on screen; each day shows
 // at most 12 rows until "Show all", so thirty busy days stay light.
 import { call } from '../api.js';
 import { everyWhileShown } from '../lib/visibility.js';
+import { tabHidden, placeName } from '../lib/tabs.js';
+import { keepRows, setText } from '../lib/keeprows.js';
 import {
   KINDS, DAY, LOADING, EMPTY, FAILED, NOTE, kindInfo, cleanKept, isOn, toggleKind, counts, visible, groupByDay, targetHash, feelsOff,
   parseLocalInput, toLocalInput, endOfDay, coverageText, clock,
@@ -33,8 +35,6 @@ export async function mount(el) {
   unmount();
   KEEP.kept = cleanKept(KEEP.kept);
   const root = h('div', 'chg');
-  const head = h('div', 'chg-head');
-  head.append(h('h1', null, 'What changed'));
   const spans = h('div', 'chip-row chg-spans');
   const note = h('p', 'muted chg-note', NOTE);
   const chips = h('div', 'chip-row chg-chips');
@@ -43,15 +43,23 @@ export async function mount(el) {
   feelPanel.hidden = true;
   const cover = h('p', 'muted chg-cover');
   cover.hidden = true;
+  const state = h('p', 'panel chg-state');
   const body = h('div', 'chg-body');
-  root.append(head, note, spans, chips, feel, feelPanel, cover, body);
+  // How far back the list knows things stands above it: "Something feels off since" is only as good as that.
+  // Where it comes from stands below.
+  root.append(spans, chips, feel, feelPanel, cover, state, body, note);
   el.append(root);
-  const me = (S = { alive: true, root, spans, chips, feel, feelPanel, cover, body, events: null, since: 0, failed: false, bodyKey: '', chipsKey: '', panelKey: '', coverKey: '', input: null });
+  const me = (S = { alive: true, at: 0, root, spans, chips, feel, feelPanel, cover, state, body, events: null, since: 0, failed: false, chipsKey: '', panelKey: '', coverKey: '', input: null });
   buildFeel(me);
   buildSpans(me);
   draw(me);
-  me.timer = everyWhileShown(() => load(me), REFRESH_MS);
+  me.timer = everyWhileShown(() => { if (!tabHidden(root)) load(me); }, REFRESH_MS);
   await load(me);
+}
+
+/** Back on this tab: read again only when a refresh was left out meanwhile. */
+export function shown() {
+  if (S && Date.now() - S.at > REFRESH_MS) load(S);
 }
 
 async function load(me) {
@@ -63,6 +71,7 @@ async function load(me) {
   }
   if (S !== me) return;
   if (t && Array.isArray(t.events)) {
+    me.at = Date.now();
     me.events = t.events;
     me.since = t.noting_since || 0;
     me.failed = false;
@@ -118,14 +127,17 @@ function draw(me) {
   const ck = JSON.stringify([KEEP.kept, KEEP.days, KINDS.map((k) => c.get(k.id) ?? 0)]);
   if (ck !== me.chipsKey) {
     me.chipsKey = ck;
+    const held = me.chips.contains(document.activeElement) ? document.activeElement.dataset.kind : null;
     me.chips.replaceChildren(...KINDS.map((k) => {
       const n = c.get(k.id) ?? 0;
       const b = h('button', `pick chg-kind${isOn(KEEP.kept, k.id) ? ' on' : ''}`, n ? `${k.label} ${n}` : k.label);
       b.type = 'button';
+      b.dataset.kind = k.id;
       b.setAttribute('aria-pressed', String(isOn(KEEP.kept, k.id)));
       b.addEventListener('click', () => { KEEP.kept = toggleKind(KEEP.kept, k.id); draw(me); });
       return b;
     }));
+    if (held) me.chips.querySelector(`[data-kind="${held}"]`)?.focus();
   }
   // "feels off" panel
   const range = KEEP.pick == null ? null : feelsOff(all, KEEP.pick);
@@ -157,55 +169,63 @@ function draw(me) {
   if (cov !== me.coverKey) { me.coverKey = cov; me.cover.textContent = cov; me.cover.hidden = !cov; }
   // the list
   const shown = visible(all, KEEP.kept, KEEP.pick != null ? { from: KEEP.pick - 3 * DAY, to: KEEP.pick } : { from: fromS, to: now });
-  const bk = JSON.stringify([me.events == null, me.failed, KEEP.pick != null, [...KEEP.open], shown.map((e) => [e.t, e.kind, e.title])]);
-  if (bk === me.bodyKey) return;
-  me.bodyKey = bk;
   drawBody(me, shown, now);
 }
 
 function drawBody(me, shown, now) {
-  const body = me.body;
-  if (me.events == null) {
-    body.replaceChildren(h('p', 'panel chg-state', me.failed ? FAILED : LOADING));
-    return;
-  }
-  if (!shown.length) {
-    body.replaceChildren(h('p', 'panel chg-state', EMPTY));
-    return;
-  }
-  const days = groupByDay(shown, now, KEEP.open);
-  const frag = document.createDocumentFragment();
-  for (const d of days) {
-    const sec = h('section', 'chg-day');
-    const head = h('button', 'chg-day-head');
-    head.type = 'button';
-    head.title = 'Something feels off since this day: show the 3 days before it';
-    head.append(h('span', 'chg-day-name', d.label), h('span', 'muted chg-day-n', `${d.total} ${d.total === 1 ? 'change' : 'changes'}`));
-    head.addEventListener('click', () => {
-      KEEP.pick = endOfDay(d.day);
-      if (me.input) me.input.value = toLocalInput(KEEP.pick);
-      draw(me);
-    });
-    sec.append(head);
-    const list = h('div', 'chg-rows');
-    for (const e of d.rows) list.append(row(e));
-    if (d.more > 0) {
-      const more = h('button', 'btn chg-more', `Show all ${d.total} (${d.more} more)`);
+  const words = me.events == null ? (me.failed ? FAILED : LOADING) : shown.length ? '' : EMPTY;
+  me.state.hidden = !words;
+  setText(me.state, words);
+  // A day is the same day when something new is in it: only its heading and the new rows are drawn.
+  keepRows(me.body, groupByDay(shown, now, KEEP.open).map((d) => [String(d.day), () => daySection(me, d), (sec) => fillDay(me, sec, d)]));
+}
+
+function daySection(me, d) {
+  const sec = h('section', 'chg-day');
+  const head = h('button', 'chg-day-head');
+  head.type = 'button';
+  head.title = 'Something feels off since this day: show the 3 days before it';
+  head.append(h('span', 'chg-day-name'), h('span', 'muted chg-day-n'));
+  head.addEventListener('click', () => {
+    KEEP.pick = endOfDay(d.day);
+    if (me.input) me.input.value = toLocalInput(KEEP.pick);
+    draw(me);
+  });
+  sec.append(head, h('div', 'chg-rows'));
+  fillDay(me, sec, d);
+  return sec;
+}
+
+/** The heading and the rows of a day as they are now. */
+function fillDay(me, sec, d) {
+  const [head, list] = sec.children;
+  setText(head.firstChild, d.label);
+  setText(head.lastChild, `${d.total} ${d.total === 1 ? 'change' : 'changes'}`);
+  // What happened does not change afterwards, so an entry's words are what it is known by.
+  const rows = d.rows.map((e) => [JSON.stringify(e), () => row(e)]);
+  if (d.more > 0) {
+    const words = `Show all ${d.total} (${d.more} more)`;
+    rows.push(['more', () => {
+      const more = h('button', 'btn chg-more', words);
       more.type = 'button';
-      more.addEventListener('click', () => { KEEP.open.add(d.day); draw(me); });
-      list.append(more);
-    }
-    sec.append(list);
-    frag.append(sec);
+      more.addEventListener('click', () => {
+        const at = list.children.length - 1;
+        KEEP.open.add(d.day);
+        draw(me);
+        list.children[at]?.focus(); // the button is gone: the keyboard goes on at the first row it showed
+      });
+      return more;
+    }, (b) => setText(b, words)]);
   }
-  body.replaceChildren(frag);
+  keepRows(list, rows);
 }
 
 function row(e) {
   const k = kindInfo(e.kind);
   const b = h('button', 'chg-row');
   b.type = 'button';
-  b.setAttribute('aria-label', `${clock(e.t)} ${k.label}: ${e.title}. Open ${e.page}.`);
+  // The page by the name the sidebar gives it, not by its code.
+  b.setAttribute('aria-label', `${clock(e.t)} ${k.label}: ${e.title}. Open ${placeName(targetHash(e))}.`);
   const text = h('span', 'chg-text');
   text.append(h('span', 'chg-title', e.title));
   if (e.detail) text.append(h('span', 'muted chg-detail', e.detail));

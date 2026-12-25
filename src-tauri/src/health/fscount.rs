@@ -9,6 +9,10 @@ use super::{DriveHealth, Verdict};
 use crate::alerts::{AlertEvent, Kind, Level as AlertLevel};
 use crate::convert::reformat::shell_quote;
 use crate::diagnose::facts::{mapper_source, unescape_mount};
+use crate::scrub::{
+    book::{Counts, News},
+    Brief, Pending,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -46,6 +50,9 @@ pub struct FsCount {
     pub checks: u64,
     /// Btrfs: reading or writing itself failed.
     pub io: u64,
+    /// How many of `checks` were damaged data; the others found old data where newer was expected.
+    #[serde(skip)]
+    pub corrupt: u64,
     /// ext4: errors the file system noted since it was last checked.
     pub noted: u64,
     /// How many drives the volume uses.
@@ -55,6 +62,9 @@ pub struct FsCount {
     #[serde(skip)]
     pub mount: Option<String>,
     pub level: Level,
+    /// It rose while a check runs, or since one that was not looked at yet: whether that is news is not known.
+    #[serde(skip)]
+    pub waits: bool,
     /// It rose, and there was something before that: "again" is true.
     #[serde(skip)]
     pub again: bool,
@@ -62,13 +72,38 @@ pub struct FsCount {
     pub line: String,
     /// What that means now; empty while nothing was counted.
     pub note: String,
-    /// The check to copy into a terminal; it only reads. Never run by Lunaris.
+    /// The check to copy into a terminal; it only reads. Never run by Lunaris. Empty where the Drives page has a button.
     pub command: Option<String>,
+    /// What the checks of its files are remembered under, and what the last one said (see `scrub`). Btrfs only.
+    #[serde(skip)]
+    pub volume: Option<String>,
+    #[serde(skip)]
+    pub check: Option<Brief>,
 }
 
 impl FsCount {
     pub fn total(&self) -> u64 {
         self.parts.iter().map(|(_, t)| *t).sum()
+    }
+
+    /// Its counters by what they count (Btrfs).
+    pub fn counts(&self) -> Counts {
+        [self.corrupt, self.checks.saturating_sub(self.corrupt), self.io]
+    }
+
+    /// A check that moves the counters just now, or did and was not looked at yet, when that explains what they rose by.
+    fn pending(&self) -> Option<Pending> {
+        let [_, old, io] = self.counts();
+        self.check.as_ref()?.pending.filter(|p| p.others.is_some_and(|n| old.saturating_add(io) <= n))
+    }
+
+    /// Something was counted, or a check left damage behind: the kernels from 6.4 to 6.15 do not count what a check finds.
+    pub fn hurt(&self) -> bool {
+        self.total() > 0 || self.places() > 0
+    }
+
+    fn places(&self) -> usize {
+        self.check.as_ref().map_or(0, |c| c.places)
     }
 }
 
@@ -88,12 +123,17 @@ impl Places {
     }
 }
 
+/// What the counters of these file systems say, by `FsCount::volume`.
+pub(crate) fn counts_of<'a>(files: impl Iterator<Item = &'a FsCount>) -> BTreeMap<String, Counts> {
+    files.filter_map(|f| Some((f.volume.clone()?, f.counts()))).collect()
+}
+
 fn plain_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && !s.starts_with('.') && !s.contains(['/', '\0'])
 }
 
 /// The names in a folder, sorted; empty when it cannot be read.
-fn names(dir: &Path) -> Vec<String> {
+pub(crate) fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir).map(|d| d.flatten().filter_map(|e| e.file_name().into_string().ok()).collect()).unwrap_or_default();
     v.sort();
     v
@@ -123,34 +163,62 @@ pub fn real_disks(block: &Path, name: &str) -> Vec<String> {
     out
 }
 
-/// The five numbers of a Btrfs `error_stats` file as (failed checks, failed reads and writes); `None` when it does not
-/// hold them all.
-fn btrfs_stats(text: &str) -> Option<(u64, u64)> {
+/// The five numbers of a Btrfs `error_stats` file as damaged data, old data, and failed reads, writes and flushes;
+/// `None` when it does not hold them all.
+pub(crate) fn btrfs_stats(text: &str) -> Option<Counts> {
     let get = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse::<u64>().ok());
-    let checks = get("corruption_errs")?.saturating_add(get("generation_errs")?);
-    Some((checks, get("write_errs")?.saturating_add(get("read_errs")?).saturating_add(get("flush_errs")?)))
+    Some([get("corruption_errs")?, get("generation_errs")?, get("write_errs")?.saturating_add(get("read_errs")?).saturating_add(get("flush_errs")?)])
 }
 
-/// The shortest place where one of these devices is mounted as `fs`.
-fn mounted_at(p: &Places, devices: &[String], fs: &str, mountinfo: &str) -> Option<String> {
+pub(crate) fn add(a: Counts, b: Counts) -> Counts {
+    [0, 1, 2].map(|i| a[i].saturating_add(b[i]))
+}
+
+/// One place where a file system is mounted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MountPoint {
+    pub at: String,
+    /// The folder inside the file system that shows there.
+    pub root: String,
+    /// Its own options and those of the file system.
+    pub options: String,
+}
+
+/// Every place where one of these devices is mounted as `fs`.
+pub(crate) fn mounts_of(p: &Places, devices: &[String], fs: &str, mountinfo: &str) -> Vec<MountPoint> {
     let wanted: Vec<String> = devices.iter().flat_map(|d| std::iter::once(format!("/dev/{d}")).chain(mapper_source(&p.block, d))).collect();
     let point = |line: &str| {
         let (left, right) = line.split_once(" - ")?;
         let mut r = right.split_whitespace();
-        (r.next()? == fs && r.next().is_some_and(|s| wanted.iter().any(|w| w == s))).then(|| left.split_whitespace().nth(4).map(unescape_mount))?
+        if r.next()? != fs || !r.next().is_some_and(|s| wanted.iter().any(|w| w == s)) {
+            return None;
+        }
+        let mut l = left.split_whitespace().skip(3);
+        let (root, at, own) = (unescape_mount(l.next()?), unescape_mount(l.next()?), l.next().unwrap_or(""));
+        Some(MountPoint { at, root, options: format!("{own},{}", r.next().unwrap_or("")) })
     };
-    mountinfo.lines().filter_map(point).filter(|m| m.starts_with('/') && !m.contains(char::is_control)).min_by_key(|m| (m.len(), m.clone()))
+    mountinfo.lines().filter_map(point).filter(|m| m.at.starts_with('/') && !m.at.contains(char::is_control)).collect()
+}
+
+/// The shortest place where one of these devices is mounted as `fs`.
+fn mounted_at(p: &Places, devices: &[String], fs: &str, mountinfo: &str) -> Option<String> {
+    mounts_of(p, devices, fs, mountinfo).into_iter().map(|m| m.at).min_by_key(|m| (m.len(), m.clone()))
 }
 
 fn quoted(path: &str) -> String {
     if path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)) { path.to_string() } else { shell_quote(path) }
 }
 
+/// A Btrfs file system's own key: what its checks are remembered under (see `scrub`).
+pub(crate) fn volume_key(uuid: &str, salt: &str) -> String {
+    key(&format!("btrfs:{uuid}"), salt)
+}
+
 fn key(basis: &str, salt: &str) -> String {
     super::udisks::short_id(basis, "", &format!("fscount:{salt}"))
 }
 
-fn disks_of(p: &Places, devices: &[String]) -> Vec<String> {
+pub(crate) fn disks_of(p: &Places, devices: &[String]) -> Vec<String> {
     let mut v: Vec<String> = devices.iter().flat_map(|d| real_disks(&p.block, d)).collect();
     v.sort();
     v.dedup();
@@ -166,9 +234,11 @@ pub fn read(p: &Places, salt: &str) -> Vec<FsCount> {
         let dir = p.btrfs.join(&uuid);
         let devices = names(&dir.join("devices"));
         let disks = disks_of(p, &devices);
-        let mut c = FsCount { members: disks.len(), disks, ..Default::default() };
+        let mut c = FsCount { members: disks.len(), disks, volume: Some(volume_key(&uuid, salt)), ..Default::default() };
         for id in names(&dir.join("devinfo")) {
-            let Some((checks, io)) = std::fs::read_to_string(dir.join("devinfo").join(&id).join("error_stats")).ok().and_then(|t| btrfs_stats(&t)) else { continue };
+            let Some([corrupt, old, io]) = std::fs::read_to_string(dir.join("devinfo").join(&id).join("error_stats")).ok().and_then(|t| btrfs_stats(&t)) else { continue };
+            let checks = corrupt.saturating_add(old);
+            c.corrupt = c.corrupt.saturating_add(corrupt);
             c.checks = c.checks.saturating_add(checks);
             c.io = c.io.saturating_add(io);
             c.parts.push((key(&format!("btrfs:{uuid}:{id}"), salt), checks.saturating_add(io)));
@@ -245,10 +315,23 @@ const CABLE: &str = "A loose cable, a drive unplugged while in use or a failing 
 impl FsCount {
     fn say(&mut self, remembered: &BTreeMap<String, Remembered>, several: bool) {
         let total = self.total();
+        let can = self.check.as_ref().is_some_and(|c| c.can);
+        if can {
+            self.command = None;
+        }
         if total == 0 {
+            if self.hurt() {
+                self.level = Level::Watch;
+                self.line = self.found_by_check(&self.whose("")).unwrap_or_default();
+                self.note = "This stays until a check finds nothing damaged.".into();
+            }
             return;
         }
-        let levels: Vec<(Level, u64)> = self.parts.iter().map(|(k, t)| level_of(*t, remembered.get(k))).collect();
+        // While a check runs, and until what it found was looked at, the drive stands as it stood at the last look.
+        let pending = self.pending();
+        let stands = |t: u64, r: Option<&Remembered>| r.filter(|r| pending.is_some() && t > r.seen && r.seen >= r.base).map_or(t, |r| r.seen);
+        let levels: Vec<(Level, u64)> = self.parts.iter().map(|(k, t)| level_of(stands(*t, remembered.get(k)), remembered.get(k))).collect();
+        self.waits = self.parts.iter().any(|(k, t)| stands(*t, remembered.get(k)) != *t);
         self.level = levels.iter().map(|l| l.0).max().unwrap_or_default();
         let grown: u64 = levels.iter().map(|l| l.1).sum();
         self.again = self.level == Level::Risen && grown < total;
@@ -258,18 +341,23 @@ impl FsCount {
 
         let stays = if self.noted > 0 { "The count does not go down until the file system is checked and repaired" } else { "The count never goes down by itself" };
         let mut note: Vec<String> = Vec::new();
+        if let Some(p) = pending {
+            note.push(if p.over { "A check of its files has just ended. Lunaris looks at what it found within minutes." } else { "A check of its files is under way. Lunaris will tell you what it finds." }.into());
+        }
         match self.level {
+            Level::Quiet if self.waits => note.push(format!("{stays}.")),
             Level::Quiet => note.push(format!("{stays}. You checked this drive at this count; Lunaris speaks up again if it rises.")),
             Level::Watch => {
                 note.push(format!("{stays}, so this can be from long ago."));
                 if self.checks > 0 {
-                    note.push("A check of the whole drive tells whether there are still damaged files.".into());
+                    note.push(self.found_by_check("").unwrap_or_else(|| "A check of the whole drive tells whether there are still damaged files.".into()));
                 }
             }
             Level::Risen => {
                 note.push(format!("It went up by {grown} since {}.", if checked { "you last checked this drive" } else { "Lunaris first saw it" }));
                 if self.checks > 0 {
                     note.push("Damaged spots were met again, or new ones appeared; a check tells which.".into());
+                    note.extend(self.found_by_check(""));
                 }
                 note.push(format!("{stays}."));
             }
@@ -285,14 +373,32 @@ impl FsCount {
         self.note = note.join(" ");
     }
 
+    /// What the last check that says something about the damage came to. `on`: what it was a check of, when that is not
+    /// clear from the sentence before.
+    fn found_by_check(&self, on: &str) -> Option<String> {
+        let c = self.check.as_ref()?;
+        let on = if on.is_empty() { String::new() } else { format!(" of {}{}", on[..1].to_lowercase(), &on[1..]) };
+        if c.clean {
+            return Some(format!("The check{on} on {} found nothing damaged.", c.day));
+        }
+        (c.places > 0).then(|| format!("The check{on} on {} found damage in {}{} place{}.", c.day, if c.more { "at least " } else { "" }, c.places, if c.places == 1 { "" } else { "s" }))
+    }
+
+    fn whose(&self, place: &str) -> String {
+        if self.members > 1 { format!("The file system{place} on the group of {} drives this one belongs to", self.members) } else { format!("This drive's file system{place}") }
+    }
+
     /// The sentence without the folder it is mounted at: for what leaves this PC.
     pub fn plain_line(&self) -> String {
+        if self.total() == 0 {
+            return self.line.clone();
+        }
         self.line_with("")
     }
 
     fn line_with(&self, place: &str) -> String {
         let total = self.total();
-        let whose = if self.members > 1 { format!("The file system{place} on the group of {} drives this one belongs to", self.members) } else { format!("This drive's file system{place}") };
+        let whose = self.whose(place);
         let mut line = match (self.checks, self.io) {
             (0, 0) => format!("{whose} has counted {total} error{} since it was last checked.", if total == 1 { "" } else { "s" }),
             (0, io) => format!("{whose} has failed to read or write {} since its counter started.", times(io)),
@@ -308,8 +414,8 @@ impl FsCount {
     /// "its file system has found damaged data", for the reason line of the drive; "again" when that has happened before.
     fn trouble(&self) -> String {
         let what = match (self.checks, self.io) {
-            (0, 0) => "counted errors",
-            (0, _) => "failed to read or write",
+            (0, 0) if self.total() > 0 => "counted errors",
+            (0, 1..) => "failed to read or write",
             (_, 0) => "found damaged data",
             // Only the sum is remembered, so it is not known which of the two rose.
             _ => return format!("its file system has found damaged data and failed to read or write{}", if self.again { ", and the count has gone up" } else { "" }),
@@ -327,11 +433,14 @@ impl FsCount {
 /// can make it worse, never better, and a drive with anything counted never reads "no errors".
 pub fn settle(drives: &mut [DriveHealth], remembered: &BTreeMap<String, Remembered>) {
     for d in drives {
-        let several = d.files.iter().filter(|f| f.total() > 0).count() > 1;
+        let several = d.files.iter().filter(|f| f.hurt()).count() > 1;
         d.files.iter_mut().for_each(|f| f.say(remembered, several));
-        let Some(worst) = d.files.iter().filter(|f| f.total() > 0).max_by_key(|f| (f.level, f.total())) else { continue };
+        let Some(worst) = d.files.iter().filter(|f| f.hurt()).max_by_key(|f| (f.level, f.total())) else { continue };
         let (own, reason) = (d.verdict, d.reason.clone());
         let mut says = reason.replacen("no warnings, no errors", "the drive itself reports nothing wrong", 1);
+        if d.files.iter().any(|f| f.waits) {
+            says = format!("a check of its files is {}; {says}", if d.files.iter().any(|f| f.waits && f.check.as_ref().is_some_and(|c| c.pending.is_some_and(|p| !p.over))) { "under way" } else { "just over" });
+        }
         let from_files = match worst.level {
             Level::Quiet => None,
             Level::Watch => Some((Verdict::Watch, worst.trouble())),
@@ -353,33 +462,81 @@ pub fn settle(drives: &mut [DriveHealth], remembered: &BTreeMap<String, Remember
 /// none for a total seen for the first time. With `wait` (alerts are muted, or a game is open) a rise is given but not
 /// marked as told, so the next look gives it again. `true` when the saved map changed.
 pub fn observe(saved: &mut BTreeMap<String, Remembered>, drives: &[DriveHealth], wait: bool) -> (Vec<AlertEvent>, bool) {
+    let (out, changed, _) = observe_with(saved, drives, wait, &BTreeMap::new());
+    (out, changed)
+}
+
+/// The same with what the checks of the files found (by `FsCount::volume`): what a check adds to a counter by meeting
+/// damage again that the owner was told of is remembered without a word; a damaged place that is new is told, also when
+/// the counter does not move. The last list says for each of them whether it was told.
+pub fn observe_with(saved: &mut BTreeMap<String, Remembered>, drives: &[DriveHealth], wait: bool, news: &BTreeMap<String, News>) -> (Vec<AlertEvent>, bool, Vec<(String, bool)>) {
     let before = saved.clone();
     let mut done: Vec<&str> = Vec::new();
     let mut out = Vec::new();
+    let mut came = Vec::new();
     for (d, f) in drives.iter().flat_map(|d| d.files.iter().map(move |f| (d, f))) {
         let Some((first, _)) = f.parts.first() else { continue };
         if done.contains(&first.as_str()) {
             continue;
         }
         done.push(first);
-        let mut grown = 0;
+        let new = f.volume.as_ref().and_then(|v| news.get(v)).copied().unwrap_or_default();
+        let (mut grown, mut quiet) = (0, new.quiet);
         for (k, total) in &f.parts {
             let r = saved.entry(k.clone()).or_insert(Remembered { base: *total, checked: false, seen: *total });
             if *total < r.base || *total < r.seen {
                 *r = Remembered::default();
             }
-            grown += total.saturating_sub(r.seen);
+            let up = total.saturating_sub(r.seen);
+            let known = up.min(quiet);
+            quiet -= known;
+            (r.seen, r.base) = (r.seen + known, r.base + known);
+            grown += up - known;
             if !wait {
                 r.seen = *total;
             }
         }
-        if grown == 0 {
+        let tell = grown > 0 || new.places > 0 || new.own || new.odd;
+        came.extend(f.volume.clone().map(|v| (v, tell && !wait)));
+        if !tell {
             continue;
         }
-        let what = if f.checks > 0 { "Damaged spots were met again, or new ones appeared. A check tells which; it counts the damaged spots again too. Advice has the command." } else { "Back up what matters. The Drives page says more." };
-        out.push(AlertEvent { kind: Kind::Health, level: AlertLevel::Notice, subject: f.owner(&d.model), value: grown as f64, title: format!("{}: its file system counted {grown} more error{}", f.owner(&d.model), if grown == 1 { "" } else { "s" }), body: what.into() });
+        let places = format!("{} damaged place{}", new.places, if new.places == 1 { "" } else { "s" });
+        const OWN: &str = "found damage in the file system's own records";
+        let title = if grown > 0 {
+            format!("its file system counted {grown} more error{}", if grown == 1 { "" } else { "s" })
+        } else if new.places > 0 {
+            format!("a check found {places}")
+        } else if new.own {
+            format!("a check {OWN}")
+        } else {
+            "the system wrote a warning during a check".into()
+        };
+        let mut what: Vec<String> = Vec::new();
+        if new.places > 0 {
+            what.push(if grown > 0 { format!("A check of the files found {places}.") } else { "Some files there may be damaged.".into() });
+            if new.left == 0 {
+                what.push(if new.ours { "The system reports them as repaired." } else { "The system had a good copy to repair them from." }.into());
+            }
+        }
+        if new.own && (grown > 0 || new.places > 0) {
+            what.push(format!("A check {OWN}."));
+        }
+        if new.io || (f.checks == 0 && f.io > 0 && grown > 0) {
+            what.push("Reading or writing failed.".into());
+        }
+        if what.is_empty() && f.checks > 0 && grown > 0 {
+            what.push("Damaged spots were met again, or new ones appeared. A check tells which; the Drives page says how.".into());
+        } else {
+            if new.own || new.io || new.places == 0 {
+                what.push("Back up what matters.".into());
+            }
+            what.push("The Drives page says more.".into());
+        }
+        let what = what.join(" ");
+        out.push(AlertEvent { kind: Kind::Health, level: AlertLevel::Notice, subject: f.owner(&d.model), value: grown.max(new.places as u64) as f64, title: format!("{}: {title}", f.owner(&d.model)), body: what });
     }
-    (out, *saved != before)
+    (out, *saved != before, came)
 }
 
 /// What came of "I checked this drive".

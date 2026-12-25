@@ -65,7 +65,7 @@ fn failed_file_checks_give_a_card_with_one_command_until_the_drive_was_checked()
     assert!(c.text.contains("Example SSD a") && c.text.contains("158 times"), "{}", c.text);
     assert_eq!(c.copy.as_deref(), Some("sudo btrfs scrub start -Br /"));
     // What it does and what comes after, in words.
-    for want in ["only reads", "take a while", "uncorrectable", "Logs page names the files", "I checked this drive"] {
+    for want in ["only reads", "take a while", "uncorrectable", "the logs name the files", "I checked this drive"] {
         assert!(c.why.contains(want), "{want}: {}", c.why);
     }
     assert_eq!(c.covers, vec!["a".to_string()]);
@@ -146,7 +146,7 @@ fn logs_fire_on_over_50_repeats_or_a_failed_service() {
     assert!(log_errors(&Facts { log: Some(&l(50, vec![])), ..Default::default() }).is_none());
     let c = log_errors(&Facts { log: Some(&l(3, vec!["example.service"])), ..Default::default() }).unwrap();
     assert!(c.text.contains("example.service") && !c.text.contains("times"), "{}", c.text);
-    assert_eq!(c.page, "logs");
+    assert_eq!((c.page, c.page_arg.as_deref()), ("problems", Some("tab=logs")));
     assert!(log_errors(&Facts::default()).is_none());
 }
 
@@ -217,25 +217,26 @@ fn the_temperature_trend_needs_8_degrees_and_3_days() {
     assert!(temp_trend(&Facts::default()).is_none());
 }
 
-fn lv(id: &str) -> LockedView {
-    LockedView { id: id.into(), reason: "r".into() }
-}
-
 #[test]
 fn locked_sensors_fire_only_when_unlocking_can_help() {
-    let at = |ids: &[&str], board| {
-        let l: Vec<LockedView> = ids.iter().map(|i| lv(i)).collect();
-        sensors_locked(&Facts { locked: Some(&l), board_driver: board, ..Default::default() })
+    let at = |can: &[&str], cannot: &[&str]| {
+        let view = |id: &&str, can_unlock| LockedView { id: id.to_string(), reason: "r".into(), can_unlock };
+        let l: Vec<LockedView> = can.iter().map(|i| view(i, true)).chain(cannot.iter().map(|i| view(i, false))).collect();
+        sensors_locked(&Facts { locked: Some(&l), ..Default::default() })
     };
-    // Fans and voltages: only when the board's driver exists to be loaded.
-    let c = at(&["fans", "board_volts"], true).unwrap();
-    assert_eq!((c.page, c.page_arg.as_deref()), ("settings", Some("unlock")));
-    assert!(c.text.starts_with("Fan and voltage"));
-    assert!(at(&["fans", "board_volts"], false).is_none());
-    // Processor power has its copy-only line whatever the driver.
-    assert!(at(&["cpu_watts", "fans"], false).unwrap().text.contains("processor power"));
-    assert!(at(&["cpu_watts", "fans"], true).unwrap().text.starts_with("Fan, voltage and processor power"));
-    assert!(at(&[], true).is_none());
+    // Fans and voltages: only when a driver could show them.
+    let c = at(&["fans", "board_volts"], &[]).unwrap();
+    assert_eq!((c.page, c.page_arg.as_deref()), ("tools", Some("unlock")));
+    assert_eq!(c.text, "The fan and voltage readings are locked on this computer.");
+    assert!(c.why.contains("may show") && c.why.contains("password once"), "a try, not a promise: {}", c.why);
+    assert_eq!(at(&["fans"], &["board_volts"]).unwrap().text, "The fan readings are locked on this computer.");
+    assert!(at(&[], &["cpu_watts", "fans", "board_volts"]).is_none());
+    // Processor power has its copy-only line whatever the driver: no password, and it stays.
+    let c = at(&["cpu_watts"], &["fans"]).unwrap();
+    assert_eq!(c.text, "The processor power readings are locked on this computer.");
+    assert!(!c.why.contains("password") && c.why.contains("yourself"), "{}", c.why);
+    assert_eq!(at(&["cpu_watts", "fans", "board_volts"], &[]).unwrap().text, "The fan, voltage and processor power readings are locked on this computer.");
+    assert!(at(&[], &[]).is_none());
     assert!(sensors_locked(&Facts::default()).is_none());
 }
 
@@ -508,7 +509,7 @@ fn the_game_recap_is_numbers_and_judges_only_over_the_owners_level() {
     assert!(c.text.starts_with("Example Racer was played for 1 h 00 min.") && !c.text.contains("above"), "{}", c.text);
     let g = game_fact(false, Some(80.0));
     let c = game_recap(&Facts { game: Some(&g), ..Default::default() }).unwrap();
-    assert!(c.text.contains("The graphics card reached 86 °C, above your 80 °C heads-up level."), "{}", c.text);
+    assert!(c.text.contains("The graphics card reached 86 °C, above its alert level of 80 °C."), "{}", c.text);
     assert!(c.can_hide_for_good, "an ordinary kind");
 }
 
@@ -583,8 +584,8 @@ fn a_program_that_crashed_three_times_today_makes_a_card_and_two_do_not() {
     assert!(crash_loop(&Facts { crashes: Some(&two), ..Default::default() }).is_none());
     let three = vec![c("example"), c("other"), c("example"), c("example")];
     let card = crash_loop(&Facts { crashes: Some(&three), ..Default::default() }).unwrap();
-    assert_eq!((card.kind, card.page), ("crash_loop", "logs"));
-    assert!(card.text.starts_with("example has crashed 3 times today (SIGSEGV)"), "{}", card.text);
+    assert_eq!((card.kind, card.page, card.page_arg.as_deref()), ("crash_loop", "problems", Some("tab=logs")));
+    assert!(card.text.starts_with("example has crashed 3 times today. It used memory that was not its own."), "{}", card.text);
     let unknown = vec![c("a program"), c("a program"), c("a program")];
     assert!(crash_loop(&Facts { crashes: Some(&unknown), ..Default::default() }).is_none(), "a crash with no program name says nothing useful");
     assert!(crash_loop(&Facts::default()).is_none());
@@ -597,4 +598,66 @@ fn the_recap_links_to_the_key_the_games_page_knows_not_the_stored_one() {
     g.key = "steam:7".into();
     let c = game_recap(&Facts { game: Some(&g), ..Default::default() }).unwrap();
     assert_eq!(c.page_arg.as_deref(), Some("game=steam:7"));
+}
+
+// ---- Version 12: restart, settings files left by updates, firmware ----
+
+#[test]
+fn the_restart_card_is_stronger_when_something_may_already_not_work() {
+    use crate::updates::restart::Need;
+    assert!(restart_needed(&Facts::default()).is_none());
+    let mild = Need { parts: vec!["systemd"], kernel_gone: false, driver_differs: false };
+    let bad = Need { parts: vec!["the kernel"], kernel_gone: true, driver_differs: false };
+    let c = restart_needed(&Facts { restart: Some(&mild), ..Facts::default() }).unwrap();
+    assert_eq!((c.severity, c.hide_days, c.can_hide_for_good, c.page, c.page_arg.as_deref()), (1, 30, true, "apps", Some("updates")));
+    let c2 = restart_needed(&Facts { restart: Some(&bad), ..Facts::default() }).unwrap();
+    assert_eq!((c2.severity, c2.hide_days, c2.can_hide_for_good), (2, 1, false));
+    // Hidden while mild: the stronger case is told at once.
+    let mut hidden = super::super::hide::Hidden::default();
+    hidden.hide("restart_needed", false, 0, c.severity).unwrap();
+    assert!(super::super::cards(&Facts { restart: Some(&mild), ..Facts::default() }, &hidden, 60).is_empty());
+    assert_eq!(super::super::cards(&Facts { restart: Some(&bad), ..Facts::default() }, &hidden, 60).len(), 1);
+    assert_eq!(super::super::cards(&Facts { restart: Some(&mild), ..Facts::default() }, &hidden, 30 * 86_400).len(), 1);
+}
+
+#[test]
+fn the_settings_files_and_firmware_cards_need_their_facts() {
+    assert!(settings_files(&Facts::default()).is_none() && firmware_update(&Facts::default()).is_none());
+    assert_eq!(settings_files(&Facts { settings_files: Some(11), ..Facts::default() }).unwrap().text, "11 settings files are waiting after updates.");
+    assert!(settings_files(&Facts { settings_files: Some(2), ..Facts::default() }).unwrap().why.contains("or set yours aside"));
+    assert_eq!(settings_files(&Facts { settings_files: Some(1), ..Facts::default() }).unwrap().text, "1 settings file is waiting after updates.");
+    let one = ["Example SSD".to_string()];
+    let c = firmware_update(&Facts { firmware: Some(&one), ..Facts::default() }).unwrap();
+    assert_eq!((c.text.as_str(), c.hide_days), ("A firmware update is waiting for Example SSD.", 30));
+    let two = ["Example SSD".to_string(), "Example board".into()];
+    assert_eq!(firmware_update(&Facts { firmware: Some(&two), ..Facts::default() }).unwrap().text, "Firmware updates are waiting for Example SSD and 1 more.");
+    assert!(firmware_update(&Facts { firmware: Some(&[]), ..Facts::default() }).is_none());
+}
+
+#[test]
+fn the_reminder_to_check_the_files_says_when_the_last_one_was_and_leaves_damage_to_its_own_card() {
+    use crate::scrub::{Brief, Due};
+    let at = |last, d: &[DriveHealth]| files_check(&Facts { files_due: Some(&Due { id: "vol".into(), last }), verdicts: Some(d), ..Default::default() }, NOW);
+    let c = at(Some(NOW - 35 * DAY - 100), &[]).unwrap();
+    assert_eq!(c.text, "The files on your main drive were last checked for damage 35 days ago.");
+    assert_eq!((c.kind, c.page, c.button, c.hide_days, c.can_hide_for_good), ("files_check", "drives", "Open Drives", 30, true));
+    assert!(c.why.contains("asks for your password") && c.copy.is_none());
+    assert!(at(None, &[]).unwrap().text.contains("does not know when all the files on your main drive were last checked"));
+    assert!(files_check(&Facts::default(), NOW).is_none(), "nothing known, no card");
+    // Damage that was not looked into: that card leads. Another drive's damage, or one the owner has checked, does not hide this.
+    let vol = |mut d: DriveHealth, v: &str| {
+        d.files[0].volume = Some(v.into());
+        d
+    };
+    assert!(at(None, &[vol(counted("a", Verdict::Healthy, 158, None), "vol")]).is_none());
+    assert!(at(None, &[vol(counted("a", Verdict::Healthy, 158, None), "other")]).is_some());
+    assert!(at(None, &[vol(counted("a", Verdict::Healthy, 158, Some((158, true))), "vol")]).is_some());
+    // The damage card points at the button when there is one, and names no file.
+    let mut d = counted("a", Verdict::Healthy, 158, None);
+    d.files[0].command = None;
+    d.files[0].check = Some(Brief { can: true, ..Default::default() });
+    let why = |d: &DriveHealth| file_errors(&Facts { verdicts: Some(std::slice::from_ref(d)), ..Default::default() }).unwrap().why;
+    assert!(why(&d).contains("has a button that checks every file") && why(&d).contains("I checked this drive"), "{}", why(&d));
+    d.files[0].check = Some(Brief { can: true, places: 5, ..Default::default() });
+    assert!(why(&d).contains("names the damaged files"), "{}", why(&d));
 }

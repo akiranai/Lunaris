@@ -22,7 +22,7 @@ pub fn apps_checked(inv: &crate::apps::Inventory) -> Option<BTreeMap<String, Str
 /// The start-up entries and their state; `None` when the unit listing failed.
 pub fn startup_checked(paths: &crate::paths::Paths, runner: &dyn Runner) -> Option<BTreeMap<String, (String, bool)>> {
     let mut startup: BTreeMap<String, (String, bool)> = BTreeMap::new();
-    for u in crate::startup::units::user_units_checked(&paths.home, runner, &[])? {
+    for u in crate::startup::units::user_units_checked(paths, runner, &[])? {
         startup.insert(u.id, (u.label, u.enabled));
     }
     for e in crate::startup::autostart::list(&paths.autostart_dir, std::path::Path::new(crate::startup::SYSTEM_AUTOSTART)) {
@@ -38,11 +38,13 @@ pub fn observe(paths: &crate::paths::Paths, runner: &dyn Runner, apps: Option<&c
     };
     let startup = startup_checked(paths, runner);
     // `None` unless both scopes were read: "could not look" must never read as "nothing is failing".
-    let failed = crate::logs::failed_units_checked(runner).map(|v| v.into_iter().map(|u| u.name).collect::<Vec<_>>());
+    let units = crate::logs::failed_units_checked(runner);
+    let failed = units.as_ref().map(|v| v.iter().map(|u| u.name.clone()).collect::<Vec<_>>());
+    let described = units.into_iter().flatten().map(|u| (u.name, u.description)).collect();
     let mut crashes: Vec<_> = crate::crashes::list_crashes(runner).into_iter().filter(|c| c.time_s >= now_s - super::KEEP_S).collect();
     crashes.sort_by_key(|c| std::cmp::Reverse(c.time_s));
     crashes.truncate(MAX_CRASHES);
-    Observed { apps, startup, failed, installed, away, package_log: Some(PACKAGE_LOG.into()), crashes, points, total_bytes }
+    Observed { apps, startup, failed, described, installed, away, package_log: Some(PACKAGE_LOG.into()), crashes, points, total_bytes }
 }
 
 #[cfg(test)]

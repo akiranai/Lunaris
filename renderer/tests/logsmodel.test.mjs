@@ -40,6 +40,11 @@ test('a service of an earlier session says what happened to it', () => {
   assert.equal(f({ how: 'error', count: 3, again: true }), 'example.service · your own services · stopped with an error 3 times; it was started again after the last one');
   assert.equal(f({ how: 'slow', count: 1, again: false }), 'example.service · your own services · took too long and was ended');
   assert.equal(f({ how: 'error', count: 1, again: true }), 'example.service · your own services · stopped with an error; it was started again afterwards');
+  // What held it back or ended it was a limit, not an error of its own.
+  assert.equal(f({ how: 'limit', count: 1, again: false }), 'example.service · your own services · was started too often in a short time and was held back');
+  assert.equal(f({ how: 'memory', count: 2, again: true }), 'example.service · your own services · was ended because it ran out of memory 2 times; it was started again after the last one');
+  assert.equal(f({ how: 'hung', count: 1, again: false }), 'example.service · your own services · stopped answering and was ended');
+  assert.equal(f({ how: 'resources', count: 1, again: false }), 'example.service · your own services · could not get what it needed to run');
 });
 
 test('no errors is not said of a log that was not read or of ignored messages', () => {

@@ -8,9 +8,87 @@ export HOME="$tmp/home"
 unset XDG_CONFIG_HOME XDG_STATE_HOME
 mkdir -p "$HOME"
 printf '#!/bin/sh\nexit 0\n' > "$tmp/lunaris-stub"
-export LUNARIS_SKIP_BUILD=1 LUNARIS_BIN="$tmp/lunaris-stub"
+export LUNARIS_SKIP_BUILD=1 LUNARIS_BIN="$tmp/lunaris-stub" LUNARIS_PACKAGED="$tmp/usr-bin-lunaris"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
+
+# The real session is never asked whether it has a tray: this one answers, with what is in the file.
+mkdir -p "$tmp/answers"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$tmp/no-bus"
+echo "b true" > "$tmp/tray"
+printf '#!/bin/sh\ncat "%s"\n' "$tmp/tray" > "$tmp/answers/busctl"
+chmod +x "$tmp/answers/busctl"
+export PATH="$tmp/answers:$PATH"
+
+# What is needed to build is looked for before anything is built or written. A PATH of its own, with the ordinary
+# tools and only the build tools a case puts there.
+base="$tmp/base"
+mkdir -p "$base"
+for t in bash sh id dirname basename sed cut sort head cat grep install mv mkdir chmod readlink pgrep env; do ln -s "$(command -v "$t")" "$base/$t"; done
+fake() { printf '#!/bin/sh\n%s\n' "$2" > "$tools/$1"; chmod +x "$tools/$1"; }
+all_tools() {
+  tools="$tmp/tools"
+  rm -rf -- "$tools" && mkdir -p "$tools"
+  fake cargo "echo \"cargo \$*\" >> \"$tmp/cargo.log\""
+  fake rustc 'echo "rustc 1.99.0 (0123456789 2026-01-01)"'
+  fake cc 'exit 0'
+  fake pkg-config 'exit 0'
+}
+build() { : > "$tmp/cargo.log"; LUNARIS_SKIP_BUILD=0 PATH="$tools:$base" bash "$here/install.sh" 2>&1; }
+refused() { if out="$(build)"; then echo "$out"; fail "$1: it went on"; fi; [ ! -s "$tmp/cargo.log" ] || fail "$1: it built"; [ -z "$(ls -A "$HOME")" ] || fail "$1: it wrote to the home folder"; }
+has() { grep -qF -- "$1" <<<"$out" || { echo "$out"; fail "not said: $1"; }; }
+hasnt() { if grep -qF -- "$1" <<<"$out"; then echo "$out"; fail "said without a reason: $1"; fi; }
+
+min="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' "$here/../src-tauri/Cargo.toml")"
+[ -n "$min" ] || fail "Cargo.toml names no lowest Rust version"
+all_tools; rm "$tools"/*
+refused "nothing there"
+for w in "cargo and Rust $min or newer" "a C compiler" "pkg-config" "WebKitGTK 4.1" "GTK 3" "sudo pacman -S --needed rust base-devel webkit2gtk-4.1 gtk3"; do has "$w"; done
+[ "$(grep -c pacman <<<"$out")" -eq 1 ] || fail "more than one command"
+all_tools; fake pkg-config '[ "$2" != webkit2gtk-4.1 ]'
+refused "no WebKitGTK"
+has "WebKitGTK 4.1"; has "sudo pacman -S --needed webkit2gtk-4.1"; hasnt "GTK 3"; hasnt "C compiler"; hasnt "Rust"; hasnt "rustup"
+all_tools; fake rustc 'echo "rustc 1.80.1 (0123456789 2024-08-06)"'
+refused "old Rust"
+has "Rust $min or newer (this PC has 1.80.1)"; has "sudo pacman -Syu --needed rust"
+has "If the Rust there is older than $min, get it with rustup (https://rustup.rs) instead."
+fake rustup 'exit 0'
+refused "old Rust from rustup"
+has "rustup update stable && rustup default stable"; hasnt "pacman"
+all_tools; fake rustc 'echo "error: rustup could not choose a version of rustc to run" >&2; exit 1'; fake rustup 'exit 0'
+refused "rustup without a Rust"
+has "cargo and Rust $min or newer"; has "rustup update stable"
+# Exactly the lowest version, and a newer one with a word after it, are enough.
+for v in "$min.0" "1.101.0-nightly"; do
+  all_tools; fake rustc "echo 'rustc $v (0123456789 2026-01-01)'"
+  out="$(build)" || { echo "$out"; fail "Rust $v was refused"; }
+  grep -qx 'cargo build --release --locked' "$tmp/cargo.log" || { cat "$tmp/cargo.log"; fail "not built with the locked versions"; }
+  rm -rf -- "$HOME" && mkdir -p "$HOME"
+done
+
+# One line about the tray only when there is none; one about a package that is installed as well.
+out="$(bash "$here/install.sh")"
+hasnt "no tray"; hasnt "also installed as a package"
+: > "$tmp/tray"; : > "$LUNARIS_PACKAGED"
+out="$(bash "$here/install.sh")"
+[ "$(grep -c 'no tray' <<<"$out")" -eq 1 ] || { echo "$out"; fail "no tray: not said once"; }
+has "Lunaris is also installed as a package"
+# The start-up entry of the package's copy is not this script's to remove; with the package gone it is of no use.
+mkdir -p "$HOME/.config/autostart"
+printf '[Desktop Entry]\nExec=%s --hidden\n' "$LUNARIS_PACKAGED" > "$HOME/.config/autostart/lunaris.desktop"
+echo y | bash "$here/uninstall.sh" >/dev/null
+[ -f "$HOME/.config/autostart/lunaris.desktop" ] || fail "the start-up entry of the package's copy was removed"
+rm "$LUNARIS_PACKAGED"; echo "b true" > "$tmp/tray"
+echo y | bash "$here/uninstall.sh" >/dev/null
+[ ! -e "$HOME/.config/autostart/lunaris.desktop" ] || fail "a start-up entry that starts nothing was left"
+rm -rf -- "$HOME" && mkdir -p "$HOME"
+
+# The package: the same version as the program, and every file it takes is there.
+pkgver="$(sed -n 's/^pkgver=//p' "$here/PKGBUILD")"
+[ "$pkgver" = "$(sed -n 's/^version = "\(.*\)"$/\1/p' "$here/../src-tauri/Cargo.toml" | head -1)" ] || fail "PKGBUILD and Cargo.toml name different versions"
+grep -q "\"version\": \"$pkgver\"" "$here/../src-tauri/tauri.conf.json" || fail "tauri.conf.json names another version"
+[ -f "$here/../LICENSE" ] && [ -f "$here/lunaris.install" ] || fail "a file the package needs is missing"
+bash -n "$here/PKGBUILD" && bash -n "$here/lunaris.install" || fail "the package files do not parse"
 listing() { (cd "$HOME" && find . \( -type f -o -type l \) ! -name '*.cache' | LC_ALL=C sort); }
 
 # Fonts note: one plain line when Cormorant or Manrope is missing, none when both are there (a fake fc-list).

@@ -15,7 +15,7 @@
 import { call, listen } from '../api.js';
 import { markFor } from '../lib/diagnosemodel.js';
 import { copyField } from '../lib/copyfield.js';
-import { stepParts, opinionLabel, rememberedNote, outcomeText, canSend, STEPS_NOTE, restLine, otherLabel, sureText, joinedText, CONSENT, waitText, runSend } from '../lib/askmodel.js';
+import { stepParts, opinionLabel, rememberedNote, outcomeText, canSend, STEPS_NOTE, restLine, otherLabel, sureText, joinedText, CONSENT, waitText, runSend, newOwnLines, testedNote } from '../lib/askmodel.js';
 
 let status = null;
 /** The backend's refusals that come before anything is run: only these may be titled "Nothing was sent". */
@@ -416,7 +416,11 @@ async function retick(st) {
 }
 
 // ---- Send, wait, outcome ----
-async function sendIt(st) {
+/**
+ * Sends the text on screen. `allow`: the new names of Claude Code's own shown beside "Allow and send"; the backend then
+ * sends the text it kept from the first press, and only for exactly these names.
+ */
+async function sendIt(st, allow = null) {
   const p = st.preview;
   if (!p || st.gone || st.sending || !canSend({ busy: st.busy, version: p.version, shownVersion: st.shownVersion, ticked: st.boxes.length ? ticked(st) : 1 })) return;
   const token = st.token;
@@ -438,7 +442,7 @@ async function sendIt(st) {
       st.tokens.delete(token);
       waiting(st);
     },
-    send: () => call('ask_send', { token, version }),
+    send: () => call('ask_send', { token, version, allow }),
     abandon: () => {
       st.tokens.delete(token);
       call('ask_close', { token }).catch(() => {});
@@ -453,6 +457,7 @@ async function sendIt(st) {
   const { out, err } = r;
   if (st.gone) {
     if (out?.state === 'answered') forgetAll(out.opinions);
+    if (out?.state === 'new_own') call('ask_close', { token }).catch(() => {});
     return; // closed or left meanwhile: the reply is thrown away (and, should it have been kept, forgotten)
   }
   st.sending = false;
@@ -481,7 +486,40 @@ function stopWaiting(st) {
   call('ask_cancel', { token: st.token }).catch(() => {});
 }
 
+/** "Try again" after a test that did not pass: forgets it, then a fresh preview, whose Send tests again. */
+async function previewAndTest(st) {
+  await call('ask_test_again');
+  return call('ask_preview', { checkId: st.checkId, findingIds: st.ids });
+}
+
+/** Only something new of Claude Code's own stood in the way: the owner decides, with the text still there to read. */
+function askToAllow(st, tested) {
+  // The backend keeps the text for this answer: closing the dialog drops it.
+  st.tokens.add(st.token);
+  st.title.textContent = 'Claude Code starts with something new';
+  const [found, question] = newOwnLines(tested);
+  const line = h('p', 'ask-status', found);
+  line.setAttribute('role', 'status');
+  const note = testedNote(tested, nowS());
+  const det = h('details', 'ask-fixed');
+  det.append(h('summary', null, 'The text that would be sent (the same as before)'), st.pre);
+  st.body.replaceChildren(line, h('p', 'ask-status', question));
+  if (note) st.body.append(h('p', 'muted ask-note', note));
+  st.body.append(h('p', 'muted ask-note', 'Lunaris remembers what you allow. You can take it back in Settings.'), det);
+  st.who.hidden = false;
+  const no = button('Not now', 'btn', () => st.dlg.close());
+  const buttons = [no];
+  if (tested.earlier) buttons.push(button('Try again', 'btn', () => load(st, () => previewAndTest(st))));
+  buttons.push(button('Allow and send', 'btn', () => sendIt(st, tested.own)));
+  st.foot.replaceChildren(...buttons);
+  no.focus();
+}
+
 function outcome(st, out, err, titles, rest) {
+  if (out?.state === 'new_own' && out.tested && !err) {
+    askToAllow(st, out.tested);
+    return;
+  }
   const close = button('Close', 'btn', () => st.dlg.close());
   const buttons = [close];
   st.body.replaceChildren();
@@ -502,8 +540,14 @@ function outcome(st, out, err, titles, rest) {
     out.opinions.forEach((o, i) => st.body.append(opinionSection(o, out.opinions.length > 1 ? titles[i] : null)));
     st.body.append(h('p', 'muted ask-note', 'This is Claude\'s opinion, not Lunaris\'s: it never hides or ignores a message by itself.'));
   } else {
-    st.title.textContent = out.state === 'unsafe' ? "Claude's answer was thrown away" : out.state === 'not_sent' ? 'Nothing was sent' : 'Claude did not answer';
+    st.title.textContent = out.state === 'unsafe' ? "Claude's answer was thrown away" : out.state === 'not_sent' ? 'Your text was not sent' : 'Claude did not answer';
     line.textContent = outcomeText(out.state, out.message);
+    // Its test did not pass: said again from memory until "Try again" (or a day) lets it be tested again.
+    if (out.state === 'not_sent' && out.tested) {
+      const note = testedNote(out.tested, nowS());
+      if (note) st.body.append(h('p', 'muted ask-note', note));
+      buttons.push(button('Try again', 'btn', () => load(st, () => previewAndTest(st))));
+    }
     // After a refused reply (the text was sent) there is no one-click resend: only a fresh preview, read again.
     if (out.state === 'unsafe') {
       buttons.push(button('Look at the text again', 'btn', () => load(st, () => call('ask_preview', { checkId: st.checkId, findingIds: st.ids }))));

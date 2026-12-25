@@ -19,6 +19,10 @@ pub struct Entry {
     pub program: Option<PathBuf>,
     /// The id of the Steam game the entry starts (`steam steam://rungameid/<id>`).
     pub steam_game: Option<String>,
+    /// The script or app folder an entry starts with a program that only runs others (`python /opt/x/app.py`).
+    pub runs: Option<PathBuf>,
+    /// The entry says it is a game.
+    pub is_game: bool,
 }
 
 /// Programs that only host other programs: an entry that starts one of these
@@ -121,6 +125,18 @@ pub fn is_host(program: &Path) -> bool {
     program.file_name().and_then(|n| n.to_str()).is_some_and(|n| HOSTS.contains(&n) || n.starts_with("python"))
 }
 
+/// The first full path after a program that only runs others; none for terminals, whose arguments are commands.
+fn hosted(exec: &str) -> Option<PathBuf> {
+    let w = words(exec);
+    let at = w.iter().position(|x| !is_assignment(x) && Path::new(x).file_name().is_some_and(|n| n != "env"))?;
+    let host = Path::new(&w[at]).file_name()?.to_str()?;
+    let runs_files = host.starts_with("python") || host.starts_with("electron") || matches!(host, "java" | "node" | "sh" | "bash");
+    if !runs_files || w[at + 1..].iter().any(|x| x == "-c") {
+        return None;
+    }
+    w[at + 1..].iter().find(|x| x.starts_with('/')).map(PathBuf::from)
+}
+
 fn steam_game(exec: &str) -> Option<String> {
     let at = exec.find("steam://rungameid/")? + "steam://rungameid/".len();
     let id: String = exec[at..].chars().take_while(char::is_ascii_digit).collect();
@@ -130,7 +146,7 @@ fn steam_game(exec: &str) -> Option<String> {
 /// One launcher file. None when it is hidden, is not an application, or cannot be read at all.
 pub fn parse(file: &Path, bytes: &[u8], path_dirs: &[PathBuf]) -> Option<Entry> {
     let text = String::from_utf8_lossy(bytes);
-    let (mut in_main, mut name, mut exec, mut kind) = (false, None::<String>, None::<String>, None::<String>);
+    let (mut in_main, mut name, mut exec, mut kind, mut is_game) = (false, None::<String>, None::<String>, None::<String>, false);
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
@@ -145,6 +161,7 @@ pub fn parse(file: &Path, bytes: &[u8], path_dirs: &[PathBuf]) -> Option<Entry> 
             "Name" if name.is_none() => name = Some(v.trim().to_string()),
             "Exec" if exec.is_none() => exec = Some(v.trim().to_string()),
             "Type" => kind = Some(v.trim().to_string()),
+            "Categories" => is_game = v.split(';').any(|c| c.trim() == "Game"),
             "Hidden" | "NoDisplay" if v.trim().eq_ignore_ascii_case("true") => return None,
             _ => {}
         }
@@ -157,7 +174,8 @@ pub fn parse(file: &Path, bytes: &[u8], path_dirs: &[PathBuf]) -> Option<Entry> 
     let exec = exec.unwrap_or_default();
     let game = steam_game(&exec);
     let program = if game.is_some() { None } else { program_of(&exec, path_dirs).filter(|p| !is_host(p)) };
-    Some(Entry { file: file.to_path_buf(), id, name, program, steam_game: game })
+    let runs = if game.is_none() && program.is_none() { hosted(&exec) } else { None };
+    Some(Entry { file: file.to_path_buf(), id, name, program, steam_game: game, runs, is_game })
 }
 
 /// Every launcher entry under `dir` (up to three folders deep), sorted by file name. A missing folder gives none.
@@ -232,6 +250,16 @@ mod tests {
     }
 
     #[test]
+    fn what_a_host_runs_is_kept_apart_from_the_program() {
+        let runs = |exec: &str| parse(Path::new("/x/a.desktop"), format!("[Desktop Entry]\nName=A\nExec={exec}\n").as_bytes(), &[]).unwrap().runs;
+        assert_eq!(runs("python3 -u /opt/example/app.py %U"), Some("/opt/example/app.py".into()));
+        assert_eq!(runs("env A=1 /usr/bin/java -Xmx2G -jar /opt/example/tool.jar"), Some("/opt/example/tool.jar".into()));
+        for none in ["kitty -e /opt/example/x", "sh -c \"/opt/example/x\"", "/opt/example/run /home/maren/x", "steam steam://rungameid/5", ""] {
+            assert_eq!(runs(none), None, "{none}");
+        }
+    }
+
+    #[test]
     fn hosts_do_not_stand_for_an_app() {
         let e = parse(Path::new("/x/yazi.desktop"), b"[Desktop Entry]\nType=Application\nName=Yazi\nExec=kitty --class yazi -e yazi %u\n", &[]).unwrap();
         assert_eq!(e.program, None);
@@ -250,6 +278,9 @@ mod tests {
         .unwrap();
         assert_eq!((e.id.as_str(), e.name.as_str()), ("example-editor", "Example Editor"));
         assert_eq!(e.program, Some("/usr/bin/example-editor".into()));
+        assert!(!e.is_game);
+        let g = parse(Path::new("/x/chess.desktop"), b"[Desktop Entry]\nName=Chess\nExec=/usr/bin/chess\nCategories=GTK;Game;BoardGame;\n", &[]).unwrap();
+        assert!(g.is_game);
     }
 
     #[test]

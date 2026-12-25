@@ -75,7 +75,11 @@ pub async fn convert_trash_preview(conv: State<'_, Arc<Convert>>, tc: State<'_, 
 pub async fn convert_trash_confirm(token: String, conv: State<'_, Arc<Convert>>, tc: State<'_, Arc<crate::trashcan::Trashcan>>, shared: State<'_, Arc<crate::hub::Shared>>) -> Result<String, String> {
     let (conv, tc, shared) = (conv.inner().clone(), tc.inner().clone(), shared.inner().clone());
     shared.removal_gate()?;
-    blocking(move || conv.trash_confirm(&tc, &token, &crate::commands::trash_env(&shared), &crate::trashcan::RealTrasher, now_s())).await?
+    blocking(move || {
+        let _moving = crate::lifecycle::TRASH_MOVES.begin();
+        conv.trash_confirm(&tc, &token, &crate::commands::trash_env(&shared), &crate::trashcan::RealTrasher, now_s())
+    })
+    .await?
 }
 
 /// For the Advice page: a conversion that is waiting, or nothing. Reads memory only.

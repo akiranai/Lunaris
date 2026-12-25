@@ -1,0 +1,27 @@
+# gamescope as the whole desktop: the login session is a script that runs gamescope, and gamescope runs Steam.
+[1400] parent=1200 mem=3
+is=-
+comm=gamescope-sessi
+exe=/usr/bin/bash
+args=/bin/bash | /usr/bin/gamescope-session-plus
+[1401] parent=1400 mem=100
+is=-
+comm=gamescope-wl
+exe=/usr/bin/gamescope
+[1402] parent=1401 mem=50
+is=-
+comm=Xwayland
+exe=/usr/bin/Xwayland
+[5010] parent=1401 mem=300
+is=Steam
+comm=steam
+exe=/home/maren/.local/share/Steam/ubuntu12_32/steam
+[5021] parent=5010 mem=1
+is=-
+comm=reaper
+exe=/home/maren/.local/share/Steam/ubuntu12_32/reaper
+args=/home/maren/.local/share/Steam/ubuntu12_32/reaper | SteamLaunch | AppId=1000002 | -- | /games/steamapps/common/Example Farm/farm
+[5030] parent=5021 mem=700
+is=Farm
+comm=farm
+exe=/games/steamapps/common/Example Farm/farm

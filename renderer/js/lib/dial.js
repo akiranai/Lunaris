@@ -25,6 +25,8 @@ function write(d, text) {
   const [num, unit] = parts ? [String(parts.n), parts.rest] : [String(text ?? ''), ''];
   if (d.num.textContent !== num) d.num.textContent = num;
   if (d.unit.textContent !== unit) d.unit.textContent = unit;
+  // A word in place of the number ("Asleep") is set smaller, to fit the ring.
+  d.text.classList.toggle('is-word', !parts && num.length > 2);
 }
 
 function countUp(d) {

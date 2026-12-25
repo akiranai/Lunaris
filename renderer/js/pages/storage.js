@@ -11,9 +11,8 @@ import { visibility } from '../lib/visibility.js';
 import { troubleBanner } from '../lib/trouble.js';
 import { mountBig } from './storage-big.js';
 import { mountDupes } from './storage-dupes.js';
-import { mountConvert } from './storage-convert.js';
 import { pageArg } from '../lib/pagearg.js';
-import { WAITING, listSignature, outcomeView, rowView, unmountConfirm, visibleRows } from '../lib/mounting-model.js';
+import { WAITING, listSignature, outcomeView, rowView, unmountConfirm, visibleRows, windowsFormat } from '../lib/mounting-model.js';
 
 const POLL_MS = 500;
 const DRIVES_MS = 5000;
@@ -34,11 +33,7 @@ function button(label, cls = 'btn') {
   return b;
 }
 
-let convertView = null; // the drive conversion flow (#storage?convert), which replaces the page body
-
 export function unmount() {
-  convertView?.stop();
-  convertView = null;
   if (!S) return;
   S.alive = false;
   S.big?.stop();
@@ -53,18 +48,15 @@ export function unmount() {
 
 export async function mount(el) {
   unmount();
-  if (pageArg().has('convert')) {
-    const root = h('div', 'storage');
-    root.append(h('h1', null, 'Storage'));
-    const box = h('div', 'cv');
-    root.append(box);
-    el.append(root);
-    convertView = mountConvert(box);
-    return;
-  }
   const root = h('div', 'storage');
   root.append(h('h1', null, 'Storage'));
   const drives = h('div', 'st-drives');
+  // Only for a drive in a Windows format: the way to the guide that moves it to a Linux one.
+  const winNote = h('p', 'muted st-winfmt');
+  winNote.hidden = true;
+  const winLink = h('a', null, 'Extra tools has a guide for moving a drive to a Linux format.');
+  winLink.href = '#tools?convert';
+  winNote.append(h('span'), ' ', winLink);
   const mounts = h('section', 'st-mounts');
   mounts.hidden = true;
   const bar = h('div', 'st-toolbar');
@@ -93,7 +85,7 @@ export async function mount(el) {
   const card = h('div', 'panel st-card');
   const foot = h('p', 'st-foot muted', 'Click to select, double-click (or press Enter) to open a folder. Sizes are space taken on disk. On this kind of drive (btrfs) they are approximate.');
   const folders = h('div', 'st-folders');
-  folders.append(drives, mounts, bar, status, msg, body, card, foot);
+  folders.append(drives, winNote, mounts, bar, status, msg, body, card, foot);
   const bigBox = h('div', 'st-big');
   bigBox.hidden = true;
   const dupBox = h('div', 'st-big st-dupes');
@@ -108,14 +100,11 @@ export async function mount(el) {
     tabFor[id] = t;
     tabs.append(t);
   }
-  const conv = h('a', 'btn cv-entry', 'Move a Windows-format drive to a Linux format\u2026');
-  conv.href = '#storage?convert';
-  tabs.append(conv);
   root.append(tabs, folders, bigBox, dupBox);
   el.append(root);
 
   S = {
-    alive: true, root, drivesEl: drives, mountsEl: mounts, mountList: null, mountSig: null, mountBusy: false, mountMsg: '', fastDrives: 0, crumb, rescan, whole, menu, stop, stopHint, status, msg, list, map, card,
+    alive: true, root, drivesEl: drives, winNote, mountsEl: mounts, mountList: null, mountSig: null, mountBusy: false, mountMsg: '', fastDrives: 0, crumb, rescan, whole, menu, stop, stopHint, status, msg, list, map, card,
     st: null, drives: [], unmounted: [], path: null, rootPath: null, listing: null, cur: null,
     sel: null, hover: null, launching: false, busy: false, sig: '', seq: 0, timer: null, drivesTimer: null,
     wasScanning: false, trashing: false, ro: null, homeAsked: false,
@@ -244,6 +233,9 @@ function drawDrives(me) {
     nodes.push(c);
   }
   me.drivesEl.replaceChildren(...nodes);
+  const win = windowsFormat(me.drives);
+  me.winNote.hidden = !win;
+  if (me.winNote.firstChild.textContent !== win) me.winNote.firstChild.textContent = win;
 }
 
 // ---------- mounting ----------

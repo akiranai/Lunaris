@@ -3,6 +3,8 @@
 //! timer or watcher that triggers it, so they are switched together.
 
 use super::boottime::parse_blame;
+use super::install;
+use crate::paths::Paths;
 use crate::runner::Runner;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,6 +24,8 @@ pub struct UserUnit {
     pub system_wide: bool,
     /// Has an install section without any start-up line (WantedBy, RequiredBy, Also): switching it on would do nothing, so it gets no switch.
     pub no_setting: bool,
+    /// Why switching it off and on again would not end where it began, as one plain sentence: it gets no switch.
+    pub no_switch: Option<String>,
     pub cost_ms: Option<u64>,
     /// The owner's own links that make it start (kept in the backend; never sent to the window).
     #[serde(skip)]
@@ -52,7 +56,7 @@ pub fn is_locked(name: &str) -> bool {
     LOCKED_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
-/// How many switched-off numbered copies Lunaris remembers.
+/// How many switched-off units Lunaris remembers.
 pub const MAX_REMEMBERED: usize = 64;
 
 /// A numbered copy of a template (`foo@1.service`) with a name that is safe to hand to `systemctl`.
@@ -60,11 +64,16 @@ pub fn is_instance_name(n: &str) -> bool {
     valid_unit_name(n) && split_kind(n).is_some_and(|(stem, _)| stem.split_once('@').is_some_and(|(t, i)| !t.is_empty() && !i.is_empty()))
 }
 
+/// A unit that can be switched back on by its name: any but a bare template (`foo@.service`).
+fn can_be_remembered(n: &str) -> bool {
+    valid_unit_name(n) && split_kind(n).is_some_and(|(stem, _)| !stem.contains('@') || is_instance_name(n))
+}
+
 /// Only names that pass the checks, each once, the newest `MAX_REMEMBERED` of them.
 pub fn remembered_instances(names: &[String]) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for n in names {
-        if is_instance_name(n) && !out.contains(n) {
+        if can_be_remembered(n) && !out.contains(n) {
             out.push(n.clone());
         }
     }
@@ -90,13 +99,13 @@ fn first_columns(text: &str) -> impl Iterator<Item = &str> {
     text.lines().filter_map(|l| l.split_whitespace().next())
 }
 
-/// Folders of links the service manager keeps for the owner: `*.wants` and `*.requires`.
+/// The links in a unit folder that make units start (`*.wants` and the like).
 fn wants_links(dir: &Path) -> BTreeMap<String, Vec<PathBuf>> {
     let mut out: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     let Ok(rd) = std::fs::read_dir(dir) else { return out };
     for d in rd.flatten() {
         let n = d.file_name().to_string_lossy().into_owned();
-        if !(n.ends_with(".wants") || n.ends_with(".requires")) {
+        if !install::LINK_FOLDERS.iter().any(|f| n.ends_with(f)) {
             continue;
         }
         let Ok(inner) = std::fs::read_dir(d.path()) else { continue };
@@ -131,7 +140,7 @@ pub(super) fn install_state(text: &str) -> Install {
             has_section |= in_install;
         } else if in_install {
             if let Some((k, v)) = l.split_once('=') {
-                if matches!(k.trim(), "WantedBy" | "RequiredBy" | "Also") && !v.trim().is_empty() {
+                if matches!(k.trim(), "WantedBy" | "RequiredBy" | "UpheldBy" | "Also") && !v.trim().is_empty() {
                     found = true;
                 }
             }
@@ -167,22 +176,70 @@ fn own_unit_files(dir: &Path) -> BTreeMap<String, Install> {
 
 /// The owner's background services as rows: what `list-unit-files` says is
 /// enabled, plus the numbered copies found in the manager's own folders, plus the
-/// owner's own switched-off ones (so they can be switched back on), plus the numbered
-/// copies Lunaris itself switched off earlier (`remembered`), which would otherwise
-/// leave no trace once their link is gone.
-pub fn user_units(home: &Path, runner: &dyn Runner, remembered: &[String]) -> Vec<UserUnit> {
-    user_units_inner(home, runner, remembered, true).0
+/// owner's own switched-off ones (so they can be switched back on), plus what Lunaris
+/// itself switched off earlier (`remembered`): a service that came with a package, or a
+/// numbered copy, would otherwise leave no trace once its link is gone.
+pub fn user_units(paths: &Paths, runner: &dyn Runner, remembered: &[String]) -> Vec<UserUnit> {
+    user_units_inner(paths, runner, remembered, true).0
 }
 
-/// For a periodic look: no `systemd-analyze blame` (the heaviest call, and the cost is not wanted), and `None`
-/// when the unit listing itself could not be read (the rows would be missing the system-wide ones).
-pub fn user_units_checked(home: &Path, runner: &dyn Runner, remembered: &[String]) -> Option<Vec<UserUnit>> {
-    let (rows, listed) = user_units_inner(home, runner, remembered, false);
+/// For a periodic look: no `systemd-analyze blame` (the heaviest call, and the cost is not wanted), no look at what
+/// a switch would do, and `None` when the unit listing itself could not be read (the rows would be missing the
+/// system-wide ones).
+pub fn user_units_checked(paths: &Paths, runner: &dyn Runner, remembered: &[String]) -> Option<Vec<UserUnit>> {
+    let (rows, listed) = user_units_inner(paths, runner, remembered, false);
     listed.then_some(rows)
 }
 
-fn user_units_inner(home: &Path, runner: &dyn Runner, remembered: &[String], blame: bool) -> (Vec<UserUnit>, bool) {
-    let dir = home.join(".config/systemd/user");
+/// Of the switched-off units Lunaris remembers, the ones that still have a unit file and are not blocked. When the
+/// service manager does not answer, all of them.
+fn still_there(runner: &dyn Runner, names: Vec<String>) -> Vec<String> {
+    if names.is_empty() {
+        return names;
+    }
+    let mut argv: Vec<String> = ["systemctl", "--user", "list-unit-files", "--no-legend", "--"].map(String::from).to_vec();
+    argv.extend(names.iter().map(|n| install::file_name_of(n)).collect::<BTreeSet<_>>());
+    let Ok(o) = runner.run_c_locale(&argv) else { return names };
+    // "None of them" is exit status 1 without a word; a failure says what went wrong.
+    if o.status != 0 && !(o.stdout.is_empty() && o.stderr.is_empty()) {
+        return names;
+    }
+    let text = String::from_utf8_lossy(&o.stdout);
+    let there: BTreeSet<&str> = text.lines().filter_map(|l| l.split_whitespace().next().filter(|_| !l.contains(" masked"))).collect();
+    names.into_iter().filter(|n| there.contains(install::file_name_of(n).as_str())).collect()
+}
+
+/// The folders the service manager reads units from, in its own order: its own answer (a Nix profile adds some), or
+/// the usual ones when it does not answer. The owner's own folder comes first, and the folders below the home are
+/// always there: the answer is one line with a space between the names, so with a space in the name of the home
+/// folder they are lost in it. What is left of such a name is not taken for a folder.
+fn unit_folders(paths: &Paths, runner: &dyn Runner, own: &Path) -> Vec<PathBuf> {
+    let told = run_text(runner, &["systemctl", "--user", "show", "-p", "UnitPath", "--value"]).unwrap_or_default();
+    let whole = |p: &PathBuf| p.is_absolute() && p.parent().is_some_and(|d| d.ends_with("systemd"));
+    let mut rest: Vec<PathBuf> = told.split_whitespace().map(PathBuf::from).filter(whole).collect();
+    if rest.is_empty() {
+        rest = paths.system_units.clone();
+    }
+    let mut out = vec![own.to_path_buf()];
+    out.extend(["user.control", "user.attached"].map(|n| own.with_file_name(n)));
+    let data = paths.home.join(".local/share/systemd/user");
+    // After the folders for this PC (/etc) and for this session (/run), before the ones of packages.
+    if !rest.contains(&data) {
+        let at = rest.iter().position(|d| !d.starts_with("/etc") && !d.starts_with("/run")).unwrap_or(rest.len());
+        rest.insert(at, data);
+    }
+    rest.retain(|d| !out.contains(d));
+    out.extend(rest);
+    out
+}
+
+/// Links in the folders of this session are gone at the next login, but for those that are made anew each time.
+fn lasts_past_login(d: &Path) -> bool {
+    !d.starts_with("/run/user") || d.file_name().is_some_and(|n| n.to_string_lossy().starts_with("generator"))
+}
+
+fn user_units_inner(paths: &Paths, runner: &dyn Runner, remembered: &[String], full: bool) -> (Vec<UserUnit>, bool) {
+    let dir = paths.home.join(".config/systemd/user");
     let listed_text = run_text(runner, &["systemctl", "--user", "list-unit-files", "--state=enabled", "--no-legend"]);
     let listed_ok = listed_text.is_some();
     let listed = listed_text.unwrap_or_default();
@@ -190,25 +247,45 @@ fn user_units_inner(home: &Path, runner: &dyn Runner, remembered: &[String], bla
     let links = wants_links(&dir);
     enabled.extend(links.keys().filter(|u| !split_kind(u).is_some_and(|(s, _)| s.ends_with('@'))).cloned());
     let own = own_unit_files(&dir);
-    let cost = if blame { run_text(runner, &["systemd-analyze", "--user", "blame"]).map(|t| parse_blame(&t)).unwrap_or_default() } else { Default::default() };
+    let cost = if full { run_text(runner, &["systemd-analyze", "--user", "blame"]).map(|t| parse_blame(&t)).unwrap_or_default() } else { Default::default() };
 
     let mut rows: BTreeMap<String, UserUnit> = BTreeMap::new();
     for u in &enabled {
         let Some((stem, _)) = split_kind(u) else { continue };
-        let r = rows.entry(row_of(stem)).or_insert_with(|| UserUnit { id: row_of(stem), units: vec![], label: stem.to_string(), enabled: true, locked: is_locked(stem), system_wide: false, no_setting: false, cost_ms: None, owner_links: vec![] });
+        let r = rows.entry(row_of(stem)).or_insert_with(|| UserUnit { id: row_of(stem), units: vec![], label: stem.to_string(), enabled: true, locked: is_locked(stem), system_wide: false, no_setting: false, no_switch: None, cost_ms: None, owner_links: vec![] });
         r.units.push(u.clone());
         match links.get(u) {
             Some(l) => r.owner_links.extend(l.iter().cloned()),
             None => r.system_wide = true,
         }
     }
+    // What Lunaris switched off comes first: exactly those units are switched back on, not also a partner that was off.
+    let off = remembered_instances(remembered).into_iter().filter(|u| !enabled.contains(u)).collect();
+    let mut from_memory: BTreeSet<String> = BTreeSet::new();
+    for u in still_there(runner, off) {
+        let Some((stem, _)) = split_kind(&u) else { continue };
+        let id = row_of(stem);
+        let r = rows.entry(id.clone()).or_insert_with(|| UserUnit { id: id.clone(), units: vec![], label: stem.to_string(), enabled: false, locked: is_locked(stem), system_wide: false, no_setting: false, no_switch: None, cost_ms: None, owner_links: vec![] });
+        if !r.enabled {
+            r.units.push(u);
+            from_memory.insert(id);
+        }
+    }
     // The owner's own files that are off: only whole rows that are not enabled at all.
     for (u, state) in &own {
-        let Some((stem, _)) = split_kind(u) else { continue };
+        let Some((stem, kind)) = split_kind(u) else { continue };
         if *state == Install::Missing || enabled.contains(u) {
             continue;
         }
         let id = row_of(stem);
+        if from_memory.contains(&id) {
+            continue;
+        }
+        // A file that only names its own partner is never "on" itself: the partner is the one to switch.
+        let ready_partner = || KINDS.iter().any(|k| *k != kind && own.get(&format!("{stem}.{k}")) == Some(&Install::Ready));
+        if *state == Install::Ready && install::only_names_others(&dir.join(u)) && ready_partner() {
+            continue;
+        }
         match rows.get_mut(&id) {
             // A partner that is off while its twin is on is not a row of its own;
             // a partner that is off together with its twin is switched with it.
@@ -220,27 +297,9 @@ fn user_units_inner(home: &Path, runner: &dyn Runner, remembered: &[String], bla
             }
             Some(_) => {}
             None => {
-                let r = rows.entry(id.clone()).or_insert_with(|| UserUnit { id, units: vec![], label: stem.to_string(), enabled: false, locked: is_locked(stem), system_wide: false, no_setting: false, cost_ms: None, owner_links: vec![] });
+                let r = rows.entry(id.clone()).or_insert_with(|| UserUnit { id, units: vec![], label: stem.to_string(), enabled: false, locked: is_locked(stem), system_wide: false, no_setting: false, no_switch: None, cost_ms: None, owner_links: vec![] });
                 r.no_setting = *state == Install::NoSetting;
                 r.units.push(u.clone());
-            }
-        }
-    }
-    for u in remembered_instances(remembered) {
-        let Some((stem, _)) = split_kind(&u) else { continue };
-        if enabled.contains(&u) {
-            continue;
-        }
-        let id = row_of(stem);
-        match rows.get_mut(&id) {
-            Some(r) if !r.enabled => {
-                if !r.units.contains(&u) {
-                    r.units.push(u.clone());
-                }
-            }
-            Some(_) => {}
-            None => {
-                rows.insert(id.clone(), UserUnit { id, units: vec![u.clone()], label: stem.to_string(), enabled: false, locked: is_locked(stem), system_wide: false, no_setting: false, cost_ms: None, owner_links: vec![] });
             }
         }
     }
@@ -250,6 +309,25 @@ fn user_units_inner(home: &Path, runner: &dyn Runner, remembered: &[String], bla
         let stem = r.id.trim_start_matches("unit:");
         let costs: Vec<u64> = KINDS.iter().filter_map(|k| cost.get(&format!("{stem}.{k}")).copied()).collect();
         r.cost_ms = (!costs.is_empty()).then(|| costs.iter().sum());
+    }
+    if full {
+        let folders = unit_folders(paths, runner, &dir);
+        let everyone: BTreeSet<String> = folders[1..].iter().filter(|d| lasts_past_login(d)).flat_map(|d| wants_links(d).into_keys()).collect();
+        for r in rows.values_mut() {
+            if r.units.iter().all(|u| install::is_blocked(u, &folders)) {
+                (r.enabled, r.system_wide, r.no_setting, r.no_switch) = (false, false, false, Some(install::BLOCKED.into()));
+                continue;
+            }
+            // A link of the system's own starts it as well (or the timer or socket that triggers it): a switch would
+            // take away the owner's link only, and it would go on starting.
+            let stem = r.id.trim_start_matches("unit:");
+            if KINDS.iter().any(|k| everyone.contains(&format!("{stem}.{k}"))) {
+                (r.enabled, r.system_wide, r.no_setting) = (true, true, false);
+            }
+            if !r.locked && !r.system_wide && !r.no_setting {
+                r.no_switch = install::why_no_switch(&r.units, r.enabled, &folders);
+            }
+        }
     }
     (rows.into_values().collect(), listed_ok)
 }
@@ -337,7 +415,7 @@ mod tests {
     #[test]
     fn instances_from_the_wants_folders_are_found() {
         let h = home();
-        let rows = user_units(h.path(), &runner(), &[]);
+        let rows = user_units(&Paths::under(h.path()), &runner(), &[]);
         assert_eq!(row(&rows, "example-runner@a1").units, vec!["example-runner@a1.service"]);
         assert_eq!(row(&rows, "example-runner@a2").units, vec!["example-runner@a2.service"]);
         assert!(row(&rows, "example-runner@a1").enabled);
@@ -348,7 +426,7 @@ mod tests {
     #[test]
     fn service_timer_and_watcher_are_one_row() {
         let h = home();
-        let rows = user_units(h.path(), &runner(), &[]);
+        let rows = user_units(&Paths::under(h.path()), &runner(), &[]);
         let r = row(&rows, "example-fixer");
         assert_eq!(r.units, vec!["example-fixer.timer", "example-fixer.path"]);
         assert!(r.enabled && !r.locked);
@@ -358,7 +436,7 @@ mod tests {
     #[test]
     fn locked_rows_are_the_fixed_list() {
         let h = home();
-        let rows = user_units(h.path(), &runner(), &[]);
+        let rows = user_units(&Paths::under(h.path()), &runner(), &[]);
         let r = row(&rows, "sound-example");
         assert!(!r.locked, "an unrelated name is not locked");
         assert!(row(&rows, "xdg-example").locked);
@@ -373,7 +451,7 @@ mod tests {
     #[test]
     fn an_own_unit_that_is_off_is_a_row_that_can_be_switched_on() {
         let h = home();
-        let rows = user_units(h.path(), &runner(), &[]);
+        let rows = user_units(&Paths::under(h.path()), &runner(), &[]);
         let r = row(&rows, "example-off");
         assert!(!r.enabled);
         assert_eq!(r.units, vec!["example-off.service"]);
@@ -394,10 +472,22 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_only_names_its_partner_is_not_switched_itself() {
+        let h = home();
+        let own = h.path().join(".config/systemd/user");
+        std::fs::write(own.join("player.service"), "[Service]\nExecStart=/bin/true\n[Install]\nAlso=player.socket\n").unwrap();
+        std::fs::write(own.join("player.socket"), "[Install]\nWantedBy=sockets.target\n").unwrap();
+        let rows = user_units(&Paths::under(h.path()), &runner(), &[]);
+        // `enable player.service` would list only the socket as on, and that would read as a failed switch.
+        assert_eq!(row(&rows, "player").units, ["player.socket"]);
+        assert_eq!(row(&rows, "player").no_switch, None);
+    }
+
+    #[test]
     fn an_own_unit_with_an_empty_install_section_is_a_row_marked_no_setting() {
         let h = home();
         std::fs::write(h.path().join(".config/systemd/user/example-inert.service"), "[Service]\nExecStart=/bin/true\n\n[Install]\n").unwrap();
-        let rows = user_units(h.path(), &runner(), &[]);
+        let rows = user_units(&Paths::under(h.path()), &runner(), &[]);
         let r = row(&rows, "example-inert");
         assert!(r.no_setting && !r.enabled);
         assert!(!row(&rows, "example-off").no_setting);
@@ -406,14 +496,14 @@ mod tests {
     #[test]
     fn costs_are_summed_over_a_row_and_absent_when_unknown() {
         let h = home();
-        let rows = user_units(h.path(), &runner(), &[]);
+        let rows = user_units(&Paths::under(h.path()), &runner(), &[]);
         assert_eq!(row(&rows, "example-updater").cost_ms, Some(3_729), "a timer-only row still shows what its service took");
     }
 
     #[test]
     fn failing_commands_leave_only_what_the_folders_show() {
         let h = home();
-        let rows = user_units(h.path(), &FakeRunner::new(), &[]);
+        let rows = user_units(&Paths::under(h.path()), &FakeRunner::new(), &[]);
         assert!(rows.iter().all(|r| r.cost_ms.is_none()));
         assert!(rows.iter().any(|r| r.id == "unit:example-runner@a1"));
     }
@@ -426,7 +516,22 @@ mod tests {
         assert_eq!(kept.last().unwrap(), "x@79.service");
         assert_eq!(kept[0], "x@16.service");
         let mixed: Vec<String> = ["a@1.service", "a@1.service", "-a@2.service", "b.service", "a@.service", "@1.service", "c@1.txt", "d@3.timer", "e f@1.service"].map(String::from).to_vec();
-        assert_eq!(remembered_instances(&mixed), vec!["a@1.service", "d@3.timer"]);
+        assert_eq!(remembered_instances(&mixed), vec!["a@1.service", "b.service", "d@3.timer"]);
+    }
+
+    #[test]
+    fn remembered_services_are_listed_only_while_they_can_be_switched_on() {
+        let h = home();
+        let names: Vec<String> = ["sync.service", "gone.service", "blocked.service", "run@1.service"].map(String::from).to_vec();
+        const ASK: [&str; 5] = ["systemctl", "--user", "list-unit-files", "--no-legend", "--"];
+        let listed = |r: FakeRunner| -> Vec<String> {
+            let r = r.reply(&["systemctl", "--user", "list-unit-files", "--state=enabled"], 0, b"", b"");
+            let rows = user_units(&Paths::under(h.path()), &r, &names);
+            rows.into_iter().filter(|r| names.iter().any(|n| r.units.contains(n))).map(|r| r.label).collect()
+        };
+        assert_eq!(listed(FakeRunner::new().reply(&ASK, 0, b"blocked.service masked enabled\nrun@.service disabled enabled\nsync.service disabled enabled\n", b"")), ["run@1", "sync"]);
+        assert!(listed(FakeRunner::new().reply(&ASK, 1, b"", b"")).is_empty(), "none of them is there any more");
+        assert_eq!(listed(FakeRunner::new().reply(&ASK, 1, b"", b"Failed to connect\n")).len(), 4, "could not look: nothing is dropped");
     }
 
     #[test]
@@ -436,7 +541,7 @@ mod tests {
         for l in ["default.target.wants/example-fixer.path", "timers.target.wants/example-fixer.timer"] {
             std::fs::remove_file(h.path().join(".config/systemd/user").join(l)).unwrap();
         }
-        let rows = user_units(h.path(), &off, &[]);
+        let rows = user_units(&Paths::under(h.path()), &off, &[]);
         let r = row(&rows, "example-fixer");
         assert!(!r.enabled);
         assert_eq!(r.units, vec!["example-fixer.timer", "example-fixer.path"]);
@@ -491,7 +596,7 @@ mod tests {
     #[test]
     fn only_rows_with_links_in_the_owners_folder_are_switchable() {
         let h = home();
-        let rows = user_units(h.path(), &runner(), &[]);
+        let rows = user_units(&Paths::under(h.path()), &runner(), &[]);
         for id in ["example-updater", "portal-example", "xdg-example"] {
             let r = row(&rows, id);
             assert!(r.system_wide && r.owner_links.is_empty(), "{id}");
@@ -504,10 +609,88 @@ mod tests {
         assert!(!row(&rows, "example-off").system_wide, "an off row of the owner's is switchable");
     }
 
+    /// A service in a folder that only the service manager knows of, as with a Nix profile.
+    #[test]
+    fn the_folders_come_from_the_service_manager_itself() {
+        let h = home();
+        let p = Paths::under(h.path());
+        let (nix, session) = (h.path().join(".nix-profile/share/systemd/user"), PathBuf::from("/run/user/1000/systemd/user"));
+        std::fs::create_dir_all(nix.join("default.target.wants")).unwrap();
+        for u in ["nix-sync.service", "nix-base.service"] {
+            std::fs::write(nix.join(u), "[Install]\nWantedBy=default.target\n").unwrap();
+            std::os::unix::fs::symlink(nix.join(u), h.path().join(".config/systemd/user/default.target.wants").join(u)).unwrap();
+        }
+        std::os::unix::fs::symlink("../nix-base.service", nix.join("default.target.wants/nix-base.service")).unwrap();
+        let answer = format!("{} {} {}\n", session.display(), h.path().join(".config/systemd/user").display(), nix.display());
+        let r = || runner().reply(&["systemctl", "--user", "list-unit-files", "--no-legend", "--"], 0, b"nix-sync.service disabled enabled\n", b"");
+        let known = || r().reply(&["systemctl", "--user", "show", "-p", "UnitPath", "--value"], 0, answer.as_bytes(), b"");
+        assert!(row(&user_units(&p, &known(), &[]), "nix-base").system_wide, "its own package starts it");
+        assert!(row(&user_units(&p, &known(), &[]), "nix-sync").no_switch.is_none());
+        // Switched off with Lunaris: the link that told where the file is has gone.
+        std::fs::remove_file(h.path().join(".config/systemd/user/default.target.wants/nix-sync.service")).unwrap();
+        let rows = user_units(&p, &known(), &["nix-sync.service".into()]);
+        let sync = row(&rows, "nix-sync");
+        assert!(!sync.enabled && sync.no_switch.is_none(), "{:?}", sync.no_switch);
+    }
+
+    #[test]
+    fn a_home_folder_with_a_space_in_its_name_is_still_looked_into() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("my home");
+        let p = Paths::under(&home);
+        for (dir, unit) in [(".local/share/systemd/user", "own-sync.service"), (".config/systemd/user.control/own-sync.service.d", "x.conf")] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+            std::fs::write(home.join(dir).join(unit), "[Install]\nWantedBy=default.target\n").unwrap();
+        }
+        // The answer has a space between the folders, and the same one inside a name.
+        let told = ["user.control", "user"].map(|n| home.join(".config/systemd").join(n)).to_vec();
+        let answer = |rest: &[PathBuf]| told.iter().chain(rest).map(|x| x.display().to_string()).collect::<Vec<_>>().join(" ") + "\n";
+        let data = home.join(".local/share/systemd/user");
+        let rest = [PathBuf::from("/etc/systemd/user"), "/run/user/1000/systemd/generator".into(), data.clone(), "/usr/share/systemd/user".into()];
+        let r = FakeRunner::new()
+            .reply(&["systemctl", "--user", "list-unit-files"], 0, b"own-sync.service disabled enabled\n", b"")
+            .reply(&["systemctl", "--user", "list-unit-files", "--state=enabled"], 0, b"", b"")
+            .reply(&["systemctl", "--user", "show", "-p", "UnitPath", "--value"], 0, answer(&rest).as_bytes(), b"");
+        let rows = user_units(&p, &r, &["own-sync.service".into()]);
+        let sync = row(&rows, "own-sync");
+        assert!(!sync.enabled && sync.no_switch.is_none(), "{:?}", sync.no_switch);
+        // In the service manager's order, the owner's own folder first, and no piece of a name in between.
+        let own = home.join(".config/systemd/user");
+        let config = |n: &str| home.join(".config/systemd").join(n);
+        assert_eq!(unit_folders(&p, &r, &own), [own.clone(), config("user.control"), config("user.attached"), "/etc/systemd/user".into(), "/run/user/1000/systemd/generator".into(), data.clone(), "/usr/share/systemd/user".into()]);
+        let mut usual = vec![own.clone(), config("user.control"), config("user.attached"), data];
+        usual.extend(p.system_units.clone());
+        assert_eq!(unit_folders(&p, &FakeRunner::new(), &own), usual, "no answer");
+    }
+
+    #[test]
+    fn links_that_last_only_for_this_session_do_not_count_for_the_next_login() {
+        for (d, lasts) in [("/run/user/1000/systemd/user", false), ("/run/user/1000/systemd/transient", false), ("/run/user/1000/systemd/generator.late", true), ("/run/systemd/user", true), ("/etc/systemd/user", true)] {
+            assert_eq!(lasts_past_login(Path::new(d)), lasts, "{d}");
+        }
+    }
+
+    #[test]
+    fn a_blocked_service_is_off_and_says_why() {
+        let h = home();
+        let p = Paths::under(h.path());
+        std::os::unix::fs::symlink("/dev/null", h.path().join(".config/systemd/user/example-runner@a1.service")).unwrap();
+        // The system's own link does not start it either.
+        std::fs::create_dir_all(p.system_units[0].join("default.target.wants")).unwrap();
+        std::os::unix::fs::symlink("../example-runner@.service", p.system_units[0].join("default.target.wants/example-runner@a1.service")).unwrap();
+        let rows = user_units(&p, &runner(), &[]);
+        let r = row(&rows, "example-runner@a1");
+        assert!(!r.enabled && !r.system_wide);
+        assert_eq!(r.no_switch.as_deref(), Some(install::BLOCKED));
+        assert!(row(&rows, "example-runner@a2").enabled);
+        // The list "What changed" is made from stays as it was: no line about something that did not change.
+        assert!(row(&user_units_checked(&p, &runner(), &[]).unwrap(), "example-runner@a1").enabled);
+    }
+
     #[test]
     fn the_window_never_gets_the_link_paths() {
         let h = home();
-        let rows = user_units(h.path(), &runner(), &[]);
+        let rows = user_units(&Paths::under(h.path()), &runner(), &[]);
         let json = serde_json::to_string(&rows).unwrap();
         assert!(!json.contains("owner_links") && !json.contains(h.path().to_str().unwrap()));
         assert!(json.contains("system_wide"));

@@ -1,7 +1,7 @@
 // "What's normal": the learned idle and load temperatures per part, in plain words. Pure.
 
 export const LEARNING = 'Lunaris is still learning what is normal for this computer.';
-export const NOTE = 'Idle and under load are told apart by how busy the part was (a ten-minute average), and each day counts once. When the last seven days run 6 °C or more warmer than the seven days that ended three weeks earlier, Advice says so.';
+export const NOTE = 'Idle and under load are told apart by how busy the part was (a ten-minute average), and each day counts once. When the last seven days run 6 °C or more warmer than the seven days that ended three weeks earlier, the Problems page says so.';
 
 const deg = (v) => `${Math.round(v)} °C`;
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;

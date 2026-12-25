@@ -4,14 +4,16 @@
 //! command line (that is `elevate`), and nothing is removed except through
 //! `guard`.
 
-mod catalog;
+pub(crate) mod catalog;
+mod contents;
 mod exec;
-mod games;
+pub(crate) mod games;
 pub mod guard;
 mod held;
 mod orphans;
 mod parse;
 mod store;
+mod trashtool;
 
 pub use catalog::{busy_name, catalog, protected_list, CatalogEntry, Method, Tier};
 pub use exec::{describe, execute, execute_in, Described};
@@ -34,6 +36,18 @@ const MAX_DETAILS: usize = 40;
 pub struct Detail {
     pub name: String,
     pub size: u64,
+    /// What stands for it when it is unticked, where that is not the name (the Flatpak parts only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Small print under the name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl Detail {
+    pub fn new(name: String, size: u64) -> Detail {
+        Detail { name, size, key: None, note: None }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -43,16 +57,16 @@ pub struct ItemPreview {
     pub explain: String,
     pub tier: Tier,
     pub size: Option<u64>,
-    /// The size is the most that could go (the system log).
+    /// The size is the most that could go (the system log, a very full trash).
     pub upper_bound: bool,
-    /// The size is a floor: at least this much goes (the trash of every drive is emptied).
+    /// The size is a floor: at least this much goes (a game folder that is too big to measure to the end).
     pub at_least: bool,
     /// It goes to the trash: no space comes back before that is emptied.
     pub to_trash: bool,
     /// Whether snapshots still hold what goes, so that no space comes back yet.
     pub held: Held,
     pub details: Vec<Detail>,
-    /// Packages of the list that stay, each with the reason (the package row only).
+    /// Packages or Flatpak parts of the list that stay, each with the reason (these two rows only).
     pub kept: Vec<Kept>,
     /// The exact commands the item runs, as shown to the owner.
     pub commands: Vec<String>,
@@ -71,7 +85,7 @@ pub struct Preview {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Selection {
     pub id: String,
-    /// Package names unticked in the "Packages nothing needs any more" list.
+    /// What was unticked in a list: package names, or the references of Flatpak parts.
     #[serde(default)]
     pub exclude: Vec<String>,
 }
@@ -109,8 +123,8 @@ fn trash_dir(p: &Paths) -> PathBuf {
     }
 }
 
-pub(crate) fn trash_size(dir: &Path) -> u64 {
-    guard::measure(&dir.join("files")).total.saturating_add(guard::measure(&dir.join("info")).total)
+pub(crate) fn trash_size(dirs: &[PathBuf]) -> u64 {
+    dirs.iter().flat_map(|d| [d.join("files"), d.join("info")]).fold(0u64, |a, d| a.saturating_add(guard::measure(&d).total))
 }
 
 /// Where a trash folder really is. `Ok(None)`: it is not there, or this person may not go there (nor may the trash
@@ -124,26 +138,51 @@ fn real_place(dir: &Path) -> Result<Option<PathBuf>, ()> {
     }
 }
 
-/// The drives a trash may be emptied on without Lunaris having looked, as one sentence (empty when there are none).
-fn far_sentence(far: &[PathBuf]) -> String {
+/// "/mnt/nas, /mnt/ssh and 2 more"; empty when there are none.
+fn drives_named(far: &[PathBuf]) -> String {
     let mut v: Vec<String> = far.iter().take(3).map(|p| p.to_string_lossy().into_owned()).collect();
     if far.len() > 3 {
         v.push(format!("{} more", far.len() - 3));
     }
     let Some(last) = v.pop() else { return String::new() };
-    let names = if v.is_empty() { last } else { format!("{} and {last}", v.join(", ")) };
-    format!(" Lunaris does not look into {names}, where a trash may be emptied too, with any AI model files in it.")
+    if v.is_empty() { last } else { format!("{} and {last}", v.join(", ")) }
 }
 
-/// Why the trash may not be emptied: the tools empty every trash at once and leave nothing out, so one AI model file in
-/// any of them keeps them all.
-fn trash_stays(at: &store::TrashPlaces) -> Option<&'static str> {
+/// The drives Lunaris does not look into, for a tool that empties only the folders it is given.
+fn left_sentence(far: &[PathBuf]) -> String {
+    match drives_named(far).as_str() {
+        "" => String::new(),
+        names => format!(" A trash on {names} is left as it is."),
+    }
+}
+
+/// The drives whose trash the tool is not handed, since they keep no owners and anybody may write there.
+fn open_sentence(left: &[PathBuf]) -> String {
+    match drives_named(&left.iter().map(|d| trashtool::drive_of(d).to_path_buf()).collect::<Vec<_>>()).as_str() {
+        "" => String::new(),
+        names => format!(" The trash on {names} is left as it is, because other people could change what is in it."),
+    }
+}
+
+/// One of these trash folders is a link: said in place of a size, since the tools would delete what it leads to.
+fn trash_link(dirs: &[PathBuf]) -> Option<String> {
+    contents::link_in(dirs).map(|l| format!("{} is a link to another place, so Lunaris will not empty the trash: what is there would be deleted. You can empty it in your file manager.", l.display()))
+}
+
+const CANNOT_TELL_WHAT: &str = "Lunaris could not look at everything in the trash, so it cannot tell what would go. You can empty it in your file manager.";
+
+/// Why the trash folders `dirs` may not be emptied: the tools leave nothing out, so one AI model file in any trash
+/// keeps them all.
+fn trash_refused(at: &store::TrashPlaces, dirs: &[PathBuf]) -> Option<String> {
     use crate::scan::models::{models_in, Models};
     if at.unread {
-        return Some("Lunaris could not read the list of drives, so it cannot tell what else would be emptied. You can empty the trash in your file manager.");
+        return Some("Lunaris could not read the list of drives, so it cannot tell what else would be emptied. You can empty the trash in your file manager.".into());
+    }
+    if let Some(why) = trash_link(&at.look).or_else(|| trash_link(dirs)) {
+        return Some(why);
     }
     let (mut seen, mut real): (Vec<Models>, Vec<PathBuf>) = (Vec::new(), Vec::new());
-    for d in at.look.iter().flat_map(|d| [d.clone(), d.join("files")]) {
+    for d in at.look.iter().chain(dirs).flat_map(|d| [d.clone(), d.join("files")]) {
         match real_place(&d) {
             Ok(Some(r)) if real.iter().any(|done| r.starts_with(done)) => {}
             Ok(Some(r)) => {
@@ -155,25 +194,15 @@ fn trash_stays(at: &store::TrashPlaces) -> Option<&'static str> {
         }
     }
     if seen.contains(&Models::Some) {
-        Some("The trash holds AI model files, so Lunaris will not empty it. Take them out first, or empty it in your file manager.")
-    } else if seen.contains(&Models::CannotTell) {
-        Some("Lunaris could not look at everything in the trash, so it cannot tell whether AI model files are in there. You can empty it in your file manager.")
-    } else {
-        None
+        return Some("The trash holds AI model files, so Lunaris will not empty it. Take them out first, or empty it in your file manager.".into());
     }
+    if seen.contains(&Models::CannotTell) {
+        return Some("Lunaris could not look at everything in the trash, so it cannot tell whether AI model files are in there. You can empty it in your file manager.".into());
+    }
+    None
 }
 
-/// The trash tool this system has: `gio` first, else `trash-empty`.
-fn trash_argv(runner: &dyn Runner) -> Option<Vec<String>> {
-    let works = |argv: &[&str]| runner.run(&argv.iter().map(|s| s.to_string()).collect::<Vec<_>>()).is_ok_and(|o| o.status == 0);
-    if works(&["gio", "version"]) {
-        Some(["gio", "trash", "--empty"].iter().map(|s| s.to_string()).collect())
-    } else if works(&["trash-empty", "--version"]) {
-        Some(["trash-empty", "-f"].iter().map(|s| s.to_string()).collect())
-    } else {
-        None
-    }
-}
+const OTHERS_FLATPAK: &str = " Somebody else on this PC may have apps of their own that use some of these; Lunaris cannot see that.";
 
 fn run_text(runner: &dyn Runner, argv: &[&str]) -> Option<(i32, String)> {
     let v: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
@@ -191,9 +220,9 @@ fn details_from(p: &Paths, mut children: Vec<(PathBuf, u64)>) -> Vec<Detail> {
     children.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let rest: u64 = children.iter().skip(MAX_DETAILS).fold(0u64, |a, c| a.saturating_add(c.1));
     let more = children.len().saturating_sub(MAX_DETAILS);
-    let mut v: Vec<Detail> = children.into_iter().take(MAX_DETAILS).map(|(path, size)| Detail { name: show(p, &path), size }).collect();
+    let mut v: Vec<Detail> = children.into_iter().take(MAX_DETAILS).map(|(path, size)| Detail::new(show(p, &path), size)).collect();
     if more > 0 {
-        v.push(Detail { name: format!("… and {more} more"), size: rest });
+        v.push(Detail::new(format!("… and {more} more"), rest));
     }
     v
 }
@@ -293,16 +322,35 @@ fn build(p: &Paths, cfg: &Config, runner: &dyn Runner, running: &[String], lock:
             }
             Method::EmptyTrash => {
                 let Look::Everything(hooks) = look else { continue };
-                let dir = trash_dir(p);
-                let Some(argv) = trash_argv(runner).filter(|_| dir.is_dir()) else { continue };
-                it.size = Some(trash_size(&dir));
-                it.at_least = true;
-                it.details = details_from(p, guard::measure(&dir.join("files")).children);
-                it.commands = vec![join(&argv)];
                 let places = (hooks.trashes)(p);
-                it.explain.push_str(&far_sentence(&places.far));
-                it.disabled_reason = trash_stays(&places).map(String::from);
-                st.act = Act::Trash { argv, dir };
+                if !places.look.iter().any(|d| d.is_dir()) {
+                    continue;
+                }
+                let linked = trash_link(&places.look);
+                match trashtool::find(runner, &trash_dir(p), &places) {
+                    _ if linked.is_some() => it.disabled_reason = linked,
+                    Ok(t) => {
+                        // Remembered before it is measured: what comes in between is shown but not agreed to.
+                        match (trash_refused(&places, &t.dirs), contents::contents(&t.dirs)) {
+                            (None, Some(shown)) => st.act = Act::Trash { tool: t.clone(), shown: shown.into() },
+                            (why, _) => it.disabled_reason = why.or_else(|| Some(CANNOT_TELL_WHAT.into())),
+                        }
+                        it.size = Some(trash_size(&t.dirs));
+                        it.upper_bound = t.at_most;
+                        it.details = details_from(p, t.dirs.iter().flat_map(|d| guard::measure(&d.join("files")).children).collect());
+                        it.commands = t.runs().iter().map(|a| join(a)).collect();
+                        if !t.gio {
+                            it.explain.push_str(&left_sentence(&places.far));
+                            it.explain.push_str(&open_sentence(&t.left));
+                        }
+                    }
+                    Err(_) if trash_size(&places.look) == 0 => continue,
+                    Err(why) => {
+                        it.size = Some(trash_size(&places.look));
+                        it.details = details_from(p, places.look.iter().flat_map(|d| guard::measure(&d.join("files")).children).collect());
+                        it.disabled_reason = Some(why);
+                    }
+                }
             }
             Method::PaccacheOld => {
                 let a = run_text(runner, &["paccache", "-dk2"]).and_then(|(_, t)| parse::dry_run(&t));
@@ -316,10 +364,10 @@ fn build(p: &Paths, cfg: &Config, runner: &dyn Runner, running: &[String], lock:
                 it.size = a.zip(b).map(|(a, b)| a.saved.saturating_add(b.saved));
                 if let (Some(a), Some(b)) = (a, b) {
                     if a.count > 0 {
-                        it.details.push(Detail { name: format!("Older versions of installed programs ({} files)", a.count), size: a.saved });
+                        it.details.push(Detail::new(format!("Older versions of installed programs ({} files)", a.count), a.saved));
                     }
                     if b.count > 0 {
-                        it.details.push(Detail { name: format!("Programs that are no longer installed ({} files)", b.count), size: b.saved });
+                        it.details.push(Detail::new(format!("Programs that are no longer installed ({} files)", b.count), b.saved));
                     }
                     if a.count == 0 && b.count == 0 {
                         it.disabled_reason = Some("Nothing to clean right now.".into());
@@ -361,7 +409,7 @@ fn build(p: &Paths, cfg: &Config, runner: &dyn Runner, running: &[String], lock:
                 let mut pairs: Vec<(String, Option<u64>)> = names.iter().map(|n| (n.clone(), sizes.get(n).copied())).collect();
                 pairs.sort_by(|a, b| b.1.unwrap_or(0).cmp(&a.1.unwrap_or(0)).then_with(|| a.0.cmp(&b.0)));
                 it.size = if list.is_none() || pairs.iter().any(|p| p.1.is_none()) { None } else { Some(pairs.iter().fold(0u64, |a, p| a.saturating_add(p.1.unwrap_or(0)))) };
-                it.details = pairs.iter().map(|(n, s)| Detail { name: n.clone(), size: s.unwrap_or(0) }).collect();
+                it.details = pairs.iter().map(|(n, s)| Detail::new(n.clone(), s.unwrap_or(0))).collect();
                 let ordered: Vec<String> = pairs.iter().map(|p| p.0.clone()).collect();
                 if let Ok(argv) = elevate::pacman_remove_exact(&ordered) {
                     it.commands = vec![join(&argv)];
@@ -378,6 +426,34 @@ fn build(p: &Paths, cfg: &Config, runner: &dyn Runner, running: &[String], lock:
                     it.disabled_reason = Some("The package manager is busy right now.".into());
                 }
                 st.act = Act::Orphans { names: pairs.into_iter().map(|(n, s)| (n, s.unwrap_or(0))).collect() };
+            }
+            Method::FlatpakParts => {
+                let Look::Everything(hooks) = look else { continue };
+                let parts = match crate::flatparts::read(runner, &hooks.root, unsafe { libc::getuid() }) {
+                    crate::flatparts::Listing::Absent => continue,
+                    crate::flatparts::Listing::Unread(why) => {
+                        it.disabled_reason = Some(why);
+                        vec![]
+                    }
+                    crate::flatparts::Listing::Parts(l) => {
+                        it.kept = l.kept;
+                        // Parts share files with each other and with ones that stay: the sum is the most that can come back.
+                        it.size = Some(l.go.iter().fold(0u64, |a, p| a.saturating_add(p.size)));
+                        it.upper_bound = true;
+                        if l.others {
+                            it.explain.push_str(OTHERS_FLATPAK);
+                        }
+                        if l.busy {
+                            it.disabled_reason = Some(crate::flatparts::BUSY.into());
+                        } else if l.go.is_empty() {
+                            it.disabled_reason = Some("Nothing to clean right now.".into());
+                        }
+                        l.go
+                    }
+                };
+                it.details = parts.iter().map(|p| Detail { name: p.name(), size: p.size, key: Some(p.reference_key()), note: Some(p.technical()) }).collect();
+                it.commands = crate::flatparts::uninstall_argvs(&parts).iter().map(|a| join(a)).collect();
+                st.act = Act::FlatpakParts { parts };
             }
             Method::JournalVacuum => {
                 it.size = exec::journal_bytes(runner);

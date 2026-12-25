@@ -1,0 +1,64 @@
+# Maintainer: Akiranai <https://github.com/akiranai>
+pkgname=lunaris
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Keeps an eye on your PC's health: heat, memory, drives, updates and what fills your storage"
+arch=('x86_64')
+url="https://github.com/akiranai/Lunaris"
+license=('MIT')
+depends=('cairo' 'dbus' 'gdk-pixbuf2' 'glib2' 'glibc' 'gtk3' 'hicolor-icon-theme' 'libgcc' 'libsoup3' 'polkit' 'systemd' 'webkit2gtk-4.1' 'xdg-utils')
+makedepends=('cargo')
+checkdepends=('nodejs')
+optdepends=('pacman-contrib: look for updates, clear old downloaded packages'
+            'udisks2: drive health, self-tests, mount and unmount'
+            'pipewire-audio: alert sounds'
+            'iproute2: the Network page'
+            'gvfs: empty the trash'
+            'trash-cli: empty the trash without gvfs'
+            'upower: batteries of Bluetooth devices'
+            'headsetcontrol: batteries of wireless headsets with their own dongle'
+            'snapper: the Snapshots page'
+            'flatpak: Flatpak apps on the Apps page'
+            'hyprland: game sessions'
+            'mangohud: in-game overlay and frame rate history'
+            'ttf-cormorant: the font of the headings'
+            'ttf-manrope: the font of everything else (from the AUR)')
+install=lunaris.install
+# Link-time optimisation of the C parts does not go together with Rust's own; the program is stripped by cargo.
+options=('!lto' '!debug')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+# Put in the real sum with `updpkgsums` once the version is tagged.
+sha256sums=('SKIP')
+
+prepare() {
+  cd "Lunaris-$pkgver/src-tauri"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+}
+
+build() {
+  cd "Lunaris-$pkgver/src-tauri"
+  CARGO_TARGET_DIR=target cargo build --frozen --release
+}
+
+check() {
+  cd "Lunaris-$pkgver"
+  # No test needs a session, a window, the network or a real home folder.
+  (cd src-tauri && CARGO_TARGET_DIR=target cargo test --frozen --lib)
+  node --test renderer/tests/*.test.mjs
+}
+
+package() {
+  cd "Lunaris-$pkgver"
+  install -Dm755 src-tauri/target/release/lunaris "$pkgdir/usr/bin/lunaris"
+  install -Dm644 -t "$pkgdir/usr/share/lunaris/sounds" packaging/sounds/*.wav
+  sed 's|@EXEC@|lunaris|' packaging/lunaris.desktop | install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/lunaris.desktop"
+  install -Dm644 packaging/icons/lunaris.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/lunaris.svg"
+  install -Dm644 packaging/icons/lunaris.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/lunaris.png"
+  local px
+  for px in 32 64 128 512; do
+    install -Dm644 "packaging/icons/lunaris-$px.png" "$pkgdir/usr/share/icons/hicolor/${px}x${px}/apps/lunaris.png"
+  done
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  # No start-up entry: whether it starts with the PC is each person's own choice, in Settings.
+}

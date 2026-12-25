@@ -1,11 +1,13 @@
 //! The running tally behind the Network page: bytes per program since the page was opened.
 
 use super::parse::{parse_ss, Conn};
+use crate::procs::Names;
 use crate::runner::Runner;
 use serde::Serialize;
-use std::collections::hash_map::DefaultHasher;
+use std::collections::hash_map::{DefaultHasher, Entry};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::path::Path;
 use std::sync::Mutex;
 
 pub const OTHER: &str = "Other programs (not yours)";
@@ -43,6 +45,8 @@ struct State {
     totals: HashMap<String, (u64, u64)>,
     since_s: i64,
     started: bool,
+    /// The names of the processes that hold connections, looked up once (with the start time, as an id is used again).
+    names: HashMap<u32, (u64, String)>,
 }
 
 #[derive(Default)]
@@ -68,7 +72,7 @@ impl Watch {
     }
 
     /// Looks at the connections now. `reset` (the page just opened) starts a new count at zero.
-    pub fn poll(&self, runner: &dyn Runner, reset: bool, now_s: i64) -> View {
+    pub fn poll(&self, runner: &dyn Runner, names: &Names, proc_root: &Path, reset: bool, now_s: i64) -> View {
         let argv = vec![SS.to_string(), "-Htinp".to_string()];
         let out = match runner.run(&argv) {
             Ok(o) if o.status == 0 => o,
@@ -76,8 +80,29 @@ impl Watch {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return self.unavailable(NO_SS, false, now_s),
             Err(_) => return self.unavailable(SS_FAILED, true, now_s),
         };
-        let conns = parse_ss(&String::from_utf8_lossy(&out.stdout));
+        let mut conns = parse_ss(&String::from_utf8_lossy(&out.stdout));
+        self.name_programs(&mut conns, names, proc_root);
         self.update(&conns, reset, now_s)
+    }
+
+    /// Calls every program what the other lists call it, so the parts of one app are one row here too. The processes
+    /// are only looked at when one holds a connection that was not there before. A name stays as it is while the
+    /// process runs: what was counted under it would otherwise be split over two rows.
+    fn name_programs(&self, conns: &mut [Conn], names: &Names, proc_root: &Path) {
+        let mut known = std::mem::take(&mut self.state().names);
+        let mut kept: HashMap<u32, (u64, String)> = HashMap::new();
+        let mut snap = None;
+        for c in conns.iter_mut().filter(|c| !c.is_loopback()) {
+            let Some(pid) = c.pid else { continue };
+            if let Entry::Vacant(e) = kept.entry(pid) {
+                let Some(start) = crate::procs::start_of(proc_root, pid) else { continue };
+                let old = known.remove(&pid).filter(|k| k.0 == start).map(|k| k.1);
+                let Some(name) = old.or_else(|| names.of(snap.get_or_insert_with(|| names.snapshot(proc_root)), pid)) else { continue };
+                e.insert((start, name));
+            }
+            c.program = kept.get(&pid).map(|k| k.1.clone());
+        }
+        self.state().names = kept;
     }
 
     fn unavailable(&self, note: &str, available: bool, now_s: i64) -> View {
@@ -89,7 +114,7 @@ impl Watch {
     pub fn update(&self, conns: &[Conn], reset: bool, now_s: i64) -> View {
         let mut g = self.state();
         if reset || !g.started {
-            *g = State { since_s: now_s, ..State::default() };
+            *g = State { since_s: now_s, names: std::mem::take(&mut g.names), ..State::default() };
         }
         let baseline = !g.started;
         g.started = true;
@@ -144,7 +169,7 @@ mod tests {
     use crate::runner::FakeRunner;
 
     fn c(prog: Option<&str>, local: &str, remote: &str, sent: u64, received: u64) -> Conn {
-        Conn { program: prog.map(String::from), local: local.into(), remote: remote.into(), sent, received }
+        Conn { program: prog.map(String::from), pid: None, local: local.into(), remote: remote.into(), sent, received }
     }
 
     fn row<'a>(v: &'a View, name: &str) -> &'a ProgramRow {
@@ -228,17 +253,34 @@ mod tests {
     }
 
     #[test]
+    fn programs_have_the_names_of_the_other_lists_and_their_parts_are_one_row() {
+        let t = crate::procs::trees::Tree::load("steam-launcher");
+        let ss = |held: &[(u32, &str)]| held.iter().enumerate().map(|(i, (pid, comm))| format!("ESTAB 0 0 192.0.2.1:{i} 198.51.100.1:443 users:((\"{comm}\",pid={pid},fd=1))\n\t cubic bytes_sent:10 bytes_received:20\n")).collect::<String>();
+        let (w, names) = (Watch::default(), Names::default());
+        let poll = |held: &[(u32, &str)], reset| w.poll(&FakeRunner::new().reply(&["/usr/bin/ss"], 0, ss(held).as_bytes(), b""), &names, t.path(), reset, 1);
+        let called = |v: &View| v.rows.iter().map(|r| (r.name.clone(), r.connections)).collect::<Vec<_>>();
+        let v = poll(&[(5033, "CrBrowserMain"), (5034, "Agent.exe"), (5010, "steam"), (5040, "Quest.exe")], true);
+        assert_eq!(called(&v), [("Battle.net".into(), 2), ("Quest".into(), 1), ("Steam".into(), 1)]);
+        // Known processes cost no second look, and a gone one keeps the name `ss` gave.
+        let reads = names.slow_reads();
+        let v = poll(&[(5033, "CrBrowserMain"), (5010, "steam"), (9999, "gone")], false);
+        assert_eq!(names.slow_reads(), reads);
+        assert!(called(&v).contains(&("gone".into(), 1)), "{:?}", called(&v));
+    }
+
+    #[test]
     fn it_runs_ss_with_a_fixed_command_and_says_so_when_ss_is_missing_or_fails() {
         let text = b"ESTAB 0 0 192.0.2.1:1 198.51.100.1:443 users:((\"a\",pid=1,fd=1))\n\t cubic bytes_sent:5 bytes_received:6\n";
         let r = FakeRunner::new().reply(&["/usr/bin/ss"], 0, text, b"");
         let w = Watch::default();
-        let v = w.poll(&r, true, 10);
+        let (n, p) = (Names::default(), Path::new("/nonexistent"));
+        let v = w.poll(&r, &n, p, true, 10);
         assert!(v.available && v.rows.len() == 1);
         assert_eq!(r.calls(), vec![vec!["/usr/bin/ss".to_string(), "-Htinp".to_string()]]);
-        let none = w.poll(&FakeRunner::new(), false, 11);
+        let none = w.poll(&FakeRunner::new(), &n, p, false, 11);
         assert!(!none.available);
         assert_eq!(none.note.as_deref(), Some(NO_SS));
-        let bad = w.poll(&FakeRunner::new().reply(&["/usr/bin/ss"], 1, b"", b"boom"), false, 12);
+        let bad = w.poll(&FakeRunner::new().reply(&["/usr/bin/ss"], 1, b"", b"boom"), &n, p, false, 12);
         assert!(bad.available);
         assert_eq!(bad.note.as_deref(), Some(SS_FAILED));
     }

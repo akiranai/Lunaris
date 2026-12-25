@@ -25,7 +25,7 @@ pub const SNAP_BYTES_OVER: u64 = 50_000_000_000;
 const DAY: i64 = 86_400;
 
 fn card(kind: &'static str, text: String, why: &str, page: &'static str, page_arg: Option<&str>, button: &'static str) -> Card {
-    Card { kind, text, why: why.to_string(), page, page_arg: page_arg.map(str::to_string), button, copy: None, extra: None, can_hide_for_good: !super::hide::safety(kind), hide_days: (super::hide::not_now_s(kind) / super::hide::DAY_S) as u32, severity: 1, covers: Vec::new(), help: false, fans: Vec::new() }
+    Card { kind, text, why: why.to_string(), page, page_arg: page_arg.map(str::to_string), button, copy: None, extra: None, can_hide_for_good: !super::hide::safety(kind), hide_days: (super::hide::not_now_s(kind, 1) / super::hide::DAY_S) as u32, severity: 1, covers: Vec::new(), help: false, fans: Vec::new() }
 }
 
 fn hours(h: f32) -> String {
@@ -98,7 +98,9 @@ pub fn file_errors(f: &Facts) -> Option<Card> {
     let text = open.iter().map(|(d, c)| format!("{}: {} {}", d.model, c.line, c.note)).collect::<Vec<_>>().join(" ");
     let command = open.iter().find_map(|(_, c)| c.command.clone());
     let how = match command.as_deref() {
-        Some(c) if c.contains("btrfs") => "The command below checks every file on the drive. It only reads, changes nothing and may take a while. If it reports uncorrectable errors, the Logs page names the files. It counts damaged spots again, so the number can rise.",
+        Some(c) if c.contains("btrfs") => "The command below checks every file on the drive. It only reads, changes nothing and may take a while. If it reports uncorrectable errors, the logs name the files. It counts damaged spots again, so the number can rise.",
+        None if open.iter().any(|(_, c)| c.check.as_ref().is_some_and(|k| k.places > 0)) => "The Drives page names the damaged files where the system gave their names, and says how to get good copies back. Then check again there.",
+        None if open.iter().any(|(_, c)| c.check.as_ref().is_some_and(|k| k.can)) => "The Drives page has a button that checks every file on the drive and then names the damaged ones.",
         Some(_) => "Unmount the drive in Storage first; the command below then checks it. It only reads, changes nothing and may take a while.",
         None => "The Drives page says how it can be checked.",
     };
@@ -107,6 +109,21 @@ pub fn file_errors(f: &Facts) -> Option<Card> {
     c.severity = if risen { 2 } else { 1 };
     c.covers = covers;
     Some(c)
+}
+
+/// The files on the main drive were not checked for a month, or no check is known. Silent while something is wrong with
+/// them already: `file_errors` says so and names the same button.
+pub fn files_check(f: &Facts, now_s: i64) -> Option<Card> {
+    use crate::health::fscount::Level;
+    let due = f.files_due?;
+    if f.verdicts.unwrap_or_default().iter().flat_map(|d| &d.files).any(|c| c.level != Level::Quiet && c.volume.as_ref() == Some(&due.id)) {
+        return None;
+    }
+    let text = match due.last {
+        Some(t) => format!("The files on your main drive were last checked for damage {} days ago.", (now_s - t).max(0) / DAY),
+        None => "Lunaris does not know when all the files on your main drive were last checked for damage.".into(),
+    };
+    Some(card("files_check", text, "A check reads every file and finds a damaged one before you need it. You start it on the Drives page; it asks for your password.", "drives", None, "Open Drives"))
 }
 
 /// Apps over 500 MB not used in 3 months, only where what Lunaris has seen covers 3 months.
@@ -143,7 +160,7 @@ pub fn log_errors(f: &Facts) -> Option<Card> {
         (None, Some((src, n))) => format!("{src} reported the same error {n} times today."),
         (None, None) => return None,
     };
-    Some(card("log_errors", text, "Something may not be working as it should; the Logs page shows what was written and when.", "logs", None, "Open Logs"))
+    Some(card("log_errors", text, "Something may not be working as it should; the logs show what was written and when.", "problems", Some("tab=logs"), "Look in the logs"))
 }
 
 /// Start-up (not counting the disk-password wait) takes over 30 seconds.
@@ -161,7 +178,7 @@ pub fn service_failed(f: &Facts) -> Option<Card> {
     let names = f.failed_owner?;
     let first = names.first()?;
     let text = if names.len() == 1 { format!("The background service {first}, which you switched on, has failed.") } else { format!("{first} and {} more background services you switched on have failed.", names.len() - 1) };
-    Some(card("service_failed", text, "It is not doing its job. Startup shows it, and Logs says why it stopped.", "startup", None, "Open Startup"))
+    Some(card("service_failed", text, "It is not doing its job. Startup shows it. What its log says is on Problems, under From the logs.", "startup", None, "Open Startup"))
 }
 
 /// The processor or graphics card ran above its alert level for over an hour in the last week.
@@ -177,7 +194,7 @@ pub fn hot_hour(f: &Facts, now_s: i64) -> Option<Card> {
         }
     }
     let arg = format!("metric={}", metric?);
-    Some(card("hot_hour", parts.join(" "), "Long spells of heat wear parts out and slow the computer down. History shows when it happened.", "history", Some(&arg), "Open History"))
+    Some(card("hot_hour", parts.join(" "), "A part slows itself down when it gets too hot. Dust and a blocked vent are the usual cause. History shows when it happened.", "history", Some(&arg), "Open History"))
 }
 
 /// Memory was over 90 % full for over an hour in the last week.
@@ -244,19 +261,19 @@ pub fn temp_trend(f: &Facts) -> Option<Card> {
     Some(card("temp_trend", text, "A computer that runs warmer than it used to often needs its fans and vents cleaned.", "history", Some("metric=cpu_temp"), "Open History"))
 }
 
-/// Fan and voltage readings are locked, and unlocking can actually help: the processor power
-/// reading has its copy-only line, and fans and voltages only when the board's driver exists to be loaded.
+/// Readings are locked, and unlocking can actually help: the processor power reading has its copy-only line,
+/// and fans and voltages only when there is a driver that could show them and was not tried in vain.
 pub fn sensors_locked(f: &Facts) -> Option<Card> {
-    let locked = f.locked.filter(|l| !l.is_empty())?;
-    let watts = locked.iter().any(|l| l.id == "cpu_watts");
-    let board = f.board_driver && locked.iter().any(|l| l.id == "fans" || l.id == "board_volts");
-    let text = match (board, watts) {
-        (true, true) => "Fan, voltage and processor power readings are locked on this computer.",
-        (true, false) => "Fan and voltage readings are locked on this computer.",
-        (false, true) => "The processor power reading is locked on this computer.",
-        (false, false) => return None,
+    let can = |id: &str| f.locked.is_some_and(|l| l.iter().any(|l| l.can_unlock && l.id == id));
+    let (fans, volts, watts) = (can("fans"), can("board_volts"), can("cpu_watts"));
+    let words: Vec<&str> = [(fans, "fan"), (volts, "voltage"), (watts, "processor power")].iter().filter(|(on, _)| *on).map(|(_, w)| *w).collect();
+    let text = match words.as_slice() {
+        [] => return None,
+        [one] => format!("The {one} readings are locked on this computer."),
+        [rest @ .., last] => format!("The {} and {last} readings are locked on this computer.", rest.join(", ")),
     };
-    Some(card("sensors_locked", text.to_string(), "Unlocking shows them. It asks for your password once, and lasts until the next restart.", "settings", Some("unlock"), "Unlock more sensors"))
+    let why = if fans || volts { "Loading a sensor driver may show what the board measures. It asks for your password once, and lasts until the next restart." } else { "Lunaris has a line that unlocks it. You paste it into a terminal yourself." };
+    Some(card("sensors_locked", text, why, "tools", Some("unlock"), "Unlock more sensors"))
 }
 
 /// A snapshot list loaded this session holds over 50, or over 50 GB that deleting would free.
@@ -296,7 +313,7 @@ pub fn start_line(f: &Facts) -> Option<Card> {
     if a.includes_unread {
         why.push_str(" Lunaris reads only the main config file, not the files it loads, so use Check again after adding the line.");
     }
-    let mut c = card("start_line", "Lunaris does not start with the PC.".to_string(), &why, "settings", Some("start"), "Open Settings");
+    let mut c = card("start_line", "Lunaris does not start with the PC.".to_string(), &why, "settings", Some("at=start"), "Open Settings");
     c.copy = a.line.clone();
     Some(c)
 }
@@ -404,7 +421,7 @@ pub fn after_update(f: &Facts, now_s: i64) -> Option<Card> {
     } else {
         format!("Since the update on {date}: {}", parts.join(" "))
     };
-    let (page, button, arg) = ("logs", "Open Logs", None);
+    let (page, button, arg) = ("problems", "Look in the logs", Some("tab=logs"));
     let mut c = card("after_update", text, "Lunaris compared what fails now with what failed just before the update. It looks again only once after each update.", page, arg, button);
     if let Some((pre, post, _)) = &a.snapshot {
         c.extra = Some(super::Extra { text: format!("A snapshot was taken just before this update (number {pre}) and one just after (number {post}). If something broke, you can go back to the earlier one."), page: "snapshots", page_arg: None, button: "Open Snapshots" });
@@ -413,7 +430,7 @@ pub fn after_update(f: &Facts, now_s: i64) -> Option<Card> {
 }
 
 /// The last game session, for a day after it ended: plain numbers, and a judgement only when a temperature
-/// passed the owner's own heads-up level. Never while a game is fullscreen.
+/// passed its alert level. Never while a game is fullscreen.
 pub fn game_recap(f: &Facts) -> Option<Card> {
     let g = f.game.filter(|g| !g.open)?;
     let text = crate::games::recap_text(&g.record, g.cpu_limit, g.gpu_limit);
@@ -455,8 +472,36 @@ pub fn crash_loop(f: &Facts) -> Option<Card> {
         e.0 += 1;
     }
     let (program, (n, signal)) = count.into_iter().filter(|(p, (n, _))| *n >= CRASH_LOOP_TIMES && *p != "a program").max_by_key(|(p, (n, _))| (*n, std::cmp::Reverse(*p)))?;
-    let text = format!("{program} has crashed {n} times today ({signal}).");
-    Some(card("crash_loop", text, "A program that keeps stopping on its own usually has a broken setting, a bad update or a failing add-on. The Logs page lists each crash.", "logs", None, "Open Logs"))
+    let why = crate::crashes::signal_sentence(signal);
+    let text = format!("{program} has crashed {n} times today.{}{why}", if why.is_empty() { "" } else { " " });
+    Some(card("crash_loop", text, "A program that keeps stopping on its own usually has a broken setting, a bad update or a failing add-on. The logs list each crash.", "problems", Some("tab=logs"), "Look in the logs"))
+}
+
+// ---- Version 12: restart, settings files left by updates, firmware ----
+
+/// A running part is older than the installed one (`updates::restart` decides). No button to restart.
+pub fn restart_needed(f: &Facts) -> Option<Card> {
+    let n = f.restart?;
+    let mut c = card("restart_needed", n.text(), n.until_then(), "apps", Some("updates"), "Open Apps");
+    c.severity = n.severity();
+    c.can_hide_for_good = !super::hide::day_only(c.kind, c.severity);
+    c.hide_days = (super::hide::not_now_s(c.kind, c.severity) / super::hide::DAY_S) as u32;
+    Some(c)
+}
+
+pub fn settings_files(f: &Facts) -> Option<Card> {
+    let n = f.settings_files.filter(|n| *n > 0)?;
+    let text = if n == 1 { "1 settings file is waiting after updates.".to_string() } else { format!("{n} settings files are waiting after updates.") };
+    Some(card("settings_files", text, "An update left new settings beside yours, or set yours aside. The Apps page lists each file and what differs; Lunaris changes none of them.", "apps", Some("updates"), "Open Apps"))
+}
+
+pub fn firmware_update(f: &Facts) -> Option<Card> {
+    let text = match f.firmware? {
+        [] => return None,
+        [one] => format!("A firmware update is waiting for {one}."),
+        [first, rest @ ..] => format!("Firmware updates are waiting for {first} and {} more.", rest.len()),
+    };
+    Some(card("firmware_update", text, "The Apps page shows the versions and the command to run yourself. Keep the PC on power while it installs.", "apps", Some("updates"), "Open Apps"))
 }
 
 #[cfg(test)]

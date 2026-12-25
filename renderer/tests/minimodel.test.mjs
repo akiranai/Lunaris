@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { miniDials, worstState, worst } from '../js/lib/minimodel.js';
 
-const limits = { cpu_temp: { enabled: true, notice: 80, alarm: 90 }, gpu_temp: { enabled: true, notice: 80, alarm: 90 }, memory: { enabled: true, notice: 85, alarm: 95 }, disk: { enabled: true, notice: 85, alarm: 95 }, drive_temp: { enabled: true, notice: 60, alarm: 70 } };
+const limits = { memory: { enabled: true, notice: 85, alarm: 95 }, disk: { enabled: true, notice: 85, alarm: 95 } };
 const sample = (over = {}) => ({
   cpu: { load_pct: 22, temp_c: 54 },
   gpus: [{ kind: 'integrated', load_pct: 3, temp_c: 40 }, { kind: 'discrete', load_pct: 39, temp_c: 50 }],
@@ -23,13 +23,15 @@ test('a missing card or drive shows a dash and an empty dial', () => {
   assert.deepEqual([d[1].label, d[1].value, d[3].label, d[3].value], ['—', 0, '—', 0]);
 });
 
-test('the worst state is the highest level of any dial or drive heat', () => {
+test('the worst state is the highest level of any dial or of any part that is hot', () => {
+  const hot = (heat, over) => worstState(sample(over), { ...limits, heat });
   assert.equal(worstState(sample(), limits), 'calm');
-  assert.equal(worstState(sample({ cpu: { load_pct: 5, temp_c: 82 } }), limits), 'warn');
+  assert.equal(hot({ cpu: 'Notice', worst: 'Notice' }), 'warn');
+  assert.equal(miniDials(sample(), { ...limits, heat: { cpu: 'Notice', gpu: 'Alarm' } }).map((x) => x.level).join(), 'warn,alarm,calm,calm');
+  assert.equal(hot({ cpu: null, worst: null }, { cpu: { load_pct: 5, temp_c: 99 } }), 'calm', 'no alert, no colour');
   assert.equal(worstState(sample({ mem: { used_kb: 960, total_kb: 1000 } }), limits), 'alarm');
-  assert.equal(worstState(sample({ drives: [{ mount: '/', used_bytes: 10, total_bytes: 100, temp_c: 72 }] }), limits), 'alarm');
-  // an alert that is switched off never colours the edge
-  assert.equal(worstState(sample({ cpu: { load_pct: 5, temp_c: 99 } }), { ...limits, cpu_temp: { enabled: false, notice: 80, alarm: 90 } }), 'calm');
+  // A drive or a second card has no dial of its own heat: the rim shows it.
+  assert.equal(hot({ cpu: null, gpu: null, worst: 'Alarm' }), 'alarm');
   assert.equal(worstState(sample(), {}), 'calm');
   assert.equal(worst(['calm', 'warn', 'calm']), 'warn');
 });

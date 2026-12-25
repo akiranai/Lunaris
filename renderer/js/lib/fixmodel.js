@@ -1,6 +1,6 @@
-// Pure parts of the guided fix on Advice cards: what a step does when its button is pressed, which Startup row a
+// Pure parts of the guided fix on the cards of Problems: what a step does when its button is pressed, which Startup row a
 // service belongs to, and the checklist's state (kept for this session only, never saved).
-import { hashFor } from './pagearg.js';
+import { addressFor } from './route.js';
 
 export const FIX_BUTTON = 'Help me fix this';
 export const EXPLAIN_NOTE = 'Lunaris sends nothing anywhere. This is only text on your clipboard for you to paste into whatever assistant you like.';
@@ -9,7 +9,7 @@ export const NO_GUIDE = 'There is no guide for this any more: the facts it was b
 
 /** What pressing a step's button does: exactly one thing. */
 export function stepAction(step) {
-  if (step?.kind === 'open_page' && typeof step.page === 'string') return { type: 'hash', hash: hashFor(step.page, step.arg || null) };
+  if (step?.kind === 'open_page' && typeof step.page === 'string') return { type: 'hash', hash: addressFor(step.page, step.arg || null) };
   if (step?.kind === 'copy_command' && typeof step.text === 'string') return { type: 'copy', text: step.text };
   if (step?.kind === 'do_action') {
     if (step.action === 'switch_service_off' && typeof step.unit === 'string') return { type: 'switch', unit: step.unit };
@@ -35,6 +35,7 @@ export function findServiceRow(info, unit) {
   if (!row) return { problem: 'That service is not in the Startup list. Open Startup to look for it.' };
   if (row.locked) return { problem: 'Lunaris does not switch this one; it is part of the desktop. Open Startup to see why.' };
   if (!row.enabled) return { problem: 'It is already switched off.' };
+  if (row.no_switch) return { problem: row.no_switch };
   return { row };
 }
 

@@ -422,12 +422,12 @@ fn the_slow_facts_are_read_once_and_the_window_list_and_desktop_entries_are_not_
         HashSet::from(["kitty".to_string()])
     }));
     busy.list_as(t.path(), 4000, 1000);
-    let first = busy.cache.lock().unwrap().slow_reads;
+    let first = busy.names.slow_reads();
     assert!(first > 0);
     for _ in 0..3 {
         busy.list_as(t.path(), 4000, 1000);
     }
-    assert_eq!(busy.cache.lock().unwrap().slow_reads, first, "no program file or precise memory read again within ten seconds");
+    assert_eq!(busy.names.slow_reads(), first, "no program file or precise memory read again within ten seconds");
     assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "the desktop is asked about windows every four seconds, not every tick");
     assert_eq!(entries.load(std::sync::atomic::Ordering::SeqCst), 1, "desktop entries are read once a minute");
 }

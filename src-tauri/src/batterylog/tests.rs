@@ -477,7 +477,7 @@ fn the_store_follows_the_sample_writes_on_a_worker_and_never_while_told_to_skip(
     };
     log.feed(&sample(T0, None, true));
     log.feed(&sample(T0, Some(50), false));
-    assert!(log.lock().devices.is_empty(), "a reading without a level, or the computer's own battery, is not logged");
+    assert!(log.lock().devices.is_empty(), "a reading without a level, or of something that is no device, is not logged");
     log.feed(&sample(T0, Some(50), true));
     assert_eq!(log.rows(T0)[0].level, Some(50));
     log.tick(T0, || true);
@@ -574,11 +574,38 @@ fn the_largest_log_there_can_be_is_read_back_whole() {
     let now = T0 + 90 * DAY;
     // The longest names and numbers the log can hold.
     let points: Vec<Pt> = (0..MAX_POINTS as i64).map(|i| Pt(now - (MAX_POINTS as i64 - i) * 1200, 100, false)).collect();
-    let devices = (0..MAX_DEVICES).map(|i| Device { key: format!("dev-{i:012x}"), label: "\u{1f3a7}".repeat(64), points: points.clone(), last_seen: now, fired: Some((now, now)) }).collect();
-    let d = Data { devices, salt: random_salt() };
+    let list = |n: usize| -> Vec<Device> { (0..n).map(|i| Device { key: format!("dev-{i:012x}"), label: "\u{1f3a7}".repeat(64), points: points.clone(), last_seen: now, fired: Some((now, now)) }).collect() };
+    let d = Data { devices: list(MAX_DEVICES), computer: list(MAX_OWN), salt: random_salt() };
     save(&f, &d).unwrap();
     assert!(std::fs::metadata(&f).unwrap().len() <= MAX_FILE_BYTES);
     let back = load(&f, now);
     assert_eq!((back.devices.len(), back.devices.iter().map(|x| x.points.len()).sum::<usize>()), (MAX_DEVICES, MAX_DEVICES * MAX_POINTS));
-    assert_eq!(back.salt, d.salt);
+    assert_eq!((back.salt, back.computer.len()), (d.salt, MAX_OWN));
+}
+
+#[test]
+fn a_laptops_own_battery_has_a_log_of_its_own_and_never_an_evening_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join(FILE);
+    let log = BatteryLog::open(f.clone(), T0);
+    let mut s = crate::sample::Collector::new(crate::sample::testutil::fixture("sysroot-minimal"), vec![]).collect(T0 * 1000);
+    let laptop = |percent| Battery { name: "BAT0".into(), label: "Laptop battery".into(), percent: Some(percent), kind: Kind::Computer, status: "Discharging".into(), own: Some(Own { health_pct: Some(88), ..Default::default() }), ..Default::default() };
+    // From 60 down to 12 in the hours before nine in the evening: a mouse would get a card for that.
+    let nine = T0 + 21 * 3600;
+    for i in 0..=24 {
+        s.t_ms = (nine - (24 - i) * 1800) * 1000;
+        s.batteries = vec![laptop((60 - 2 * i) as u8)];
+        log.feed(&s);
+    }
+    assert!(log.evening(nine).is_empty() && log.lock().devices.is_empty());
+    let row = log.rows_now(&s.batteries, nine).remove(0);
+    assert_eq!((row.kind, row.chart, row.level, row.own.as_ref().and_then(|o| o.health_pct)), (Kind::Computer, true, Some(12), Some(88)));
+    let h = log.history(&row.key, nine).unwrap();
+    assert_eq!((h.points.len(), h.row.kind, h.projection), (25, Kind::Computer, None));
+    // It is kept over a restart. An older version, which knows only `devices`, finds no wireless device in it.
+    log.flush(nine);
+    assert_eq!(BatteryLog::open(f.clone(), nine).rows(nine).len(), 1);
+    let file: serde_json::Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+    assert_eq!(file["devices"], serde_json::json!([]));
+    assert!(!file.to_string().contains("BAT0"));
 }

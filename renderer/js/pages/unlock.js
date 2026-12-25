@@ -1,10 +1,10 @@
-// "Unlock more sensors": a panel opened from the locked tiles on the Overview and
+// "Unlock more sensors": a panel opened from the locked line on the Overview and
 // from Settings. One password prompt loads the board's sensor driver until the
 // next restart; the lines that make it permanent are shown to copy, never run.
 // Everything from the backend goes in with textContent only.
 import { call } from '../api.js';
 import { visibility } from '../lib/visibility.js';
-import { describe, copyBlock } from '../lib/unlocktext.js';
+import { describe, offerText, copyBlock } from '../lib/unlocktext.js';
 
 const POLL_MS = 700;
 
@@ -51,10 +51,10 @@ function drawBoard(u) {
   const box = u.board;
   box.replaceChildren();
   box.append(h('h3', null, 'Fans and board voltages'));
-  box.append(h('p', null, 'Lunaris can ask the computer to load your motherboard\'s sensor driver. That makes fan speeds and some voltages readable.'));
-  box.append(h('p', 'muted', 'It stays loaded until you restart, and nothing is written to disk. Your password is asked once.'));
-
   const d = describe(state);
+  const offer = offerText(info, d);
+  offer.intro.forEach((t, i) => box.append(h('p', i ? 'muted' : null, t)));
+
   const live = info.fans > 0 || info.volts > 0;
   if (live && !d.done) {
     box.append(h('p', 'ul-live', `Readings are already coming in: ${info.fans} fan${info.fans === 1 ? '' : 's'} and ${info.volts} named voltage${info.volts === 1 ? '' : 's'}.`));
@@ -73,18 +73,20 @@ function drawBoard(u) {
   }
   box.append(status);
 
-  const canTry = !d.busy && (!d.done || d.again);
-  const tryBtn = button('Try it now (asks for your password)', 'btn', () => start(u));
-  tryBtn.disabled = u.starting;
-  if (canTry) box.append(tryBtn);
+  if (offer.button) {
+    const tryBtn = button(offer.button, 'btn', () => start(u));
+    tryBtn.disabled = u.starting;
+    box.append(tryBtn);
+  }
 
-  if (d.works || (live && !d.done)) {
+  // Only while the driver is loaded: then it is known to be the right one.
+  if (info.board_permanent && (d.works || (live && !d.done))) {
     box.append(h('h4', 'ul-sub', 'Keep it after a restart'));
     box.append(h('p', 'muted', 'Lunaris never changes system files. If you want this to stay, paste this into a terminal yourself:'));
     box.append(copyLine('Make it permanent', info.board_permanent));
     box.append(copyLine('Undo it later', info.board_undo));
   }
-  box.append(h('p', 'muted ul-foot', 'Voltages are shown only where the board names them, as reported by the board. Fan speeds are shown as reported.'));
+  if (live || info.offer) box.append(h('p', 'muted ul-foot', 'Voltages are shown only where the board names them, as reported by the board. Fan speeds are shown as reported.'));
 }
 
 function drawWatts(u) {
@@ -93,7 +95,7 @@ function drawWatts(u) {
   box.replaceChildren();
   box.append(h('h3', null, 'Processor watts'));
   if (!info.cpu_watts_locked) {
-    box.append(h('p', 'muted', 'Processor power use is already readable here.'));
+    box.append(h('p', 'muted', info.cpu_watts_absent ? "This computer does not report the processor's power use." : 'Processor power use is already readable here.'));
     return;
   }
   box.append(h('p', null, 'Reading the processor\'s power use needs a one-time system rule. Lunaris cannot make it for you; paste this into a terminal yourself:'));
@@ -110,8 +112,9 @@ function draw(u) {
 async function refreshInfo(u) {
   try {
     const i = await call('unlock_info');
-    if (open === u) { u.info = i; draw(u); }
+    if (open === u) u.info = i;
   } catch { /* the old figures stay */ }
+  if (open === u) draw(u);
 }
 
 /** Follows the backend until the try is over; stops while the window is hidden and resumes on show. */
@@ -130,8 +133,8 @@ function follow(u) {
       u.error = String(e);
     }
     if (dead || open !== u) return;
-    draw(u);
-    if (describe(u.state).busy) timer = setTimeout(tick, POLL_MS);
+    // The end is drawn together with what can be tried next.
+    if (describe(u.state).busy) { draw(u); timer = setTimeout(tick, POLL_MS); }
     else { u.stopFollow?.(); refreshInfo(u); }
   };
   const off = visibility.subscribe((hidden) => { if (!hidden && timer == null && !dead) tick(); });
@@ -182,7 +185,7 @@ export async function openUnlock() {
   try {
     u.info = await call('unlock_info');
   } catch {
-    u.info = { fans: 0, volts: 0, cpu_watts_locked: false, board_permanent: '', board_undo: '', watts_permanent: '', watts_undo: '', watts_note: '' };
+    u.info = { fans: 0, volts: 0, offer: null, tried: false, cpu_watts_locked: false, cpu_watts_absent: false, board_permanent: null, board_undo: '', watts_permanent: '', watts_undo: '', watts_note: '' };
     u.msg.textContent = 'Could not look at the sensors just now.';
   }
   if (open !== u) return;

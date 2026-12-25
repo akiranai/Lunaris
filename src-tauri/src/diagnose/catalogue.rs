@@ -72,6 +72,27 @@ macro_rules! full_after {
     };
 }
 
+/// What most of the plain notes share: harmless, and it stays that.
+const NOTE: Family = Family { id: "", title: "", rules: &[], verdict: H, floor: H, ceiling: H, data_loss: false, raise_when_repeated: false, startup_only: false, needs: &[], what: "", impact: "", harmless_reason: None, steps: steps_none };
+/// Worth a look, however often it comes.
+const LOOK: Family = Family { verdict: L, floor: L, ceiling: L, ..NOTE };
+
+// Drivers from outside the kernel that are common and known (`<n>` stands for the digits in a name): graphics cards,
+// virtual machines, ZFS, Wi-Fi and network chips, game controllers, keyboards, cameras, sensors and laptops.
+macro_rules! known_drivers {
+    () => {
+        r"nvidia(?:_(?:drm|modeset|uvm|peermem|fs))?|amdgpu|vbox(?:drv|netflt|netadp|pci|guest|sf|video)|vmmon|vmnet|zfs|spl|v<n>l<n>loopback|evdi|kvmfr|vendor_reset|wl|r<n>(?:au|bu|cu|eu)?|rtl?<n>\w*|rtw\w*|<n>(?:au|bu|cu|eu|x<n>bu)|hid_xpadneo|xone_\w+|xpad|razer\w+|ddcci(?:_backlight)?|acpi_call|bbswitch|tuxedo_\w+|clevo_\w+|system<n>(?:_\w+)?|zenpower|zenergy|nct<n>|it<n>|ryzen_smu|msi_ec|apfs"
+    };
+}
+
+/// One line of Xorg's that is a note, up to the next `\n` (written out, as the login helper does), or the indented line
+/// that goes on with one.
+macro_rules! xorg_note {
+    () => {
+        r#"(?:\((?:II|\*\*|==|--)\)(?:[\s"](?:[^\\]|\\[^n])*)?|\\t(?:[^\\]|\\[^n])*)"#
+    };
+}
+
 pub const FAMILIES: &[Family] = &[
     Family {
         id: "fs_error",
@@ -92,6 +113,8 @@ pub const FAMILIES: &[Family] = &[
             k(r"^JBD<n>: Detected IO errors (?:-?<n> )?while flushing file data on"),
             k(r"^[A-Za-z]+<n>-fs \([^)]+\): Remounting filesystem read-only"),
             k(r"^XFS \([^)]+\): .{0,60}[Cc]orruption detected"),
+            // `fs/fat/misc.c`, `fs/exfat/misc.c`: a USB stick or a memory card whose own bookkeeping does not add up.
+            k(r"^(?:ex)?FAT-fs \([^)]+\): (?:error, |Filesystem has been set read-only)"),
         ],
         verdict: A,
         floor: A,
@@ -149,6 +172,20 @@ pub const FAMILIES: &[Family] = &[
         steps: steps_disk_io,
     },
     Family {
+        id: "drive_wake_failed",
+        title: "A drive did not wake up properly",
+        // The first word is the driver: drives, the controllers they hang on, and memory cards.
+        rules: &[k(r"^(?:sd|nvme|ahci|[ps]?ata_\w+|scsi\w*|uas|usb-storage|mmc\S*|sdhci\S*|rtsx_\S+|virtio_(?:blk|scsi)|mpt<n>sas|megaraid_sas|ufshcd\S*|vmd) \S+: PM: failed to (?:resume|restore|thaw)(?: \w+)?: error -?<n>")],
+        verdict: A,
+        floor: A,
+        ceiling: A,
+        data_loss: true,
+        what: "After sleep, the system could not switch on a drive again, or the part of the computer that drives are connected to.",
+        impact: "What is on that drive may be out of reach until the computer is restarted, and work saved to it since then may be lost.",
+        steps: steps_drive_wake_failed,
+        ..NOTE
+    },
+    Family {
         id: "disk_full",
         title: "A drive ran out of room",
         rules: &[
@@ -195,6 +232,16 @@ pub const FAMILIES: &[Family] = &[
             k(r"^.{0,80}AER: (?:Multiple )?Uncorrect(?:ed|able) \("),
             k(r"^.{0,80}PCIe Bus Error: severity=(?:Uncorrect(?:ed|able)|Fatal)"),
             k(r"^EDAC (?:[a-z_]+ )?MC<n>: .{0,20}\bUE\b"),
+            // `arch/x86/kernel/cpu/mce/core.c` (`<uncorrected>`: see `logs::normalize_for`), `drivers/edac/mce_amd.c`
+            // ("deferred" is an error that could not be put right and has not done harm yet), `drivers/firmware/efi/cper.c`
+            // and `mm/memory-failure.c`.
+            k(r"^mce: \[Hardware Error\]: CPU <n>: Machine Check(?: Exception)?: \S+ Bank <n>: <uncorrected>$"),
+            k(r"^mce: \[Hardware Error\]: CPU <n>: Machine Check Exception: "),
+            k(r"^mce: \[Hardware Error\]: Machine check: \S"),
+            k(r"^\[Hardware Error\]: (?:System Fatal error|Uncorrected, software (?:restartable|containable) error|Deferred error, no action required)"),
+            k(r"^\[Hardware Error\]: CPU:<n> \([^)]*\) MC<n>_STATUS\[[^\]]*\bUE\b"),
+            k(r"^\{<n>\}\[Hardware Error\]: event severity: (?:fatal|recoverable)"),
+            k(r"^Memory failure: <hex>: (?:recovery action for|Sending SIGBUS to|forcibly killing|unhandlable page|memory outside kernel control)"),
         ],
         verdict: A,
         floor: A,
@@ -203,7 +250,7 @@ pub const FAMILIES: &[Family] = &[
         raise_when_repeated: false,
         startup_only: false,
         needs: &[],
-        what: "A part inside the computer (the memory, or the connection to a card or a drive) reported an error that it could not repair.",
+        what: "A part inside the computer (the processor, the memory, or the connection to a card or a drive) reported an error that it could not repair.",
         impact: "Damaged data can reach memory or a drive, which can corrupt files or crash programs. If it comes back, back up what matters and have the hardware checked.",
         harmless_reason: None,
         steps: steps_hw_error,
@@ -241,6 +288,35 @@ pub const FAMILIES: &[Family] = &[
         steps: steps_thermal,
     },
     Family {
+        id: "firewall_failed",
+        title: "The firewall did not start, or stopped with an error",
+        // By the file's name, or by the words these services are called with.
+        rules: &[
+            one(&["systemd"], r"^(?:ufw|firewalld|nftables|ip(?:<n>)?tables|netfilter-persistent)\.service: (?:Failed with result '|Main process exited, code=|Start request repeated too quickly|Scheduled restart job|[\w-]+ operation timed out)"),
+            one(&["systemd"], r"^(?:Failed to start|Timed out starting|Dependency failed for) (?:(?:ufw|firewalld|nftables|ip(?:<n>)?tables|netfilter-persistent)\.service\b|CLI Netfilter Manager|Uncomplicated firewall|firewalld - dynamic firewall daemon|Netfilter Tables|IPv<n> (?:Packet Filtering Framework|firewall with ip))"),
+        ],
+        verdict: A,
+        floor: A,
+        ceiling: A,
+        needs: &[Need::Service],
+        what: "The service that sets up the firewall (the guard that decides which network traffic may come in) failed.",
+        impact: "Until it runs again, the computer can be without that guard: other devices on the network may then reach programs on it that the firewall would have kept from them.",
+        steps: steps_service,
+        ..NOTE
+    },
+    Family {
+        id: "gpu_lost",
+        title: "The computer lost its connection to the graphics card",
+        rules: &[k(r"^NVRM: .{0,200}\bfallen off the bus"), k(r"^amdgpu \S+: (?:amdgpu: )?device lost from bus")],
+        verdict: A,
+        floor: A,
+        ceiling: A,
+        what: "The graphics card stopped answering altogether, and the system can no longer reach it.",
+        impact: "The screen can stay black or frozen until the computer is switched off, and unsaved work is lost. If it comes back, the card, its power cable or its place on the main board is the usual cause.",
+        steps: steps_gpu_lost,
+        ..NOTE
+    },
+    Family {
         id: "kernel_fault",
         title: "The system's core hit a serious fault",
         rules: &[
@@ -266,7 +342,9 @@ pub const FAMILIES: &[Family] = &[
         id: "gpu_reset",
         title: "The graphics card stopped responding or reported a fault",
         rules: &[
-            k(r"^amdgpu \S+: amdgpu: (?:ring \S+ timeout|GPU reset)"),
+            k(r"^amdgpu \S+: (?:amdgpu: )?(?:\[drm\] )?(?:\*ERROR\* )?(?:ring \S+ timeout|Ring \S+ reset failed|GPU reset|GPU Recovery Failed)"),
+            k(r"^amdgpu \S+: (?:amdgpu: )?\[[\w<>]+\] (?:retry |no-retry )?page fault \(src_id:"),
+            k(r"^xe \S+: \[drm\] .{0,60}Timedout job: "),
             k(r"^\[drm:amdgpu_job_timedout"),
             k(r"^NVRM: Xid \(PCI:"),
             k(r"^i<n> \S+: (?:\[drm\] )?GPU HANG"),
@@ -313,6 +391,9 @@ pub const FAMILIES: &[Family] = &[
             k(r"^.{0,80}PCIe Bus Error: severity=Correct(?:ed|able)"),
             k(r"^EDAC (?:[a-z_]+ )?MC<n>: .{0,20}\bCE\b"),
             k(r"^mce: \[Hardware Error\]: Machine check events logged"),
+            k(r"^mce: \[Hardware Error\]: CPU <n>: Machine Check: "),
+            k(r"^\[Hardware Error\]: Corrected error, no action required"),
+            k(r"^\{<n>\}\[Hardware Error\]: event severity: (?:corrected|info)"),
         ],
         verdict: L,
         floor: L,
@@ -329,7 +410,7 @@ pub const FAMILIES: &[Family] = &[
     Family {
         id: "thermal_throttle",
         title: "A part slowed down to cool off",
-        rules: &[k(r"^(?:mce: )?CPU<n>: (?:Core|Package) temperature above threshold, cpu clock throttled")],
+        rules: &[k(r"^(?:mce: )?CPU<n>: (?:Core|Package) temperature (?:is )?above threshold, cpu clock (?:is )?throttled")],
         verdict: L,
         floor: L,
         ceiling: A,
@@ -341,6 +422,64 @@ pub const FAMILIES: &[Family] = &[
         impact: "Everything feels slower while it lasts. If it keeps happening it can grow into sudden shut-downs. Dust and blocked vents are the usual cause.",
         harmless_reason: None,
         steps: steps_thermal,
+    },
+    Family {
+        id: "display_late",
+        title: "The screen did not get a picture in time",
+        rules: &[
+            k(r"^\[drm:nv_drm_\w+ \[nvidia_drm\]\] \*ERROR\* .{0,80}Flip event timeout on head <n>"),
+            k(r"^(?:\S+ \S+: )?\[drm.{0,100}\*ERROR\* \[(?:CRTC|CONNECTOR|PLANE):<n>:[^\]]*\] (?:flip_done|cleanup_done|commit wait) timed out"),
+            k(r"^(?:\S+ \S+: )?\[drm.{0,100}\*ERROR\* (?:uncleared )?(?:(?:CPU )?[Pp]ipe \w (?:FIFO )?underrun|(?:pch )?fifo underrun on p)"),
+        ],
+        what: "The graphics driver waited for a new picture to reach the screen, and it came too late or not at all.",
+        impact: "You can see a short freeze, a flicker or a black screen. Your files are not affected. If it keeps happening, the graphics driver, the cable or a very high refresh rate is the usual cause.",
+        steps: steps_display_late,
+        ..LOOK
+    },
+    Family {
+        id: "gpu_memory",
+        title: "The graphics driver ran short of memory",
+        rules: &[
+            k(r"^\[drm:nv_drm_\w+ \[nvidia_drm\]\] \*ERROR\* .{0,80}Failed to allocate NVKMS (?:video )?memory for GEM object"),
+            k(r"^(?:\S+ \S+: )?\[drm.{0,100}\*ERROR\* Not enough memory for command submission"),
+        ],
+        what: "A program asked the graphics driver for memory, and there was not enough free at that moment.",
+        impact: "That program can show a wrong picture, get slow or close. Your files are not affected. If it keeps happening, close games and other programs that use the graphics card a lot.",
+        steps: steps_oom,
+        ..LOOK
+    },
+    Family {
+        id: "page_alloc",
+        title: "The system was short of free memory for a moment",
+        rules: &[k(r"^.{1,60}: page allocation (?:failure: order:<n>, mode:|stalls for <n>ms, order:)")],
+        what: "The kernel (the core of the system) needed a piece of memory at once, while it worked for the program named at the start of the line, and none was free just then.",
+        impact: "Usually it is tried again and you notice nothing. Sometimes the sound stutters, a picture is late or a download breaks off. If it comes often, close big programs or add memory.",
+        steps: steps_oom,
+        ..LOOK
+    },
+    Family {
+        id: "sleep_failed",
+        title: "The computer could not go to sleep",
+        rules: &[
+            k(r"^(?:PM: )?Freezing \S.{0,60} (?:failed|aborted) after <n>\.<n> seconds"),
+            k(r"^PM: (?:Some devices failed to suspend|Device \S+ failed to (?:suspend|freeze)|(?:late |noirq )?suspend of devices failed)"),
+            k(r"^\S+ \S+: PM: failed to (?:suspend|freeze)(?: \w+)?: error -?<n>"),
+            one(&["systemd-sleep"], r"^Failed to put system to sleep\. System resumed again: "),
+        ],
+        what: "The computer was told to sleep. A program or a device did not get ready in time, or woke it up again at once.",
+        impact: "The computer stayed on. A laptop in a closed bag can then get hot and use up its battery.",
+        steps: steps_sleep_failed,
+        ..LOOK
+    },
+    Family {
+        id: "wake_failed",
+        title: "A device did not wake up properly",
+        rules: &[k(r"^\S+ \S+: PM: failed to (?:resume|restore|thaw)(?: \w+)?: error -?<n>"), k(r"^PM: Device \S+ failed to (?:resume|restore|thaw)")],
+        ceiling: A,
+        what: "After sleep, the system could not switch a device on again. The line starts with the device's name.",
+        impact: "That device may not work until the computer is restarted. If it is a drive, save your work to another one and restart soon.",
+        steps: steps_wake_failed,
+        ..LOOK
     },
     Family {
         id: "usb_overcurrent",
@@ -364,6 +503,9 @@ pub const FAMILIES: &[Family] = &[
         rules: &[
             k(r"^usb (?:usb)?<n>(?:[-.]<n>)*: (?:device descriptor read/\S+, error|device not accepting address <n>, error|unable to enumerate USB device)"),
             k(r"^usb <n>(?:[-.]<n>)*: reset [A-Za-z+-]+ USB device number"),
+            // `drivers/usb/core/hub.c` writes these about the socket, not about the device.
+            k(r"^usb \S+-port<n>: (?:unable to enumerate USB device|Cannot enable\. Maybe the USB cable is bad|connect-debounce failed)"),
+            k(r"^usb <n>(?:[-.]<n>)*: (?:unable to read config index <n> descriptor/|can't read configurations, error|can't set config #<n>, error|Device not responding to setup )"),
         ],
         verdict: L,
         floor: L,
@@ -433,6 +575,8 @@ pub const FAMILIES: &[Family] = &[
             k(r"^ntfs<n>(?:\([^)]+\))?: .{0,40}[Vv]olume is dirty"),
             k(r"^ntfs: \(device [^)]+\): .{0,60}Volume is dirty"),
             k(r"^EXT<n>-fs \([^)]+\): warning: mounting unchecked fs"),
+            k(r"^hfsplus: Filesystem was not cleanly unmounted"),
+            one(&["ntfs-3g"], r"^(?:Metadata kept in Windows cache|Windows is hibernated), refused to mount"),
         ],
         verdict: L,
         floor: L,
@@ -539,6 +683,208 @@ pub const FAMILIES: &[Family] = &[
         steps: steps_kernel_warning,
     },
     Family {
+        id: "firewall_out",
+        title: "The firewall held back outgoing traffic",
+        // A network name after `OUT=`: the packet was on its way out.
+        rules: &[k(r"^[^=]{0,127}(?i:drop|reject|block|den(?:y|ied)|prohibit|refuse|discard)[^=]{0,127}IN=\S* OUT=\S+ (?:PHYSIN=|PHYSOUT=|MAC|SRC=|ARP )")],
+        what: "The firewall (the guard that decides which network traffic is let through) stopped something on its way out. It came from this computer, or it was passing through, as with virtual machines and containers.",
+        impact: "What wanted to connect could not. If a program, a printer or a virtual machine does not work, this can be the reason. If you set the firewall up this way yourself, all is well.",
+        steps: steps_firewall_out,
+        ..LOOK
+    },
+    Family {
+        id: "service_section",
+        title: "A whole part of a service's file was skipped",
+        rules: &[one(&["systemd"], r"^\S+:<n>: Unknown section '.{1,80}'(?:\. Ignoring|, ignoring)")],
+        what: "The file that describes a background service has a part with a heading that this version of the system does not know. The system skips that part with every setting in it.",
+        impact: "None of the settings in that part has any effect. If one of them limits what the service may do, or says when it starts, that does not happen.",
+        steps: steps_service_section,
+        ..LOOK
+    },
+    Family {
+        id: "stop_timeout",
+        title: "A program had to be forced to close",
+        rules: &[one(&["systemd"], r"^\S+: State '(?:stop|final)-[\w-]+' timed out\."), one(&["systemd"], r"^\S+: Stopping timed out\."), one(&["systemd"], r"^Timed out stopping \S")],
+        what: "The system asked a program or a service to close, for example because the computer was switching off. It did not close in time, so the system ended it.",
+        impact: "Switching off can take a minute and a half longer. Anything that program had not saved can be lost.",
+        steps: steps_stop_timeout,
+        ..LOOK
+    },
+    Family {
+        id: "mount_failed",
+        title: "A drive or a network folder could not be opened",
+        rules: &[
+            one(&["systemd"], r"^Failed to mount \S"),
+            one(&["systemd"], r"^Timed out (?:mounting|waiting for device) \S"),
+            one(&["systemd"], r"^\S+\.(?:mount|automount): (?:Mounting timed out|Failed with result ')"),
+        ],
+        what: "The system was told to open a drive or a network folder (to mount it). That did not work, or the drive never turned up.",
+        impact: "The files on it cannot be reached, and starting the computer can take a minute and a half longer. An unplugged drive, or an old line in /etc/fstab (the list of drives to open at start-up), is the usual cause.",
+        steps: steps_mount_failed,
+        ..LOOK
+    },
+    Family {
+        id: "unmount_failed",
+        title: "A drive could not be closed in the usual way",
+        rules: &[one(&["systemd"], r"^(?:Failed|Timed out) unmounting \S"), one(&["systemd"], r"^\S+\.mount: (?:Unmounting timed out|Mount process timed out)")],
+        what: "A drive or a folder was still in use when the system wanted to close it (to unmount it), most often while the computer was switching off.",
+        impact: "Usually nothing is lost: when the computer switches off, the system tries once more at the very end. A program that does not close in time is the usual cause.",
+        steps: steps_open_drives,
+        ..LOOK
+    },
+    Family {
+        id: "dependency_failed",
+        title: "Something did not start because something else failed",
+        rules: &[one(&["systemd"], r"^Dependency failed for \S")],
+        what: "One part of the system waits for another before it starts. The other one failed or was missing, so this one was not started either.",
+        impact: "What it is there to do may not be done. A message shortly before it says what failed first: that is the one to look at.",
+        steps: steps_dependency_failed,
+        ..LOOK
+    },
+    Family {
+        id: "driver_missing",
+        title: "A driver could not be loaded at start-up",
+        rules: &[one(&["systemd-modules-load"], r"^Failed to (?:find|insert|look up) module ")],
+        what: "There is a list of extra drivers to load when the computer starts. One of them was not found, or it does not fit this computer or this version of the system.",
+        impact: "What needs that driver does not work, such as virtual machines or a special device. An old entry for something you removed, or a driver that was not made anew after an update, is the usual cause.",
+        steps: steps_driver_missing,
+        ..LOOK
+    },
+    Family {
+        id: "firmware_missing",
+        title: "A device asked for a file that is not installed",
+        rules: &[k(r"^(?:\S+ \S+: )?Direct firmware load for \S+ failed with error -<n>")],
+        what: "Some devices need a small program (firmware) from the system when they start. The file one of them asked for is not there.",
+        impact: "Often the device takes another file and works. If something does not work, such as Wi-Fi, Bluetooth or the sound, this can be the reason.",
+        steps: steps_net_firmware,
+        ..LOOK
+    },
+    Family {
+        id: "log_not_closed",
+        title: "The log was not closed properly last time",
+        rules: &[one(&["systemd-journald"], r"^File \S+ corrupted or uncleanly shut down, renaming and replacing")],
+        what: "The system found a file of its own log damaged or not closed, put it aside and started a new one. That happens after a power cut, a freeze, or when the computer is forced off.",
+        impact: "Programs that were open then may have lost unsaved work. If nobody forced the computer off and the power stayed on, look at the drive's health on the Drives page.",
+        steps: steps_open_drives,
+        ..LOOK
+    },
+    Family {
+        id: "partition_list",
+        title: "A drive's list of partitions does not fit the drive",
+        rules: &[
+            // `block/partitions/efi.c`
+            k(r"^GPT: ?(?:Primary header |Alternate GPT header |Use GNU Parted |first_usable_lbas |last_usable_lbas |disk_guids |num_partition_entries |sizeof_partition_entry |partition_entry_array_crc)"),
+            k(r"^(?:Alternate|Primary) GPT is invalid, using "),
+        ],
+        what: "A drive keeps the list of its partitions twice, at its start and at its end. The two do not match, or one of them is missing or damaged.",
+        impact: "This is normal on a USB stick that a system image was written to, and after a drive was copied to a larger one. On any other drive it can be a sign of damage: back up what matters before you change its partitions.",
+        steps: steps_open_drives,
+        ..LOOK
+    },
+    Family {
+        id: "policy_denied",
+        title: "A security rule stopped a program",
+        rules: &[any(r"^SELinux is preventing \S+ from "), one(&["dbus-broker"], r"^A security policy denied \S+ to send ")],
+        what: "The system has rules for what a program may do. A program tried something that they do not allow and was refused.",
+        impact: "That one thing did not work; usually the program simply runs on. If you do not know the program, find out what it is before you allow it anything.",
+        ..LOOK
+    },
+    Family {
+        id: "rights_refused",
+        title: "Administrator rights were refused",
+        rules: &[one(&["sudo"], r"^\S+ : (?:user NOT in sudoers|user NOT authorized on host|command not allowed) ;")],
+        what: "Somebody, or a program, asked for administrator rights from an account that may not have them.",
+        impact: "Nothing was changed. If it was not you, find out who else uses this account.",
+        ..LOOK
+    },
+    Family {
+        id: "password_refused",
+        title: "A password was wrong or missing",
+        rules: &[
+            one(&["sudo"], r"^\S+ : (?:<n> incorrect password attempts?|a password is required|a terminal is required to \S+) ;"),
+            any(r"^pam_unix\([\w-]+:auth\): (?:conversation failed|auth could not identify password for \[)"),
+        ],
+        what: "Somebody, or a program, asked for something that needs a password, such as administrator rights, and the password was wrong or was not given.",
+        impact: "Nothing was changed. A typing mistake, or a program that had no way to ask, is the usual reason. If it was neither you nor a program of yours, change your password.",
+        ..LOOK
+    },
+    Family {
+        id: "remote_refused",
+        title: "Somebody could not sign in over the network",
+        rules: &[
+            one(SSH_SOURCES, r"^(?:error: )?maximum authentication attempts exceeded for "),
+            one(SSH_SOURCES, r"^(?:error: )?PAM: .{1,80} for .{1,120} from \S+$"),
+            one(SSH_SOURCES, r"^(?:fatal: )?Timeout before authentication for "),
+            one(SSH_SOURCES, r"^pam_unix\(sshd:auth\): "),
+        ],
+        what: "The service for remote access (SSH) turned away somebody who tried to sign in to this computer from another one.",
+        impact: "These attempts did not get in. If it was not you, it is most often a program that tries passwords on every computer it finds. If you do not use remote access, switch that service off.",
+        steps: steps_remote_refused,
+        ..LOOK
+    },
+    Family {
+        id: "disk_password",
+        title: "The password for a locked drive was not accepted",
+        rules: &[one(&["systemd-cryptsetup"], r"^Failed to activate (?:with specified passphrase|using supplied passwords)\."), one(&["systemd-cryptsetup"], r"^Too many attempts to activate; giving up")],
+        what: "Somebody typed a password for an encrypted drive that did not fit, for example when the computer started.",
+        impact: "If the drive opened afterwards, all is well: it was a typing mistake. If the right password is refused every time, the start of the drive may be damaged: do not format it.",
+        ..LOOK
+    },
+    Family {
+        id: "split_lock",
+        title: "A program is slowed down on purpose",
+        rules: &[k(r"^x<n>/split lock detection: #AC: .{1,60} took a split_lock trap at address: ")],
+        what: "A program, often a game, does something that holds up every part of the processor at once (a \"split lock\"). The system slows that program down so that the others can go on.",
+        impact: "That program can stutter or run slowly. Nothing is damaged. An update of the program can put it right.",
+        ..LOOK
+    },
+    Family {
+        id: "cpu_weakness",
+        title: "A known weakness of the processor is not fully closed",
+        rules: &[
+            // `arch/x86/kernel/cpu/bugs.c`
+            k(r"^(?:MDS|TAA|MMIO Stale Data) CPU bug present and SMT on, data leak possible"),
+            k(r"^[\w <>:]{0,40}WARNING: .{0,140}data leaks possible"),
+            k(r"^VMSCAPE: SMT on, STIBP is required for full protection"),
+        ],
+        what: "With this processor, one program can guess a little of what another one keeps in memory. The system protects against that, but with the present settings a gap is left.",
+        impact: "Somebody can only use it with a program or a web page that already runs on this computer. Install the waiting updates of the system and the browser.",
+        steps: steps_updates,
+        ..LOOK
+    },
+    Family {
+        id: "old_microcode",
+        title: "The processor's own software is out of date",
+        rules: &[k(r"^x<n>/CPU: Running old microcode")],
+        what: "A processor runs a small program of its own (microcode), and its maker has published a newer version than the one in use.",
+        impact: "Errors and weaknesses that are already put right can still affect this computer. On many systems the package is called intel-ucode or amd-ucode.",
+        steps: steps_updates,
+        ..LOOK
+    },
+    Family {
+        id: "clock_unsteady",
+        title: "The processor's clock was not steady",
+        rules: &[k(r"^clocksource: (?:timekeeping watchdog on CPU<n>: )?Marking clocksource '?\w+'? (?:as )?unstable ")],
+        what: "The system compared the clock inside the processor with another one. They did not agree, so it uses the other one until the next start.",
+        impact: "The time stays right. Games and other programs that look at the clock very often can run a little slower. If it comes back at every start, look for a firmware update from the computer's maker.",
+        ..LOOK
+    },
+    Family {
+        id: "driver_unknown",
+        title: "A driver from outside the system was loaded",
+        rules: &[
+            // `kernel/module/main.c`
+            k(r"^\S+: loading out-of-tree module taints kernel"),
+            k(r"^\S+: module license (?:'.{0,60}' )?taints kernel"),
+            k(r"^\S+: module verification failed: signature and/or required key missing - tainting kernel"),
+            k(r"^\S+: .{1,60}: kernel tainted\.$"),
+            k(r"^\S+: module uses symbols .{1,120} from proprietary module \S+, inheriting taint"),
+        ],
+        what: "The system loaded a driver that did not come with it. The line starts with the driver's name, and Lunaris does not know that name.",
+        impact: "If you installed it yourself, for example for a special device, all is well. If you do not know the name, find out what it belongs to: a driver can do everything on this computer.",
+        ..LOOK
+    },
+    Family {
         id: "service_failed",
         title: "A background service failed",
         rules: &[
@@ -547,6 +893,8 @@ pub const FAMILIES: &[Family] = &[
             one(&["systemd"], r"^\S+: Main process exited, code="),
             one(&["systemd"], r"^\S+: Start request repeated too quickly"),
             one(&["systemd"], r"^\S+: Scheduled restart job"),
+            one(&["systemd"], r"^\S+: (?:[\w-]+ operation timed out|Watchdog timeout \(limit )"),
+            one(&["systemd"], r"^Timed out starting \S"),
         ],
         verdict: L,
         floor: L,
@@ -555,18 +903,15 @@ pub const FAMILIES: &[Family] = &[
         raise_when_repeated: false,
         startup_only: false,
         needs: &[Need::Service],
-        what: "A background service (a program that runs without a window) stopped with an error or could not start.",
-        impact: "Whatever it is there to do, such as syncing, backing up or connecting, is not being done until it is fixed or switched off.",
+        what: "A background service (a program that runs without a window) stopped with an error, could not start or took too long. One that fails again and again is started a few times, and then the system stops trying.",
+        impact: "What it is there to do, such as syncing, backing up or connecting, may not have been done. Some services start again by themselves.",
         harmless_reason: None,
         steps: steps_service,
     },
     Family {
         id: "snapshot_notice",
         title: "The snapshot tool reported a problem",
-        rules: &[
-            one(SNAPSHOT_SOURCES, r"^Snapshot limit mismatch"),
-            one(SNAPSHOT_SOURCES, r"^.{0,100}(?:[Ee]rror|ERROR|[Ff]ailed)"),
-        ],
+        rules: &[one(SNAPSHOT_SOURCES, r"^.{0,100}(?:[Ee]rror|ERROR|[Ff]ailed)")],
         verdict: L,
         floor: L,
         ceiling: L,
@@ -574,15 +919,15 @@ pub const FAMILIES: &[Family] = &[
         raise_when_repeated: false,
         startup_only: false,
         needs: &[],
-        what: "The tool that keeps snapshots (saved copies of the system that you can go back to) reported a problem, or found more snapshots than its limit allows.",
-        impact: "Snapshots kept past the limit slowly fill the drive, and a snapshot that failed leaves you without a copy to go back to.",
+        what: "The tool that keeps snapshots (saved copies of the system that you can go back to) reported a problem.",
+        impact: "The newest snapshot may be missing, or may not be offered when the computer starts. Then there is no recent copy to go back to.",
         harmless_reason: None,
         steps: steps_snapshots,
     },
     Family {
         id: "net_firmware",
         title: "A network or Bluetooth chip could not load its firmware",
-        rules: &[k(r"^Bluetooth: hci<n>: Failed to (?:load|download) firmware"), k(r"^iwlwifi \S+: Failed to load firmware")],
+        rules: &[k(r"^Bluetooth: hci<n>: Failed to (?:load|download) firmware"), k(r"^iwlwifi \S+: (?:Failed to load firmware|no suitable firmware found)")],
         verdict: L,
         floor: L,
         ceiling: A,
@@ -640,14 +985,9 @@ pub const FAMILIES: &[Family] = &[
     },
     Family {
         id: "firewall_block",
-        title: "The firewall turned a connection away",
-        rules: &[
-            k(r"^\[UFW BLOCK\] IN="),
-            k(r"^\[UFW AUDIT(?: INVALID)?\] IN="),
-            k(r"^\[UFW LIMIT BLOCK\] IN="),
-            k(r"^filter_IN_\S+_REJECT: IN="),
-            k(r"^FINAL_REJECT: IN="),
-        ],
+        title: "The firewall blocked connection attempts",
+        // Every firewall writes such a line through the kernel, with a first word of its own choice.
+        rules: &[k(r"^[^=]{0,127}(?i:drop|reject|block|den(?:y|ied)|prohibit|refuse|discard)[^=]{0,127}IN=\S* OUT=\S* (?:PHYSIN=|PHYSOUT=|MAC|SRC=|ARP )")],
         verdict: H,
         floor: H,
         ceiling: H,
@@ -655,15 +995,18 @@ pub const FAMILIES: &[Family] = &[
         raise_when_repeated: false,
         startup_only: false,
         needs: &[],
-        what: "The firewall (the guard that decides which network traffic may come in) turned away a connection attempt.",
-        impact: "Nothing bad comes of it: this is the firewall doing its job. Only if a program you use cannot connect could the block be the reason.",
-        harmless_reason: Some("This is the firewall doing its job; other devices on the network often probe each other like this."),
+        what: "The firewall (the guard that decides which network traffic may come in) turned these away. They usually come from other devices that look around on the network.",
+        impact: "Only if a program or a device of yours cannot connect could the firewall be the reason.",
+        harmless_reason: Some("That is its job."),
         steps: steps_none,
     },
     Family {
         id: "sched_attrs",
         title: "A program asked for a higher priority and was refused",
-        rules: &[any(r"^Failed to apply scheduling attributes to thread <n>: Operation not permitted$")],
+        rules: &[
+            any(r"^Failed to apply scheduling attributes to thread <n>: Operation not permitted$"),
+            one(&["rtkit-daemon"], r"^Warning: Reached (?:burst|maximum concurrent (?:user|process|threads)) limit.{0,80}, denying request"),
+        ],
         verdict: H,
         floor: H,
         ceiling: H,
@@ -675,6 +1018,311 @@ pub const FAMILIES: &[Family] = &[
         impact: "The program runs normally, just without the boost. Nothing is lost and nothing gets worse.",
         harmless_reason: Some("A priority request was refused; the program carries on at normal priority."),
         steps: steps_none,
+    },
+    Family {
+        id: "firewall_noted",
+        title: "The firewall took note of some traffic",
+        rules: &[k(r"^\[UFW AUDIT(?: INVALID)?\] IN=")],
+        what: "The firewall is set to write down more than what it blocks.",
+        impact: "These lines do not say that anything was blocked.",
+        harmless_reason: Some("The firewall is set to keep such notes."),
+        ..NOTE
+    },
+    Family {
+        id: "snapshot_menu",
+        title: "The start-up menu leaves out older snapshots",
+        rules: &[one(&["limine-snapper-sync"], r"^Snapshot limit mismatch: <n> Snapper snapshots exceed configured MAX_SNAPSHOT_ENTRIES="), one(&["limine-snapper-sync"], r"^Snapshot limit reached: Auto pruning older snapshot entries")],
+        what: "There are more snapshots (saved copies of the system that you can go back to) than the start-up menu is set to show, so it lists only the newest ones.",
+        impact: "To see more of them when the computer starts, raise MAX_SNAPSHOT_ENTRIES in the settings of limine-snapper-sync.",
+        harmless_reason: Some("Only the list in the menu is kept short; no snapshot is deleted for it."),
+        steps: steps_snapshots,
+        ..NOTE
+    },
+    Family {
+        id: "bus_lock",
+        title: "A program held up the processor for a moment",
+        rules: &[k(r"^x<n>/split lock detection: #DB: .{1,60} took a bus_lock trap at address: "), k(r"^handle_bus_lock: <n> callbacks suppressed")],
+        what: "A program, often a game, did something that briefly holds up every part of the processor (a \"bus lock\").",
+        impact: "Very many of them can make the computer a little slower.",
+        harmless_reason: Some("The system only takes note of it, and the program runs on."),
+        ..NOTE
+    },
+    Family {
+        id: "driver_outside",
+        title: "A driver from outside the kernel is in use",
+        rules: &[
+            k(concat!(r"^(?:", known_drivers!(), r"): (?:loading out-of-tree module taints kernel|module license (?:'.{0,60}' )?taints kernel|module verification failed: signature and/or required key missing - tainting kernel)")),
+            k(concat!(r"^(?:", known_drivers!(), r"): module uses symbols .{1,120} from proprietary module nvidia\w*, inheriting taint")),
+            k(r"^NVRM: loading NVIDIA UNIX (?:Open |x<n>_<n> |aarch<n> )?Kernel Module "),
+        ],
+        what: "The kernel (the core of the system) takes note when it loads a driver that is not part of it, such as NVIDIA's graphics driver or the one of a program for virtual machines. It calls this \"tainted\".",
+        impact: "Nothing changes for you.",
+        harmless_reason: Some("It is a mark for the kernel's makers, for when somebody sends them a report. It is not a fault."),
+        ..NOTE
+    },
+    Family {
+        id: "cpu_feature_off",
+        title: "An extra feature of the processor is not there or switched off",
+        rules: &[
+            k(r"^virt/tdx: TDX not supported by the host platform"),
+            k(r"^(?:x<n>/cpu: )?SGX (?:disabled or unsupported by BIOS|virtualization disabled due to lack of VMX)"),
+            k(r"^x<n>/cpu: VMX \((?:outside|inside) TXT\) disabled by BIOS"),
+            k(r"^kvm\w*: (?:VMX|SVM) not supported by CPU <n>"),
+        ],
+        what: "At start-up the system looks for extra features of the processor, such as the ones for virtual machines. One of them is missing, or is switched off in the computer's own set-up menu (the BIOS).",
+        impact: "Only virtual machines may need it. If they are slow or do not start, look for virtualization in that menu.",
+        harmless_reason: Some("Everyday programs do not use it."),
+        ..NOTE
+    },
+    Family {
+        id: "drive_habits",
+        title: "The system adapts to a drive",
+        rules: &[
+            k(r"^ata<n>\.<n>: (?:supports DRM functions and may not be fully accessible|LPM support broken, forcing max_power|Model '.{1,60}', rev '.{0,20}', applying quirks: )"),
+            k(r"^nvme nvme<n>: (?:missing or invalid SUBNQN field|Ignoring bogus Namespace Identifiers)"),
+            k(r"^sd \S+ \[sd[a-z]+\] (?:No Caching mode page found|Assuming drive cache: write)"),
+        ],
+        what: "The system knows that this model of drive does some things in its own way, or the drive did not answer a question about itself.",
+        impact: "At most the drive uses a little more power or is a little slower.",
+        harmless_reason: Some("It is about the model of the drive, not about its health."),
+        ..NOTE
+    },
+    Family {
+        id: "sound_habits",
+        title: "The system adapts to a USB sound device",
+        rules: &[
+            k(r"^usb \S+: <n>:<n>: cannot get freq at ep <hex>"),
+            k(r"^usb \S+: \[<n>\] FU \[.{1,60}\] ch = <n>, val = "),
+            k(r"^usb \S+: Warning! Unlikely (?:big volume step count|small volume range)"),
+            k(r"^usb \S+: current rate <n> is different from the runtime rate <n>"),
+        ],
+        what: "The system asks every sound device about its speed and its volume. This one did not answer, or gave an odd answer.",
+        impact: "At most one volume control moves in uneven steps.",
+        harmless_reason: Some("The system uses the sound device without that answer."),
+        ..NOTE
+    },
+    Family {
+        id: "usb_note",
+        title: "A note about the computer's USB sockets",
+        rules: &[k(r"^usb: port power management may be unreliable"), k(r"^hub \S+: config failed, hub doesn't have any ports! \(err -<n>\)")],
+        what: "While the computer started, the system noted that it cannot switch off every USB socket by itself, or that one USB controller has no sockets.",
+        impact: "USB devices work as usual.",
+        harmless_reason: Some("Many computers print this at every start."),
+        ..NOTE
+    },
+    Family {
+        id: "wifi_file_search",
+        title: "The Wi-Fi chip looked for its newest file first",
+        rules: &[k(r"^iwlwifi \S+: Direct firmware load for iwlwifi-\S+ failed with error -<n>")],
+        what: "Intel's Wi-Fi asks for the newest version of its firmware (its built-in software) first, and then for older ones until it finds one that is installed.",
+        impact: "If it finds none at all, the log says that in a message of its own.",
+        harmless_reason: Some("It goes on to the next version that is installed."),
+        ..NOTE
+    },
+    Family {
+        id: "wifi_country",
+        title: "No country is set for Wi-Fi",
+        rules: &[one(UDEV_SOURCES, r"^cfg<n>: Process '/usr/bin/set-wireless-regdom' failed with exit code <n>\.")],
+        what: "Every country allows other Wi-Fi channels. Most often this line means that no country is chosen in /etc/conf.d/wireless-regdom, so the rules that are allowed everywhere are used.",
+        impact: "A few channels and the highest speeds may be left out.",
+        harmless_reason: Some("Wi-Fi works with the rules that are allowed everywhere."),
+        ..NOTE
+    },
+    Family {
+        id: "bluetooth_note",
+        title: "A Bluetooth chip said something unexpected",
+        rules: &[k(r"^Bluetooth: hci<n>: (?:(?:ACL|SCO|ISO) packet for unknown connection handle <n>|unexpected event for opcode <hex>)")],
+        ceiling: L,
+        raise_when_repeated: true,
+        what: "The Bluetooth chip sent something the system did not expect, often while a device was connecting or leaving.",
+        impact: "If headphones, a mouse or a keyboard keep dropping out, move them closer or connect them anew.",
+        harmless_reason: Some("The system leaves it out and carries on."),
+        ..NOTE
+    },
+    Family {
+        id: "driver_slow",
+        title: "A driver took a little long",
+        rules: &[k(r"^workqueue: .{1,80} hogged CPU for ><n>us <n> times, consider switching to WQ_UNBOUND")],
+        what: "A driver did a piece of its work that took longer in one go than the system likes.",
+        impact: "At most a very short stutter.",
+        harmless_reason: Some("It is a hint for the people who make the driver."),
+        ..NOTE
+    },
+    Family {
+        id: "repeats_left_out",
+        title: "Repeated lines were left out of the log",
+        rules: &[k(r"^(?:net_ratelimit|kauditd_printk_skb): <n> callbacks suppressed")],
+        what: "Many lines of the same kind came at once, so the system wrote only the first of them.",
+        impact: "The lines around it say what was going on.",
+        harmless_reason: Some("It only says that repeats were left out."),
+        ..NOTE
+    },
+    Family {
+        id: "device_rule",
+        title: "A rule for a device names a group that is not there",
+        rules: &[one(UDEV_SOURCES, r"^\S+:<n> Failed to resolve (?:group|user) .{1,60}, ignoring: ")],
+        what: "A rule says which people may use a certain device, and it names a group that does not exist on this computer.",
+        impact: "Only if a program cannot reach the device the rule is for could this be the reason.",
+        harmless_reason: Some("The system leaves out that part of the rule and carries on."),
+        ..NOTE
+    },
+    Family {
+        id: "folder_rights",
+        title: "A folder has other permissions than its service planned",
+        rules: &[any(r"^bluetooth\.service: ConfigurationDirectory 'bluetooth' already exists but the mode is different")],
+        what: "Who may open the folder of the Bluetooth service is set a little differently from what the service's makers wrote down.",
+        impact: "Bluetooth works as usual.",
+        harmless_reason: Some("The system leaves the folder as it is, and the service uses it."),
+        ..NOTE
+    },
+    Family {
+        id: "service_file_note",
+        title: "A line in a service's file was skipped",
+        rules: &[one(&["systemd"], r"^\S+:<n>: Unknown key .{1,120}, ignoring")],
+        what: "The file that describes a background service has a line that this version of the system does not know.",
+        impact: "That one line has no effect. If you wrote it yourself, check its spelling.",
+        harmless_reason: Some("Only that one line is skipped; the rest of the file is used."),
+        ..NOTE
+    },
+    Family {
+        id: "switching_off",
+        title: "A start was skipped because the computer was switching off",
+        rules: &[one(&["systemd"], r"^\S+: Failed to enqueue SYSTEMD_(?:USER_)?WANTS job, ignoring: Transaction for \S+ is destructive \((?:systemd-)?(?:poweroff|reboot|halt|shutdown|exit|kexec|soft-reboot)\.(?:target|service) has 'start' job queued")],
+        what: "While the computer was switching off or you were logging out, a device was noticed once more. What usually starts together with it was not started any more.",
+        impact: "It starts as usual next time.",
+        harmless_reason: Some("Nothing had to be started at that moment."),
+        ..NOTE
+    },
+    Family {
+        id: "request_unanswered",
+        title: "A program asked for something that is not there",
+        rules: &[
+            one(&["dbus-broker-launch"], r"^Service file '.{1,200}' is not named after the D-Bus name '"),
+            one(&["dbus-broker-launch"], r"^Ignoring duplicate name '.{1,120}' in service file '"),
+            one(&["dbus-broker-launch"], r"^Activation request for '.{1,120}' failed: The systemd unit '.{1,120}' could not be found"),
+            // `avahi-daemon/dbus-protocol.c`: a request it does not know.
+            one(&["avahi-daemon"], r"^Missed message \S+::\S+\(\)$"),
+            one(&["wireplumber", "pipewire", "pipewire-pulse"], r"^.{0,40}Failed to get percentage from UPower: org\.freedesktop\.DBus\.Error\.(?:NameHasNoOwner|ServiceUnknown)"),
+        ],
+        what: "Programs can ask each other for help. One asked for a helper that is not installed or not running, or for something the helper does not know. Or a helper is listed twice or under another name.",
+        impact: "Only if something is missing, such as notifications or a battery level, could this be the reason.",
+        harmless_reason: Some("The program that asked goes on without it."),
+        ..NOTE
+    },
+    Family {
+        id: "network_names",
+        title: "Two programs look for devices on the network",
+        rules: &[one(&["avahi-daemon"], r"^\*\*\* WARNING: Detected another IPv<n> mDNS stack running on this host"), one(&["systemd-resolved"], r"^mDNS-IPv<n>: There appears to be another mDNS responder running")],
+        what: "Printers, speakers and other computers on the network are found by a program that should run only once. Here two of them do that.",
+        impact: "If a printer or a speaker is not always found, this can be the reason.",
+        harmless_reason: Some("It only matters for finding devices on your own network."),
+        ..NOTE
+    },
+    Family {
+        id: "name_taken",
+        title: "This computer's name was already taken on the network",
+        rules: &[one(&["avahi-daemon"], r"^Host name conflict, retrying with \S")],
+        what: "Devices find each other by name. This computer's name was in use, by another device or through a second connection of this computer, so a number was added to it.",
+        impact: "Other devices see this computer under the name with the number.",
+        harmless_reason: Some("Only the name that other devices see changed."),
+        ..NOTE
+    },
+    Family {
+        id: "battery_plan",
+        title: "The plan for an empty battery was changed",
+        rules: &[one(&["upowerd"], r"^Critical action \w+ is unavailable, falling back")],
+        what: "The system has a plan for when the battery is nearly empty. The first choice is not possible on this computer, so it takes the next one, such as switching off.",
+        impact: "On a computer without a battery it changes nothing.",
+        harmless_reason: Some("The next choice is used instead."),
+        ..NOTE
+    },
+    Family {
+        id: "sound_gone",
+        title: "A sound device went away",
+        rules: &[one(SOUND_SOURCES, r"^spa\.alsa: .{0,100}: No such device$"), one(SOUND_SOURCES, r"^spa\.alsa: .{0,60}poll fd error/hangup \(card removed")],
+        what: "A sound device was unplugged or switched off while it was in use. A screen with speakers counts too.",
+        impact: "The sound moves to another device. If it keeps dropping out, try another cable or socket.",
+        harmless_reason: Some("That is how it looks when a sound device is unplugged or switched off."),
+        ..NOTE
+    },
+    Family {
+        id: "sound_late",
+        title: "A program was late with its sound",
+        rules: &[one(SOUND_SOURCES, r"^mod\.protocol-pulse: \S+: \[.{1,80}\] underrun read:<n> avail:")],
+        what: "A program did not hand over its sound in time, so for a moment there was nothing to play.",
+        impact: "You may hear a short gap or a crackle.",
+        harmless_reason: Some("It is a short gap in the sound of one program."),
+        ..NOTE
+    },
+    Family {
+        id: "keyring_late",
+        title: "The password store was not running yet",
+        rules: &[any(r"^gkr-pam: unable to locate daemon control file")],
+        what: "When you logged in, the program that keeps your passwords (GNOME Keyring) was not running yet.",
+        impact: "If a program asks for the keyring's password after every login, this can be the reason.",
+        harmless_reason: Some("It is usually started right after that."),
+        ..NOTE
+    },
+    Family {
+        id: "login_screen",
+        title: "The login screen wrote down what it did",
+        rules: &[
+            // Xorg marks its lines: (II) a note, (**) and (==) a setting, (--) something it found. The helper passes them on
+            // in quotes, several at a time, and sometimes cut in two. Every line in it has to start with such a mark.
+            one(LOGIN_SOURCES, concat!(r#"^"?(?:\\n)?"#, xorg_note!(), r"(?:\\n(?:", xorg_note!(), r#")?)*"?$"#)),
+            one(LOGIN_SOURCES, concat!(r#"^" ?UnloadModule: \\"\w+\\"(?:\\n(?:"#, xorg_note!(), r#")?)+"$"#)),
+            one(LOGIN_SOURCES, concat!(r#"^" \\"[^"\\]{1,300}\\"(?:\\n(?:"#, xorg_note!(), r#")?)+"$"#)),
+            one(LOGIN_SOURCES, r#"^" Server terminated successfully \(<n>\)\. Closing log file\."#),
+        ],
+        what: "The login screen noted which keyboard, mouse and screens it found, and that it closed them again.",
+        impact: "They only look like warnings because of the way they are passed on.",
+        harmless_reason: Some("These lines are notes. Lines with a warning or an error in them are listed on their own."),
+        ..NOTE
+    },
+    Family {
+        id: "login_second_way",
+        title: "The login screen started in its second way",
+        rules: &[
+            one(&["sddm"], r"^Failed to launch the display server, falling back to DisplayServer="),
+            one(LOGIN_SOURCES, r#"^Failed to start "xsetroot -cursor_name left_ptr": "#),
+        ],
+        what: "The login screen can start in more than one way, and a program for the first one is missing. It took the next way.",
+        impact: "At most the mouse pointer on the login screen looks different.",
+        harmless_reason: Some("If you can log in, nothing is wrong."),
+        ..NOTE
+    },
+    Family {
+        id: "login_number",
+        title: "A login got another number",
+        rules: &[one(&["systemd-logind"], r"^Existing logind session ID \S+ used by new audit session, ignoring")],
+        what: "The system gives every login a number. The one meant for this login was already in use.",
+        impact: "Nothing changes for you.",
+        harmless_reason: Some("The login simply gets another number."),
+        ..NOTE
+    },
+    Family {
+        id: "empty_line",
+        title: "Empty lines",
+        rules: &[any(r"^$")],
+        what: "A program wrote a line without any words.",
+        impact: "Nothing can be read from it.",
+        harmless_reason: Some("There is nothing in them."),
+        ..NOTE
+    },
+    Family {
+        id: "old_way",
+        title: "A program does something in an old way",
+        rules: &[
+            k(r"^warning: .{1,20}' uses wireless extensions which will stop working for Wi-Fi <n> hardware"),
+            any(r"^.{0,300}Injection of parameters into signal handlers is deprecated"),
+            any(r"^.{0,300}Assigning an object to a signal handler is deprecated"),
+            one(&["systemd"], r"^\S+:<n>: .{0,300}(?:is obsolete, automatically updating to|is obsolete, replacing by|references a path below legacy directory /var/run/)"),
+            one(&["systemd"], r"^\S+:<n>: .{0,300}Support for KillMode=none is deprecated"),
+        ],
+        what: "A program uses a way of working that will be retired some day.",
+        impact: "After a later update, a part of that program may stop working until the program is updated too.",
+        harmless_reason: Some("It works today. The note is for the people who make the program."),
+        ..NOTE
     },
     Family {
         id: "inhibit_unsupported",
@@ -711,6 +1359,10 @@ pub const FAMILIES: &[Family] = &[
 ];
 
 const SNAPSHOT_SOURCES: &[&str] = &["snapper", "snapperd", "limine-snapper-sync", "snap-pac"];
+const SSH_SOURCES: &[&str] = &["sshd", "sshd-session", "sshd-auth"];
+const UDEV_SOURCES: &[&str] = &["systemd-udevd", "(udev-worker)"];
+const SOUND_SOURCES: &[&str] = &["pipewire", "pipewire-pulse", "wireplumber"];
+const LOGIN_SOURCES: &[&str] = &["sddm-helper-start-x11user", "sddm-helper", "gdm-x-session"];
 
 // ---- matching ----
 
@@ -725,9 +1377,14 @@ fn source_ok(rule: &Rule, source: &str) -> bool {
     }
 }
 
-fn compiled() -> &'static Vec<Vec<Regex>> {
-    static C: OnceLock<Vec<Vec<Regex>>> = OnceLock::new();
-    C.get_or_init(|| FAMILIES.iter().map(|f| f.rules.iter().map(|r| Regex::new(r.pattern).expect("fixed catalogue pattern")).collect()).collect())
+fn compiled() -> &'static Vec<Vec<OnceLock<Regex>>> {
+    static C: OnceLock<Vec<Vec<OnceLock<Regex>>>> = OnceLock::new();
+    C.get_or_init(|| FAMILIES.iter().map(|f| f.rules.iter().map(|_| OnceLock::new()).collect()).collect())
+}
+
+/// Each pattern is built when the first message from its source turns up: building all of them takes a tenth of a second.
+fn fits(rule: &Rule, re: &OnceLock<Regex>, norm: &str) -> bool {
+    re.get_or_init(|| Regex::new(rule.pattern).expect("fixed catalogue pattern")).is_match(norm)
 }
 
 /// Lines with "No space left on device" that are about a limit of the system (locks, shared memory, namespaces, the
@@ -746,6 +1403,18 @@ const NOT: &[(&str, &str)] = &[
     ("quota_full", r"(?:^|[\s(:])(?:add_key|request_key|keyctl\w*)\b|\b(?i:create|join|add|link)(?: (?:an?|the|new))*(?: (?:child|session|user|process|thread) key(?: ?ring)?| key ?ring)\b"),
     ("service_failed", r"status=<n>/SUCCESS"),
     ("snapshot_notice", r"\b[Nn]o errors?\b"),
+    // What a firewall let through, or only wrote down, it did not block.
+    ("firewall_block", r"(?i)^[^=]*(?:allow|accept|audit)"),
+    ("firewall_out", r"(?i)^[^=]*(?:allow|accept|audit)"),
+    ("firewall_failed", r"status=<n>/SUCCESS"),
+    // Remote sign-ins have a family of their own; a driver's memory that ran out is no missing driver.
+    ("password_refused", r"^pam_unix\(sshd"),
+    ("driver_missing", r"[Nn]o space left on device"),
+    // Told apart below, among the harmless ones.
+    ("driver_unknown", concat!(r"^(?:", known_drivers!(), r"): ")),
+    ("firmware_missing", r"^iwlwifi \S+: Direct firmware load for iwlwifi-"),
+    // One line with a warning, an error or an unknown mark among the notes, and it is no plain note any more.
+    ("login_screen", r"\((?:EE|WW|NI|\?\?)\)|(?i:fatal|error|fail|cannot|can't|unable|no screens|crash|abort|segfault|segmentation|caught signal|denied|invalid|missing|timed out)"),
 ];
 
 fn excluded() -> &'static Vec<(&'static str, Regex)> {
@@ -761,8 +1430,10 @@ const NOT_JUST_FULL: &[&str] = &["boot_full", "temp_full", "usb_bandwidth", "wat
 pub fn family_of(source: &str, norm: &str) -> Option<&'static Family> {
     // These two only load drivers: what had no room was the memory for one.
     let loader = source_ok(&one(&["modprobe", "insmod"], ""), source);
-    let hit = |f: &Family, regexes: &[Regex]| f.rules.iter().zip(regexes.iter()).any(|(rule, re)| source_ok(rule, source) && re.is_match(norm)) && !excluded().iter().any(|(id, re)| *id == f.id && re.is_match(norm)) && !(loader && f.id == "disk_full");
-    let mut hits = FAMILIES.iter().zip(compiled()).filter(|(f, regexes)| hit(f, regexes)).map(|(f, _)| f);
+    let hit = |f: &Family, regexes: &[OnceLock<Regex>]| f.rules.iter().zip(regexes.iter()).any(|(rule, re)| source_ok(rule, source) && fits(rule, re, norm)) && !excluded().iter().any(|(id, re)| *id == f.id && re.is_match(norm)) && !(loader && f.id == "disk_full");
+    // Of a line that was too long to keep, the end is not known: it can say anything.
+    let cut = norm.ends_with("… (cut off)");
+    let mut hits = FAMILIES.iter().zip(compiled()).filter(|(f, regexes)| !(cut && f.verdict == H) && hit(f, regexes)).map(|(f, _)| f);
     let first = hits.next()?;
     if first.id == "disk_full" { hits.find(|f| NOT_JUST_FULL.contains(&f.id)).or(Some(first)) } else { Some(first) }
 }
@@ -851,7 +1522,7 @@ fn steps_watch_limit(_: &FindingFacts) -> Vec<Step> {
 fn steps_hw_error(_: &FindingFacts) -> Vec<Step> {
     vec![
         by_hand("If this comes back, back up what matters and have the memory and the connections checked."),
-        copy("journalctl -k -b --no-pager -g 'AER|EDAC|mce'", "Read this start-up's hardware error lines in a terminal"),
+        copy("journalctl -k -b --no-pager -g 'AER|EDAC|mce|Hardware Error|Memory failure'", "Read this start-up's hardware error lines in a terminal"),
     ]
 }
 
@@ -881,6 +1552,72 @@ fn steps_gpu(f: &FindingFacts) -> Vec<Step> {
     }
     steps.push(page(Page::History, Some("metric=gpu_temp"), "See whether the graphics card ran hot in History"));
     steps
+}
+
+fn steps_gpu_lost(_: &FindingFacts) -> Vec<Step> {
+    vec![
+        by_hand("Save what you can and switch the computer off completely, not only restart it."),
+        by_hand("If it happens again, switch it off, pull the plug, and check that the graphics card and its power cable sit firmly."),
+        page(Page::History, Some("metric=gpu_temp"), "See whether the graphics card ran hot in History"),
+    ]
+}
+
+fn steps_display_late(_: &FindingFacts) -> Vec<Step> {
+    vec![by_hand("If it keeps happening, try another cable to the screen and a lower refresh rate."), page(Page::Apps, None, "See which packages are waiting in Apps")]
+}
+
+fn steps_sleep_failed(_: &FindingFacts) -> Vec<Step> {
+    vec![
+        by_hand("If it keeps happening, unplug USB devices and close programs one after the other, and see which one keeps the computer awake."),
+        copy("journalctl -b -k --no-pager -g 'Freezing|refusing to freeze|failed to suspend'", "Read the lines about sleep in a terminal"),
+    ]
+}
+
+fn steps_drive_wake_failed(_: &FindingFacts) -> Vec<Step> {
+    vec![by_hand("Save your open work to another drive, then restart the computer."), page(Page::Drives, None, "Open Drives to see the drive's health")]
+}
+
+fn steps_firewall_out(_: &FindingFacts) -> Vec<Step> {
+    vec![by_hand("If something of yours does not work: \"Show in the log\" opens the lines. DST= is where it wanted to go and DPT= the number (the port) to allow in the firewall's settings.")]
+}
+
+fn steps_service_section(_: &FindingFacts) -> Vec<Step> {
+    vec![by_hand("The line names the file and the heading. If you wrote the file yourself, check the spelling; the usual headings are [Unit], [Service], [Timer] and [Install]. If it came with a program, update that program.")]
+}
+
+fn steps_wake_failed(_: &FindingFacts) -> Vec<Step> {
+    vec![by_hand("Unplug the device and plug it in again, or restart the computer."), page(Page::Apps, None, "See which packages are waiting in Apps")]
+}
+
+fn steps_stop_timeout(_: &FindingFacts) -> Vec<Step> {
+    vec![
+        by_hand("The line names what was closed. If it is \"user@\" or \"session\", it was one of the programs you had open: close them yourself before you switch the computer off, and see whether it still takes so long."),
+        copy("journalctl --no-pager -t systemd -g 'timed out'", "See how often this happened, and to what, in a terminal"),
+    ]
+}
+
+fn steps_mount_failed(_: &FindingFacts) -> Vec<Step> {
+    vec![by_hand("Plug the drive in, or connect to the network it is on, and restart the computer."), copy("cat /etc/fstab", "See the list of drives to open at start-up in a terminal"), page(Page::Drives, None, "Open Drives to see which drives are there")]
+}
+
+fn steps_dependency_failed(_: &FindingFacts) -> Vec<Step> {
+    vec![by_hand("\"Show in the log\" opens the lines around it. Look for a line just before it that says \"Failed\"."), page(Page::Startup, None, "Open Startup")]
+}
+
+fn steps_driver_missing(_: &FindingFacts) -> Vec<Step> {
+    vec![
+        by_hand("If you installed updates and have not restarted since, restart the computer first."),
+        copy("systemctl status systemd-modules-load.service --no-pager", "See which driver it was in a terminal"),
+        page(Page::Apps, None, "See which packages are waiting in Apps"),
+    ]
+}
+
+fn steps_remote_refused(_: &FindingFacts) -> Vec<Step> {
+    vec![by_hand("The service is called sshd (on some systems ssh)."), copy("systemctl status sshd --no-pager", "See whether it is running in a terminal")]
+}
+
+fn steps_updates(_: &FindingFacts) -> Vec<Step> {
+    vec![by_hand("Install the waiting updates and restart the computer."), page(Page::Apps, None, "See which packages are waiting in Apps")]
 }
 
 fn steps_oom(_: &FindingFacts) -> Vec<Step> {

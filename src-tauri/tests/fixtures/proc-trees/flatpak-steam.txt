@@ -1,0 +1,37 @@
+# Steam from Flatpak: one game below its wrapper, and one without Wine whose wrapper is gone.
+[8300] parent=1300 mem=2
+is=Steam
+comm=bwrap
+exe=/usr/bin/bwrap
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-com.valvesoftware.Steam-8300.scope
+[8301] parent=8300 mem=300
+is=Steam
+comm=steam
+exe=/home/maren/.var/app/com.valvesoftware.Steam/.local/share/Steam/ubuntu12_32/steam
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-com.valvesoftware.Steam-8300.scope
+[8302] parent=8301 mem=400
+is=Steam
+comm=steamwebhelper
+exe=/home/maren/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamrt64/steamwebhelper
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-com.valvesoftware.Steam-8300.scope
+[8310] parent=8301 mem=1
+is=-
+comm=reaper
+exe=/home/maren/.var/app/com.valvesoftware.Steam/.local/share/Steam/ubuntu12_32/reaper
+args=/home/maren/.var/app/com.valvesoftware.Steam/.local/share/Steam/ubuntu12_32/reaper | SteamLaunch | AppId=1000002 | -- | /home/maren/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Example Farm/farm
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-com.valvesoftware.Steam-8300.scope
+[8311] parent=8310 mem=700
+is=Farm
+comm=farm
+exe=/home/maren/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Example Farm/farm
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-com.valvesoftware.Steam-8300.scope
+[8320] parent=8301 mem=800
+is=Sailing
+comm=sailing
+exe=/home/maren/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Example Sailing/sailing
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-com.valvesoftware.Steam-8300.scope
+[8321] parent=8320 mem=20
+is=Sailing or Sailing-sound
+comm=sailing-sound
+exe=/home/maren/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Example Sailing/sailing-sound
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-com.valvesoftware.Steam-8300.scope

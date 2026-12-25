@@ -1,0 +1,39 @@
+# Two games from Lutris in one Wine folder. They share Wine's server, which the first game's wrapper took in.
+[6100] parent=1300 mem=90
+is=Lutris
+comm=lutris
+exe=/usr/bin/python3.14
+args=/usr/bin/python3 | /usr/bin/lutris
+[6101] parent=6100 mem=15
+is=-
+comm=lutris-wrapper:
+exe=/usr/bin/python3.14
+args=lutris-wrapper: Example Tactics
+[6102] parent=6101 mem=800
+is=Example Tactics or Tactics
+comm=tactics.exe
+exe=/home/maren/.local/share/lutris/runners/wine/x/bin/wine64-preloader
+args=C:\Tactics\tactics.exe
+env=WINEPREFIX=/home/maren/Games/shared
+[6103] parent=6101 mem=9
+is=-
+comm=wineserver
+exe=/home/maren/.local/share/lutris/runners/wine/x/bin/wineserver
+env=WINEPREFIX=/home/maren/Games/shared
+[6104] parent=6101 mem=9
+is=-
+comm=services.exe
+exe=/home/maren/.local/share/lutris/runners/wine/x/bin/wine64-preloader
+args=C:\windows\system32\services.exe
+env=WINEPREFIX=/home/maren/Games/shared
+[6201] parent=6100 mem=15
+is=-
+comm=lutris-wrapper:
+exe=/usr/bin/python3.14
+args=lutris-wrapper: Example Sailing
+[6202] parent=6201 mem=900
+is=Example Sailing or Sailing
+comm=sailing.exe
+exe=/home/maren/.local/share/lutris/runners/wine/x/bin/wine64-preloader
+args=C:\Sailing\sailing.exe
+env=WINEPREFIX=/home/maren/Games/shared

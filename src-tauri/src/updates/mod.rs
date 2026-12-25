@@ -6,8 +6,11 @@
 //! command is ever run here.
 
 pub mod after;
+pub mod firmware;
+pub mod leftfiles;
 pub mod news;
 pub mod pacmanlog;
+pub mod restart;
 
 use crate::runner::{RunOpts, Runner, DEFAULT_MAX_OUTPUT};
 use crate::worker::{self, Flight};

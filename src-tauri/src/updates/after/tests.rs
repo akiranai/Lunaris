@@ -129,7 +129,7 @@ fn an_update_noticed_after_a_restart_cannot_compare_services() {
 fn the_notice_names_one_service_or_counts_several() {
     assert_eq!(notice_text(&names(&["a.service"])).0, "Worth a look after the update: a.service failed");
     assert_eq!(notice_text(&names(&["a.service", "b.service"])).0, "Worth a look after the update: 2 services failed");
-    assert!(notice_text(&names(&["a.service"])).1.contains("Advice page"));
+    assert!(notice_text(&names(&["a.service"])).1.contains("Problems page"));
 }
 
 // ---- the worker, with a state file and a scripted system ----

@@ -16,7 +16,7 @@ fn sample() -> Sample {
     Sample {
         t_ms: NOW * 1000,
         cpu: CpuView { load_pct: 10.0, per_thread: vec![], temp_c: Some(54.0), freq_mhz: None, watts: None, model: "Example CPU 9000".into() },
-        gpus: vec![Gpu { name: "Example Card".into(), kind: GpuKind::Discrete, load_pct: Some(5.0), temp_c: Some(39.0), watts: None, clock_mhz: None, vram_used_mb: None, vram_total_mb: Some(24576), volts: None, power_limit_w: None }],
+        gpus: vec![Gpu { name: "Example Card".into(), kind: GpuKind::Discrete, load_pct: Some(5.0), temp_c: Some(39.0), watts: None, clock_mhz: None, vram_used_mb: None, vram_total_mb: Some(24576), volts: None, power_limit_w: None, asleep: false, missing: None }],
         mem: MemView { total_kb: 32_000_000, used_kb: 12_000_000, swap_total_kb: 8_000_000, swap_used_kb: 1_000_000, stick_temps_c: vec![], pressure: None, pressure_level: crate::sample::pressure::Level::None, swap_kind: crate::sample::swap::SwapKind::None },
         drives: vec![Drive { mount: "/".into(), device: "nvme0n1".into(), fs: "ext4".into(), total_bytes: 1_000_000_000_000, used_bytes: 400_000_000_000, avail_bytes: 550_000_000_000, model: Some("Example SSD".into()), temp_c: Some(42.0), disk: None, disks: vec![] }],
         unmounted: vec![],

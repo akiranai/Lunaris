@@ -1,0 +1,50 @@
+# A game from Steam with a store launcher of its own, a mod tool that its launch options start with it, and a second tool
+# the owner started in the game's Wine folder, which says it is the game (it sets the game's number itself).
+[5010] parent=1300 mem=300
+is=Steam
+comm=steam
+exe=/home/maren/.local/share/Steam/ubuntu12_32/steam
+[5021] parent=5010 mem=1
+is=-
+comm=reaper
+exe=/home/maren/.local/share/Steam/ubuntu12_32/reaper
+args=/home/maren/.local/share/Steam/ubuntu12_32/reaper | SteamLaunch | AppId=1000001 | -- | /home/maren/.local/share/Steam/steamapps/common/Proton/proton | waitforexitandrun | /games/steamapps/common/Example Racer/Racer.exe
+[5023] parent=5021 mem=3
+is=-
+comm=pv-adverb
+exe=/home/maren/.local/share/Steam/steamapps/common/SteamLinuxRuntime_4/pressure-vessel/bin/pv-adverb
+[5030] parent=5023 mem=10
+is=-
+comm=wineserver
+exe=/home/maren/.local/share/Steam/steamapps/common/Proton/files/bin/wineserver
+env=WINEPREFIX=/home/maren/.local/share/Steam/steamapps/compatdata/1000001/pfx | SteamAppId=1000001
+[5031] parent=5023 mem=5
+is=-
+comm=services.exe
+exe=/home/maren/.local/share/Steam/steamapps/common/Proton/files/bin/wine64-preloader
+args=C:\windows\system32\services.exe
+env=WINEPREFIX=/home/maren/.local/share/Steam/steamapps/compatdata/1000001/pfx | SteamAppId=1000001
+[5032] parent=5023 mem=50
+is=Modkit
+comm=Modkit.exe
+exe=/home/maren/.local/share/Steam/steamapps/common/Proton/files/bin/wine64-preloader
+args=Z:\home\maren\tools\modkit\Modkit.exe
+env=WINEPREFIX=/home/maren/.local/share/Steam/steamapps/compatdata/1000001/pfx | SteamAppId=1000001
+[5033] parent=5023 mem=200
+is=Ubisoft Connect
+comm=upc.exe
+exe=/home/maren/.local/share/Steam/steamapps/common/Proton/files/bin/wine-preloader
+args=C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher\upc.exe
+env=WINEPREFIX=/home/maren/.local/share/Steam/steamapps/compatdata/1000001/pfx | SteamAppId=1000001
+[5034] parent=5023 mem=4000
+is=Racer
+comm=Racer.exe
+exe=/home/maren/.local/share/Steam/steamapps/common/Proton/files/bin/wine64-preloader
+args=Z:\games\steamapps\common\Example Racer\Racer.exe
+env=WINEPREFIX=/home/maren/.local/share/Steam/steamapps/compatdata/1000001/pfx | SteamAppId=1000001
+[6300] parent=1300 mem=70
+is=Trainer
+comm=Trainer.exe
+exe=/home/maren/.local/share/Steam/steamapps/common/Proton/files/bin/wine64-preloader
+args=Z:\home\maren\Downloads\Trainer.exe
+env=WINEPREFIX=/home/maren/.local/share/Steam/steamapps/compatdata/1000001/pfx | SteamAppId=1000001

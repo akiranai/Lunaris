@@ -29,13 +29,16 @@ files+=(
   "$icons_dir/256x256/apps/lunaris.png"
   "$icons_dir/512x512/apps/lunaris.png"
   "$HOME/.local/share/applications/lunaris.desktop"
-  "$config_base/autostart/lunaris.desktop"
 )
+# The start-up entry belongs to the copy it starts: one that starts an installed package's program stays.
+auto="$config_base/autostart/lunaris.desktop"
+packaged="${LUNARIS_PACKAGED:-/usr/bin/lunaris}"
+if ! { [ -e "$packaged" ] && grep -qE "^Exec=$packaged( |\$)" "$auto" 2>/dev/null; }; then files+=("$auto"); fi
 
 for pid in $(pgrep -u "$(id -u)" -x lunaris 2>/dev/null || true); do
   exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
   if [ "${exe% (deleted)}" = "$target" ]; then
-    echo "Lunaris is still running. Please quit it from the tray icon first, then run this again."
+    echo "Lunaris is still running. Please quit it first (Settings, or the tray icon), then run this again."
     exit 1
   fi
 done

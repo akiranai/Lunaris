@@ -251,3 +251,10 @@ export function summaryLines(s, off = localOffsetS) {
 }
 
 export const EMPTY_TEXT = 'Lunaris has only just started keeping history. Come back in a little while.';
+
+/** The words on a graph without a line: too young a history, or nothing measured what is picked. '' when there is one. */
+export function emptyText(points, picked) {
+  if (points.length < 2) return EMPTY_TEXT;
+  if (!picked.length || picked.some((id) => points.some((p) => p.v[index(id)] != null))) return '';
+  return picked.length > 1 ? 'There are no readings of these in this time.' : `There are no readings of ${METRICS[index(picked[0])].label.toLowerCase()} in this time.`;
+}

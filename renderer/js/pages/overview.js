@@ -9,8 +9,9 @@ import { hasLine, indexAt, fracOf, readout, agoText, EMPTY_TEXT } from '../lib/o
 import { pointAt } from '../lib/historygraph.js';
 import {
   SPANS, yMax, yTicks, xLabels, liveRuns, liveWindow, driveTempRows, volumeTemp, LIVE_BREAK_MS, spanRuns, runPaths, spanWindow, spanPeak, tempTone, tempChip, memChip, driveChip, healthFor,
-  sortHottest, diskTag, pushRing, sparkPath, headline, pillText, lockedText, fanBar, splitUnit, gbPair, shortCpu, shortGpu,
+  sortHottest, diskTag, pushRing, sparkPath, headline, pillText, lockedText, noFansText, fanBar, splitUnit, shortCpu, shortGpu,
 } from '../lib/overviewmodel.js';
+import { mainGpu, gpuTile, gpuRows, gpuNote, gpuKind, gpuLoad } from '../lib/gpumodel.js';
 import { openUsing, closeUsing } from './overview-using.js';
 import { openReady } from './overview-ready.js';
 import { mountLetterCard } from './overview-letter.js';
@@ -21,6 +22,7 @@ import { everyWhileShown } from '../lib/visibility.js';
 import { bytes, percent, temp, watts, ghz, rate, count } from '../lib/format.js';
 import { freeBytes, usedPct } from '../lib/space.js';
 import { levelFor, logoState } from '../lib/motion.js';
+import { isHot } from '../lib/heatlevels.js';
 import { weekItems } from '../lib/weekcard.js';
 import { followsText, followsBare, followsFull } from '../lib/fanview.js';
 import { tileText } from '../lib/updatesmodel.js';
@@ -80,10 +82,8 @@ const setTone = (el, tone) => {
 };
 
 // ---- picking readings out of a Sample ----
-const mainGpu = (x) => x.gpus.find((g) => g.kind === 'discrete') ?? x.gpus[0] ?? null;
 const mainDrive = (x) => x.drives.find((d) => d.mount === '/') ?? null;
 const shortDrive = (m) => (m ?? '').replace(/^Samsung SSD /, '').replace(/\s+\d+(\.\d+)?\s?[TG]B$/, '');
-const mbBytes = (mb) => (mb == null ? null : mb * 1048576);
 
 // Every part that reports a temperature: [key, name, degrees].
 function temperatures(x) {
@@ -143,21 +143,14 @@ function gpuDialog(sample) {
   for (const g of sample?.gpus ?? []) {
     const sec = h('section', 'gpu-entry');
     const head = h('h3', null, g.name);
-    head.append(h('small', null, g.kind === 'discrete' ? 'Separate card' : 'Built into the processor'));
+    if (gpuKind(g)) head.append(h('small', null, gpuKind(g)));
     sec.append(head);
-    const rows = [
-      ['Load', percent(g.load_pct)],
-      ['Temperature', temp(g.temp_c)],
-      ['Power use', watts(g.watts)],
-      ['Clock speed', ghz(g.clock_mhz)],
-      ['Video memory', g.vram_total_mb == null ? DASH : `${bytes(mbBytes(g.vram_used_mb))} of ${bytes(mbBytes(g.vram_total_mb))}`],
-      ['Voltage', g.volts == null ? DASH : `${g.volts.toFixed(3)} V`],
-    ];
-    for (const [k, v] of rows) {
+    for (const [k, v] of gpuRows(g)) {
       const r = h('div', 'kv');
       r.append(h('span', null, k), h('span', 'num', v));
       sec.append(r);
     }
+    if (gpuNote(g)) sec.append(h('p', 'muted', gpuNote(g)));
     dlg.append(sec);
   }
   const close = h('button', 'btn', 'Close');
@@ -218,7 +211,7 @@ function build(el) {
   titles.append(h('h1', null, 'Overview'), sub);
   const right = h('div', 'ov-head-right');
   const pill = h('a', 'ov-pill');
-  pill.href = '#advice';
+  pill.href = '#problems?tab=look';
   pill.hidden = true;
   const pillCount = h('strong');
   const pillText1 = h('span', 'ov-pill-text');
@@ -285,7 +278,7 @@ function build(el) {
   const legGpu = leg('gpu', 'Graphics card');
   // On short windows the footer row goes and this copy of the link ends the legend (only one shows).
   const moreLeg = h('a', 'ov-more ov-more-leg', 'Open full history');
-  moreLeg.href = '#history';
+  moreLeg.href = '#history?tab=graphs';
   moreLeg.append(arrowIcon());
   legend.append(moreLeg);
 
@@ -330,7 +323,7 @@ function build(el) {
   const week = h('div', 'ov-week');
   week.hidden = true;
   const more = h('a', 'ov-more', 'Open full history');
-  more.href = '#history';
+  more.href = '#history?tab=graphs';
   more.append(arrowIcon());
   foot.append(week, more);
   chart.append(chartHead, legend, plot, foot);
@@ -367,7 +360,7 @@ function build(el) {
   bat.card.classList.add('is-click');
   bat.card.tabIndex = 0;
   bat.card.setAttribute('role', 'button');
-  bat.card.title = 'Open the device batteries: every device, its last 30 days, days per charge and when it may run low';
+  bat.card.title = 'Open the batteries: the last 30 days of each, and how long it lasts';
   bat.card.addEventListener('click', () => openBatteryDialog());
   bat.card.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openBatteryDialog(); } });
 
@@ -422,7 +415,9 @@ function build(el) {
   const lockedText1 = h('span', 'ov-locked-text');
   locked.append(lockIcon(), lockedText1, h('span', 'ov-locked-go', 'Unlock'));
   locked.addEventListener('click', () => openUnlock());
-  heat.append(heatH, hstats, temps, volts, locked);
+  const noFans = h('p', 'ov-nofans');
+  noFans.hidden = true;
+  heat.append(heatH, hstats, temps, volts, locked, noFans);
 
   // Fans.
   const fans = h('section', 'panel ov-fans');
@@ -452,13 +447,13 @@ function build(el) {
     svg, grid, fillGpu, fillCpu, lineGpu, lineCpu, area, cursor, tip, tipTime, tipVals, empty, yaxis, xaxis, legCpu, legGpu, segBtns, week, weekKey: '',
     disk: { tag: diskTagEl, big: diskBig, small: diskSmall, spark: diskSpark }, net: { big: netBig, small: netSmall, spark: netSpark },
     bat, batBody, batKey: '', tiles, upd: { big: updBig, small: updSmall },
-    gpuDraw, hotStat, cpuDraw, temps, tempRows, tempMap: new Map(), volts, voltsCount, voltGrid, voltKey: '', locked, lockedText: lockedText1,
+    gpuDraw, hotStat, cpuDraw, temps, tempRows, tempMap: new Map(), volts, voltsCount, voltGrid, voltKey: '', locked, lockedText: lockedText1, noFans,
     fans, fansCount, fanGrid, fanKey: '', fanRows: [],
     span: '5m', spanTimer: null, day: null, spanToken: 0, scaleKey: '', xKey: '', hoverFrac: null,
     sample: null, history: [], diskRing: [], netRing: [], worthItems: [], limits: {}, health: [], healthAt: 0, weekAt: 0, silent: [], silentAt: 0, batNames: null, selfRunning: false,
   };
 
-  pill.addEventListener('click', (e) => { e.preventDefault(); location.hash = '#advice'; });
+  pill.addEventListener('click', (e) => { e.preventDefault(); location.hash = '#problems?tab=look'; });
   for (const g of [cpuG, memG]) {
     g.card.addEventListener('click', () => {
       g.card.dispatchEvent(new CustomEvent('dial-click', { bubbles: true, detail: { id: g.card.dataset.dial } }));
@@ -654,7 +649,7 @@ function sideBottom(col) {
 // Called after a render: refits only when the rows that set the column's height changed.
 function refitIfChanged(u) {
   const x = u.sample;
-  const key = [u.tempMap.size, u.fanKey, u.voltKey, u.locked.hidden, u.cpuDraw.box.hidden, u.fans.hidden].join('|');
+  const key = [u.tempMap.size, u.fanKey, u.voltKey, u.locked.hidden, u.noFans.hidden, u.cpuDraw.box.hidden, u.fans.hidden].join('|');
   if (key === u.fitKey) return;
   u.fitKey = key;
   if (x) fitSide(u);
@@ -689,7 +684,9 @@ function renderTemps(u, x) {
 
 function renderHeat(u, x) {
   const g = mainGpu(x);
-  rollText(u.gpuDraw.n, g ? watts(g.watts) : DASH);
+  // A card that never tells its power has no figure here; a sleeping one says why there is none.
+  setHidden(u.gpuDraw.box, !!g?.missing && g.watts == null);
+  rollText(u.gpuDraw.n, g?.asleep ? 'Asleep' : watts(g?.watts));
   // The card's own power limit, when the sample carries one; otherwise only the draw.
   const limit = g?.power_limit_w;
   setText(u.gpuDraw.small, Number.isFinite(limit) ? `/ ${Math.round(limit)}` : '');
@@ -703,11 +700,12 @@ function renderHeat(u, x) {
   if (x.cpu.watts != null) rollText(u.cpuDraw.n, watts(x.cpu.watts));
   renderTemps(u, x);
 
-  const lockedIds = x.locked.map((l) => l.id);
-  const text = lockedText(lockedIds);
+  const text = lockedText(x.locked, x.fans?.length > 0);
   setHidden(u.locked, !text);
   setText(u.lockedText, text);
-  setTitle(u.locked, `${x.locked.map((l) => l.reason).join(' ')} Open the helper to see what can be done.`.trim());
+  setTitle(u.locked, `${x.locked.filter((l) => l.can_unlock).map((l) => l.reason).join(' ')} Open the helper to see what can be done.`.trim());
+  setHidden(u.noFans, !noFansText(x.locked));
+  setText(u.noFans, noFansText(x.locked));
 
   const vs = x.volts ?? [];
   setHidden(u.volts, vs.length === 0);
@@ -835,6 +833,7 @@ function renderBattery(u, x) {
       const r = u.batRows[i];
       setText(r.n, l.name);
       setText(r.v, l.text);
+      r.r.classList.toggle('is-note', l.note);
       r.v.classList.toggle('is-low', l.low);
     });
   } else {
@@ -868,20 +867,13 @@ function render(u, x) {
   u.sample = x;
   const cpu = x.cpu;
   setGauge(u.cpuG, {
-    model: shortCpu(cpu.model), chip: tempChip(cpu.temp_c), value: cpu.load_pct, label: percent(cpu.load_pct),
+    model: shortCpu(cpu.model), chip: tempChip(cpu.temp_c, isHot('cpu', cpu.temp_c)), value: cpu.load_pct, label: percent(cpu.load_pct),
     stats: [['Temperature', temp(cpu.temp_c)], ['Clock', ghz(cpu.freq_mhz)]],
   });
 
   const g = mainGpu(x);
-  if (g) {
-    setGauge(u.gpuG, {
-      model: [shortGpu(g.name), g.temp_c == null ? null : temp(g.temp_c)].filter(Boolean).join(' · '), chip: tempChip(g.temp_c),
-      value: g.load_pct ?? 0, label: percent(g.load_pct),
-      stats: [['Power', watts(g.watts)], ['Video memory', gbPair(g.vram_used_mb, g.vram_total_mb)]],
-    });
-  } else {
-    setGauge(u.gpuG, { model: 'None found', chip: null, value: 0, label: DASH, stats: [['Power', DASH], ['Video memory', DASH]] });
-  }
+  const gt = gpuTile(g);
+  setGauge(u.gpuG, { ...gt, chip: tempChip(gt.temp_c, isHot('gpu', gt.temp_c)) });
 
   const m = x.mem;
   const memPct = m.total_kb ? (m.used_kb / m.total_kb) * 100 : null;
@@ -911,7 +903,7 @@ function render(u, x) {
   }
 
   setText(u.legCpu.now, percent(cpu.load_pct));
-  setText(u.legGpu.now, percent(g?.load_pct));
+  setText(u.legGpu.now, gpuLoad(g));
   renderHeat(u, x);
   renderFans(u, x);
   renderTiles(u, x);
@@ -946,7 +938,7 @@ function renderWorth(u) {
   const n = u.worthItems.length;
   setHidden(u.pill, n === 0);
   setText(u.pillCount, pillText(n));
-  setAttr(u.pill, 'aria-label', `${pillText(n)} worth a look. Review them on the Advice page.`);
+  setAttr(u.pill, 'aria-label', `${pillText(n)} worth a look. Review them on the Problems page.`);
   setText(u.sub, headline(u.sample, u.worthItems));
   const state = u.sample ? logoState(u.worthItems) : 'calm';
   u.sub.classList.toggle('is-look', state === 'look');
@@ -1011,7 +1003,7 @@ async function load(u) {
 export async function mount(el) {
   ui = build(el);
   const u = ui;
-  // The same list as the sidebar's count and the Advice page.
+  // The same list as the sidebar's count and the Problems page.
   stop.push(adviceList(call).subscribe((list) => {
     u.worthItems = worthItems(list);
     renderWorth(u);

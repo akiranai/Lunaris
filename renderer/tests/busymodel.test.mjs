@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { busyScore, sortRows, columnsShown, filterRows, noteFor, placeRows, cells, isWindowless, sameNameHints, focusHolds, diskTotal, BUSY_SCALE } from '../js/lib/busymodel.js';
+import { busyScore, sortRows, columnsShown, filterRows, noteFor, placeRows, cells, isWindowless, sameNameHints, focusHolds, diskTotal, firstHalf, BUSY_SCALE } from '../js/lib/busymodel.js';
 import { endState, endWords, endResultText } from '../js/lib/endwords.js';
 
 const GB = 1024 ** 3;
@@ -169,4 +169,15 @@ test('a focused heading does not hold the list (sort, leave, and it moves again)
   assert.equal(focusHolds(inside('thead')), false);
   assert.equal(focusHolds(inside('tbody')), true);
   assert.equal(focusHolds(null), false);
+});
+
+test('two lists side by side: the first takes half, and a held list keeps its split', () => {
+  assert.equal(firstHalf(14, false), 14, 'one list takes every row');
+  assert.equal(firstHalf(14, true), 7);
+  assert.equal(firstHalf(5, true), 3, 'the odd row stays with the busiest ones');
+  assert.equal(firstHalf(1, true), 1);
+  assert.equal(firstHalf(0, true), 0);
+  // While the pointer is on a list, new programs join at the end: no row may change sides because the count grew.
+  assert.equal(firstHalf(16, true, 7), 7);
+  assert.equal(firstHalf(4, true, 7), 4, 'never more rows than there are');
 });

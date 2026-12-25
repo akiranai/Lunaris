@@ -14,8 +14,8 @@ const full = {
 test('the card says the month and the id becomes a safe address', () => {
   assert.equal(cardTitle({ name: 'November', month: 11 }), 'Your November letter is ready');
   assert.equal(cardTitle({ month: 3 }), 'Your March letter is ready');
-  assert.equal(letterHash('2026-11'), '#history?letter=2026-11');
-  assert.equal(letterHash('../x&y'), '#history');
+  assert.equal(letterHash('2026-11'), '#history?tab=letters&letter=2026-11');
+  assert.equal(letterHash('../x&y'), '#history?tab=letters');
   assert.equal(monthName(12), 'December');
 });
 

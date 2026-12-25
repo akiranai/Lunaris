@@ -94,7 +94,7 @@ mod tests {
 
     #[test]
     fn model_from_cpuinfo() {
-        assert_eq!(cpu_model(&fixture("sysroot-desktop")), "AMD Ryzen 7 7800X3D 8-Core Processor");
+        assert_eq!(cpu_model(&fixture("sysroot-desktop")), "AMD Ryzen 7 9700X 8-Core Processor");
         assert_eq!(cpu_model(&fixture("sysroot-minimal")), "Minimal Test CPU");
         assert_eq!(cpu_model(tempfile::tempdir().unwrap().path()), "Unknown processor");
     }

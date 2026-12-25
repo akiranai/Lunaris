@@ -1,4 +1,4 @@
-// Pure parts of "Ask Claude" on the Logs page (version 7): how a step Claude wrote splits into text and commands to
+// Pure parts of "Ask Claude" on the Problems page (version 7): how a step Claude wrote splits into text and commands to
 // copy, the opinion's date label, each outcome's plain sentence, and when Send may be pressed. Nothing here touches
 // the page or the backend.
 
@@ -6,7 +6,7 @@
 export const STEPS_NOTE = 'suggested by Claude — not checked by Lunaris';
 
 /** Every state `ask_send` can end in. */
-export const STATES = ['answered', 'unreadable', 'missing', 'not_signed_in', 'offline', 'timed_out', 'cancelled', 'unsafe', 'not_sent', 'failed'];
+export const STATES = ['answered', 'unreadable', 'missing', 'not_signed_in', 'offline', 'timed_out', 'cancelled', 'unsafe', 'not_sent', 'new_own', 'failed'];
 
 // The same sentences as the backend's `message_for`, used when it sends none.
 const SENTENCES = {
@@ -19,6 +19,7 @@ const SENTENCES = {
   cancelled: 'Stopped. Nothing was kept.',
   unsafe: 'Your text was sent, but Lunaris could not confirm how Claude Code ran, so the answer was thrown away. Pressing Send again sends it again.',
   not_sent: 'Nothing was sent.',
+  new_own: 'Claude Code starts with something new of its own, so your text was not sent.',
   failed: 'Claude Code stopped with an error.',
 };
 
@@ -120,7 +121,39 @@ export function joinedText(segments) {
  * Said in the preview, right above Send: where the text goes, and what runs with it. One sentence, plain words; the
  * built-in add-ons are Claude Code's own, and one of them sends usage statistics to Anthropic.
  */
-export const CONSENT = "Send gives this text to Anthropic through the Claude Code program installed on this PC, and Claude Code's own built-in add-ons (one of them sends usage statistics to Anthropic) run as they always do.";
+export const CONSENT = "Send gives this text to Anthropic through the Claude Code program installed on this PC, and Claude Code's own built-in add-ons (at least one of them sends usage statistics to Anthropic) run as they always do.";
+
+/**
+ * Claude Code's own names as they are shown: "cc-plugin-btw" reads "btw", but two that would read the same are given in
+ * full. Only for showing: what is allowed, remembered and taken back is always the exact name.
+ */
+export function shortNames(names) {
+  const list = (names ?? []).map(String);
+  const short = list.map((n) => n.replace(/^cc-plugin-(?=.)/, ''));
+  return list.map((n, i) => (short.indexOf(short[i]) === short.lastIndexOf(short[i]) ? short[i] : n));
+}
+
+/**
+ * The question after a test in which only new add-ons of Claude Code's own stood in the way: what was found, that
+ * nothing of the owner's was sent, what Lunaris cannot know, and the question itself. Shown as text.
+ */
+export function newOwnLines(tested) {
+  const addons = shortNames(tested?.own?.addons);
+  const one = addons.length === 1;
+  return [
+    `Claude Code ${tested?.claude} now starts with ${addons.length} more add-on${one ? '' : 's'} of its own: ${addons.join(', ')}. Your text was not sent.`,
+    `Lunaris cannot see what ${one ? 'it does. Allow it?' : 'they do. Allow them?'}`,
+  ];
+}
+
+/** Said when the answer comes from an earlier test ('' when it was tested just now). */
+export function testedNote(tested, nowS) {
+  if (!tested?.earlier) return '';
+  const d = day(tested.atS);
+  const now = day(nowS);
+  const when = !d ? 'earlier' : now && now.toDateString() === d.toDateString() ? 'today' : `on ${dayText(d)}`;
+  return `Lunaris tested this ${when} and did not test again now.`;
+}
 
 /** The phases the backend reports during a send (`ask-phase` events), as its `run::PHASE_*`. */
 export const PHASES = ['checking', 'asking'];
@@ -138,7 +171,7 @@ export function waitText(phase) {
 }
 
 /** Settings, while Ask Claude is on: what it does, in a few plain words. */
-export const SETTINGS_ON = "Ask Claude is on: on the Logs page, log messages (ones Lunaris does not know, or a second opinion on ones it does) can be sent to Claude (Anthropic) through the Claude Code program on this PC, only after you read the exact text and press Send. Nothing is sent by itself. The first time, after Claude Code updates itself, and at least once a week, Lunaris first sends a fixed test question with nothing of yours in it.";
+export const SETTINGS_ON = "Ask Claude is on: on the Problems page, log messages (ones Lunaris does not know, or a second opinion on ones it does) can be sent to Claude (Anthropic) through the Claude Code program on this PC, only after you read the exact text and press Send. Nothing is sent by itself. The first time, after Claude Code updates itself, and at least once a week, Lunaris first sends a fixed test question with nothing of yours in it.";
 
 /**
  * The order of one Send, kept apart from the page so it can be tested: `subscribe()` (the phase listener; awaited,

@@ -15,9 +15,9 @@ export const monthName = (m) => MONTHS[(m - 1 + 12) % 12];
 /** "Your November letter is ready". */
 export const cardTitle = (info) => `Your ${info.name || monthName(info.month)} letter is ready`;
 
-/** The id as the address argument: `#history?letter=2026-11` (ids are digits and a dash only). */
+/** The id as the address argument (ids are digits and a dash only). */
 export function letterHash(id) {
-  return /^\d{4}-\d{2}$/.test(String(id)) ? `#history?letter=${id}` : '#history';
+  return /^\d{4}-\d{2}$/.test(String(id)) ? `#history?tab=letters&letter=${id}` : '#history?tab=letters';
 }
 
 export const letterTitle = (l) => `${monthName(l.month)} ${l.year}`;

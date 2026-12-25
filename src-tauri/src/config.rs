@@ -9,6 +9,12 @@ pub struct Threshold {
     pub notice: f64,
     pub alarm: f64,
     pub hold_secs: u64,
+    /// The owner chose this number, also when it is the one Lunaris came with (heat levels follow the part otherwise, see
+    /// `heat`). Left out of the file when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub own_notice: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub own_alarm: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -20,6 +26,8 @@ pub struct AlertConfig {
     pub drive_temp: Threshold,
     pub memory: Threshold,
     pub crash_enabled: bool,
+    /// The laptop battery at 15 and at 5 per cent (see `lowbattery`).
+    pub battery_enabled: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -49,6 +57,13 @@ pub struct Config {
     /// What the mini window shows. Changed only from the mini window's own menu (`set_mini_view`).
     #[serde(deserialize_with = "lenient")]
     pub mini_view: MiniView,
+    /// Without a tray: closing the window keeps Lunaris running (true) or quits it (false). `None` until the owner
+    /// has answered the question the first such closing asks. Changed only through `commands_quit`.
+    #[serde(deserialize_with = "lenient")]
+    pub close_keeps_running: Option<bool>,
+    /// Settings → Quiet hours.
+    #[serde(deserialize_with = "lenient")]
+    pub quiet: crate::quiet::Quiet,
 }
 
 /// The mini window's two looks.
@@ -89,7 +104,7 @@ pub enum SkyStyle {
 
 /// A value that cannot be read (an unknown name from a newer version, a hand edit) becomes the
 /// default instead of making the whole settings file unreadable.
-fn lenient<'de, D, T>(d: D) -> Result<T, D::Error>
+pub(crate) fn lenient<'de, D, T>(d: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: serde::de::DeserializeOwned + Default,
@@ -113,7 +128,14 @@ pub struct State {
     pub installed_at: i64,
     pub last_shown: i64,
     pub announced_crashes: Vec<String>,
+    /// Crashes up to this time (seconds since 1970) count as announced, also when their ids are forgotten; 0 = none.
+    pub crashes_told_to: i64,
+    /// Whether the crashes that the version before this one remembered were looked through.
+    pub crashes_taken_over: bool,
     pub mute_until: i64,
+    /// When the laptop battery was last told to be low and to be nearly empty (seconds since 1970); 0 = not since it
+    /// was last charged (see `lowbattery`).
+    pub laptop_battery_told: [i64; 2],
     /// Set when `config.json` could not be used; kept across restarts until the owner clears it in Settings.
     pub settings_trouble: Option<String>,
     /// The last health verdict seen for each drive (by its short id): "healthy", "watch" or "replace".
@@ -125,9 +147,13 @@ pub struct State {
     pub space_since: i64,
     /// Random, made once per install: drive ids are hashed with it so they cannot be tried back to a serial.
     pub install_salt: String,
-    /// Numbered copies of a service (like `example-runner@a1.service`) that Lunaris switched off:
-    /// they leave no link behind, so this is how they stay in the list as "off". At most 64, strict names only.
+    /// Units that Lunaris switched off (up to 0.1 only numbered copies like `example-runner@a1.service`): one that
+    /// came with a package leaves no link behind, so this is how it stays in the list as "off". At most 64, strict names only.
     pub startup_off_instances: Vec<String>,
+    /// The action log was looked through once for services that a version up to 0.1 switched off.
+    pub startup_log_read: bool,
+    /// Sensor drivers (module names) that were tried on this PC and showed nothing: not offered again on the Overview.
+    pub sensor_drivers_tried: Vec<String>,
     /// The last time Lunaris saw each app's program running (row id → seconds). At most 2,000 entries.
     pub app_last_seen: std::collections::BTreeMap<String, i64>,
     /// Advice kinds the owner hid: kind → the time (seconds since 1970) it shows again; `i64::MAX` = for good.
@@ -142,6 +168,12 @@ pub struct State {
     pub after_pending: Option<crate::updates::after::Pending>,
     /// The last after-update result (it is an Advice card for three days).
     pub after_result: Option<crate::updates::after::Done>,
+    /// What waited for the quiet hours to end and is not yet summed up (see `quiet`).
+    #[serde(deserialize_with = "lenient")]
+    pub quiet_held: crate::quiet::Waiting,
+    /// News of a failing drive that has not appeared yet. At most 20.
+    #[serde(deserialize_with = "lenient")]
+    pub drive_untold: Vec<crate::quiet::DriveNews>,
 }
 
 /// The longest mute on offer (the tray and Quick jump mute for an hour).
@@ -163,6 +195,8 @@ struct PartialThreshold {
     notice: Option<f64>,
     alarm: Option<f64>,
     hold_secs: Option<u64>,
+    own_notice: Option<bool>,
+    own_alarm: Option<bool>,
 }
 
 impl PartialThreshold {
@@ -173,6 +207,8 @@ impl PartialThreshold {
             notice: self.notice.unwrap_or(d.notice),
             alarm: self.alarm.unwrap_or(d.alarm),
             hold_secs: self.hold_secs.unwrap_or(d.hold_secs),
+            own_notice: self.own_notice.unwrap_or(d.own_notice),
+            own_alarm: self.own_alarm.unwrap_or(d.own_alarm),
         }
     }
 }
@@ -186,6 +222,7 @@ struct PartialAlerts {
     drive_temp: PartialThreshold,
     memory: PartialThreshold,
     crash_enabled: Option<bool>,
+    battery_enabled: Option<bool>,
 }
 
 impl From<PartialAlerts> for AlertConfig {
@@ -198,12 +235,13 @@ impl From<PartialAlerts> for AlertConfig {
             drive_temp: p.drive_temp.over(d.drive_temp),
             memory: p.memory.over(d.memory),
             crash_enabled: p.crash_enabled.unwrap_or(d.crash_enabled),
+            battery_enabled: p.battery_enabled.unwrap_or(d.battery_enabled),
         }
     }
 }
 
 fn th(notice: f64, alarm: f64, hold_secs: u64) -> Threshold {
-    Threshold { enabled: true, notice, alarm, hold_secs }
+    Threshold { enabled: true, notice, alarm, hold_secs, own_notice: false, own_alarm: false }
 }
 
 impl Default for Threshold {
@@ -221,6 +259,7 @@ impl Default for AlertConfig {
             drive_temp: th(70.0, 80.0, 30),
             memory: th(90.0, 97.0, 60),
             crash_enabled: true,
+            battery_enabled: true,
         }
     }
 }
@@ -239,6 +278,8 @@ impl Default for Config {
             sky_background_motion: true,
             ask_headsets: true,
             mini_view: MiniView::Dials,
+            close_keeps_running: None,
+            quiet: Default::default(),
         }
     }
 }
@@ -382,13 +423,13 @@ mod tests {
     #[test]
     fn defaults_match_spec() {
         let c = Config::default();
-        let t = |n, a, h| Threshold { enabled: true, notice: n, alarm: a, hold_secs: h };
+        let t = |n, a, h| Threshold { enabled: true, notice: n, alarm: a, hold_secs: h, own_notice: false, own_alarm: false };
         assert_eq!(c.alerts.disk, t(90.0, 98.0, 0));
         assert_eq!(c.alerts.cpu_temp, t(85.0, 95.0, 30));
         assert_eq!(c.alerts.gpu_temp, t(80.0, 90.0, 30));
         assert_eq!(c.alerts.drive_temp, t(70.0, 80.0, 30));
         assert_eq!(c.alerts.memory, t(90.0, 97.0, 60));
-        assert!(c.alerts.crash_enabled);
+        assert!(c.alerts.crash_enabled && c.alerts.battery_enabled);
         assert!(c.sounds_enabled);
         assert_eq!(c.sound_volume, 0.6);
         assert!(c.protected_paths.is_empty() && c.ignored_log_keys.is_empty());
@@ -441,7 +482,7 @@ mod tests {
         c.ignored_log_keys.push("abc".into());
         save_config(&p, &c).unwrap();
         assert_eq!(load_config(&p), c);
-        let s = State { installed_at: 5, last_shown: 6, announced_crashes: vec!["x".into()], mute_until: 7, settings_trouble: None, drive_verdicts: [("d1".to_string(), "watch".to_string())].into(), space_since: 8, fs_counts: [("0123456789".to_string(), crate::health::fscount::Remembered { base: 158, checked: true, seen: 168 })].into(), install_salt: "abc".into(), startup_off_instances: vec!["a@1.service".into()], app_last_seen: [("pkg:x".to_string(), 7)].into(), advice_hidden: [("cleanable".to_string(), i64::MAX)].into(), advice_hidden_level: [("cleanable".to_string(), 1)].into(), fans_left_alone: [("nct6799/fan3".to_string(), "Fan 3".to_string())].into(), pkg_noted_tx: 1_796_000_000, after_pending: Some(crate::updates::after::Pending { tx_s: 5, before: crate::updates::after::Before { failed: Some(vec!["a.service".into()]), crashes: vec!["x".into()] }, boot_after_s: Some(9) }), after_result: Some(crate::updates::after::Done { tx_s: 5, done_s: 9, new_failed: vec!["b.service".into()], new_crashes: vec![], failed_compared: true }) };
+        let s = State { installed_at: 5, last_shown: 6, announced_crashes: vec!["x".into()], crashes_told_to: 4, crashes_taken_over: true, startup_log_read: true, mute_until: 7, laptop_battery_told: [2, 3], settings_trouble: None, drive_verdicts: [("d1".to_string(), "watch".to_string())].into(), space_since: 8, fs_counts: [("0123456789".to_string(), crate::health::fscount::Remembered { base: 158, checked: true, seen: 168 })].into(), install_salt: "abc".into(), startup_off_instances: vec!["a@1.service".into()], sensor_drivers_tried: vec!["nct6775".into()], app_last_seen: [("pkg:x".to_string(), 7)].into(), advice_hidden: [("cleanable".to_string(), i64::MAX)].into(), advice_hidden_level: [("cleanable".to_string(), 1)].into(), fans_left_alone: [("nct6799/fan3".to_string(), "Fan 3".to_string())].into(), pkg_noted_tx: 1_796_000_000, after_pending: Some(crate::updates::after::Pending { tx_s: 5, before: crate::updates::after::Before { failed: Some(vec!["a.service".into()]), crashes: vec!["x".into()] }, boot_after_s: Some(9) }), after_result: Some(crate::updates::after::Done { tx_s: 5, done_s: 9, new_failed: vec!["b.service".into()], new_crashes: vec![], failed_compared: true }), quiet_held: crate::quiet::Waiting { count: 2, named: 2, titles: vec!["A crashed".into()] }, drive_untold: vec![crate::quiet::DriveNews { title: "t".into(), alarm: true, why: crate::messages::Shown::Muted, ..Default::default() }] };
         save_state(&p, &s).unwrap();
         assert_eq!(load_state(&p), s);
         let leftovers = std::fs::read_dir(&p.config_dir).unwrap().count();
@@ -526,6 +567,23 @@ mod tests {
     }
 
     #[test]
+    fn levels_the_owner_chose_are_marked_and_the_version_before_can_read_the_file() {
+        // The levels as version 0.1.0 reads them: an unknown field is passed over there.
+        #[derive(Deserialize)]
+        struct Before {
+            notice: f64,
+            alarm: f64,
+        }
+        let mut c = Config::default();
+        assert!(!serde_json::to_string(&c).unwrap().contains("own"), "nothing new in the file until a level was changed");
+        c.alerts.cpu_temp.own_notice = true;
+        let v = serde_json::to_value(&c).unwrap();
+        let b: Before = serde_json::from_value(v["alerts"]["cpu_temp"].clone()).unwrap();
+        assert_eq!((b.notice, b.alarm), (85.0, 95.0));
+        assert_eq!(serde_json::from_value::<Config>(v).unwrap(), c);
+    }
+
+    #[test]
     fn partial_threshold_object_keeps_that_metrics_defaults() {
         let d = tempfile::tempdir().unwrap();
         let p = Paths::under(d.path());
@@ -534,7 +592,7 @@ mod tests {
             r#"{"alerts":{"cpu_temp":{"enabled":false},"memory":{"alarm":99.0}}}"#,
         );
         let c = load_config(&p);
-        let t = |enabled, notice, alarm, hold_secs| Threshold { enabled, notice, alarm, hold_secs };
+        let t = |enabled, notice, alarm, hold_secs| Threshold { enabled, notice, alarm, hold_secs, own_notice: false, own_alarm: false };
         assert_eq!(c.alerts.cpu_temp, t(false, 85.0, 95.0, 30));
         assert_eq!(c.alerts.memory, t(true, 90.0, 99.0, 60));
         assert_eq!(c.alerts.gpu_temp, Config::default().alerts.gpu_temp);
@@ -635,6 +693,20 @@ mod tests {
         assert!(load_config(&p).ask_headsets, "a settings file from before the switch");
         save_config(&p, &Config { ask_headsets: false, ..Config::default() }).unwrap();
         assert!(!load_config(&p).ask_headsets);
+    }
+
+    #[test]
+    fn the_answer_about_closing_without_a_tray_is_kept_and_nonsense_asks_again() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths::under(d.path());
+        assert_eq!(load_config(&p).close_keeps_running, None, "a file from before this version, or none");
+        for v in [Some(true), Some(false), None] {
+            save_config(&p, &Config { close_keeps_running: v, ..Config::default() }).unwrap();
+            assert_eq!(load_config(&p).close_keeps_running, v);
+        }
+        write(&p.config_dir.join("config.json"), r#"{"close_keeps_running":"yes","sounds_enabled":false}"#);
+        let c = load_config(&p);
+        assert_eq!((c.close_keeps_running, c.sounds_enabled), (None, false), "the rest is kept");
     }
 
     #[test]

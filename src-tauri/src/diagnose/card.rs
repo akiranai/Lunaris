@@ -23,7 +23,8 @@ fn from_level(n: i32) -> Verdict {
 /// verdict; one step up when it is still happening (last seen within ten minutes) or its count is rising (not for
 /// a start-up-only message: being near boot makes anything recent); `raise_when_repeated` lifts it to "worth a look"
 /// from five times or two bursts; `startup_only` goes up one step when it also came after start-up; a drive that
-/// is not healthy makes it "needs attention"; one step down when it came once, over an hour ago. Then the floor
+/// is not healthy makes it "needs attention"; one step down when it came once, over an hour ago. A service goes by how
+/// often it failed instead: once is "worth a look" and more often "needs attention", however long ago. Then the floor
 /// and ceiling: a family that can mean data loss has the floor "needs attention" and nothing lowers it.
 pub fn settle(f: &Family, t: &Timing, facts: &FindingFacts) -> Verdict {
     let mut n = level(f.verdict);
@@ -45,6 +46,9 @@ pub fn settle(f: &Family, t: &Timing, facts: &FindingFacts) -> Verdict {
     // A kernel report from code that stores files sits next to data loss: never a built-in "harmless".
     if facts.kernel_origin.iter().any(|o| o.storage) {
         n = n.max(level(Verdict::Look));
+    }
+    if let Some(failures) = facts.failures {
+        n = level(if failures > 1 || facts.held_back { Verdict::Attention } else { Verdict::Look });
     }
     n = n.clamp(level(f.floor), level(f.ceiling));
     from_level(n)
@@ -106,6 +110,9 @@ fn damaged_lines(files: &[super::DamagedFile]) -> Vec<String> {
         }
         if f.in_use == Some(false) {
             l.push_str(" It was met in a part of the drive that is not in use now, such as an old snapshot.");
+        }
+        if f.replaced {
+            l.push_str(" Another file is at that place now. If the old one was moved, or an old snapshot holds it, that copy is still damaged.");
         }
         lines.push(l);
     }
@@ -207,6 +214,11 @@ pub fn build_card(f: Option<&Family>, groups: &[crate::logs::GroupDetail], facts
     }
     for (u, owner) in &facts.units {
         lines.push(format!("Service: {}{}.", clip(u, 100), if *owner { " (your own, not the system's)" } else { "" }));
+    }
+    if facts.held_back {
+        lines.push("A service was started too often in a short time, so the system stopped starting it.".to_string());
+    } else if let Some(n) = facts.failures.filter(|n| *n > 1) {
+        lines.push(if facts.units.len() > 1 { format!("The one that failed most often failed {n} times.") } else { format!("It failed {n} times.") });
     }
     let impact = match (verdict, f.harmless_reason) {
         (Some(Verdict::Harmless), Some(why)) => format!("{why} {}", f.impact),

@@ -486,6 +486,16 @@ pub fn resolve_real(path: &Path, kind: NodeKind, env: &Env) -> Result<PathBuf, S
     Ok(target)
 }
 
+/// A trash that is not there yet is made for its owner alone, as file managers do: the library goes by the system's
+/// default, which on some systems lets a group write (and Lunaris does not empty a trash that others can change). What
+/// is there already stays as it is, and if this does not work the library makes it.
+fn make_private(trash: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    for d in [trash.to_path_buf(), trash.join("files"), trash.join("info")] {
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(d);
+    }
+}
+
 impl Trasher for RealTrasher {
     fn resolve(&self, path: &Path, kind: NodeKind, env: &Env) -> Result<PathBuf, String> {
         resolve_real(path, kind, env)
@@ -498,6 +508,7 @@ impl Trasher for RealTrasher {
         if !same_volume_as_trash(path, &base, &mounts)? {
             return Err("That item is on a different volume than your trash, so Lunaris cannot move it safely. Nothing was changed.".into());
         }
+        make_private(&base);
         trash::delete(path).map_err(|e| format!("Could not move it to the trash: {e}. Nothing was changed."))
     }
 }
@@ -527,6 +538,20 @@ mod tests {
         };
         f(&mut e);
         e
+    }
+
+    #[test]
+    fn a_new_trash_is_its_owners_alone_and_one_that_is_there_stays_as_it_is() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let trash = d.path().join("share/Trash");
+        make_private(&trash);
+        assert_eq!([trash.clone(), trash.join("files"), trash.join("info")].map(|p| mode(&p)), [0o700; 3]);
+        std::fs::set_permissions(trash.join("files"), std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::fs::write(trash.join("files/a"), "a").unwrap();
+        make_private(&trash);
+        assert!(mode(&trash.join("files")) == 0o750 && trash.join("files/a").exists());
     }
 
     #[derive(Default)]

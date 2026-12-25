@@ -39,6 +39,23 @@ impl Rig {
 }
 
 #[test]
+fn whether_mangohud_is_installed_is_looked_up_and_not_assumed() {
+    let r = rig();
+    assert!(!r.o.view(KEY).installed, "nothing there");
+    let bin = r.d.path().join("etcroot/usr/bin");
+    std::fs::create_dir_all(bin.join("mangohud")).unwrap();
+    assert!(!r.o.view(KEY).installed, "a folder of that name is not the program");
+    std::fs::remove_dir(bin.join("mangohud")).unwrap();
+    std::fs::write(bin.join("mangohud"), "").unwrap();
+    assert!(r.o.view(KEY).installed);
+    // Elsewhere, when the session's own search path has it.
+    let own = tempfile::tempdir().unwrap();
+    std::fs::write(own.path().join("mangohud"), "").unwrap();
+    let path = format!("relative::{}", own.path().display());
+    assert!(rig_env(move |k| (k == "PATH").then(|| path.clone())).o.view(KEY).installed);
+}
+
+#[test]
 fn the_file_text_per_mode_uses_only_verified_options_and_starts_with_the_marker() {
     let small = render(Mode::Small, false, "/x", &[]);
     let full = render(Mode::Full, false, "/x", &[]);

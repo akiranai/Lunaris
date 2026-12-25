@@ -1,10 +1,30 @@
 //! "What's using it right now": programs ranked by processor or memory use, and
 //! asking one to close. Reads a /proc-shaped tree, so tests run on a fixture.
+//! Who a process is: `who`; which belong together: `family`; what a program is called: `book`.
 
+pub mod book;
+pub mod family;
+pub mod who;
+
+use book::{Book, Named};
+use family::Families;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use who::Ident;
+
+/// A program that the question names before another one is closed.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct Carried {
+    pub name: String,
+    pub game: bool,
+    /// The desktop knows it as an app: named however long the list is.
+    pub app: bool,
+    /// It closes with it for certain (it lives inside it), not only perhaps.
+    pub ends: bool,
+}
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct ProgramUse {
@@ -49,6 +69,19 @@ pub struct ProgramUse {
     pub disk_write_bps: Option<u64>,
     /// Busy now only: whether the program owns a window; `None` when the desktop cannot say.
     pub has_window: Option<bool>,
+    /// A running game: what is not saved in it is lost when it closes.
+    pub game: bool,
+    /// The name to write down, where `name` is a script's own file (which only the screen should show).
+    #[serde(skip)]
+    pub kept_name: Option<String>,
+    /// What runs from this program (the games started from a launcher), named before it is closed; the biggest first.
+    pub carries: Vec<Carried>,
+    /// Parts of this row that are programs of their own (what a game's start options bring along); the biggest first.
+    pub also: Vec<Carried>,
+    /// What really runs under the name a launcher gave this row, when that is another name.
+    pub inside: Option<String>,
+    /// A terminal or a shell somebody types in: what it carries are the commands that run in it.
+    pub terminal: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -77,6 +110,9 @@ struct Proc {
     jiffies: u64,
     mem: u64,
     start: u64,
+    who: Arc<Ident>,
+    /// The first process of the group the desktop made for an app: the others in it are not that app.
+    leads_app: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -84,8 +120,8 @@ pub struct ProcSnapshot {
     procs: HashMap<u32, Proc>,
     total_jiffies: u64,
     self_pid: u32,
-    /// Where it was read from (normally /proc): control groups are read from here too.
-    root: PathBuf,
+    /// Which processes belong together (a cheap snapshot only knows who is whose parent).
+    families: Families,
 }
 
 impl ProcSnapshot {
@@ -163,13 +199,37 @@ pub fn snapshot(root: &Path) -> ProcSnapshot {
 }
 
 pub fn snapshot_with(root: &Path, page: u64, self_pid: u32) -> ProcSnapshot {
-    snapshot_using(root, page, self_pid, &mut |_, dir, _, rss| (exe_name_of(dir), pss_of(dir).unwrap_or(rss)))
+    let mine = uid_of(&root.join(self_pid.to_string()));
+    let s = snapshot_using(root, page, self_pid, &mut |s| {
+        let who = who::read(s.dir, s.pid, s.comm, mine == Some(s.uid));
+        (who.exe_file(), pss_of(s.dir).unwrap_or(s.rss), Arc::new(who))
+    });
+    grouped(s, &|_| None)
+}
+
+/// Finds what belongs together, once per snapshot. `known`: what the desktop entries say of a process.
+fn grouped(mut s: ProcSnapshot, known: &family::Known) -> ProcSnapshot {
+    let outside = |p: &Proc| s.procs.get(&p.ppid).is_none_or(|up| up.who.app != p.who.app);
+    let mut leads: Vec<u32> = s.procs.iter().filter(|(_, p)| p.who.app.is_some() && p.who.is_app != Some(false) && outside(p)).map(|x| *x.0).collect();
+    // Where nothing says which one is the app it is the oldest; the others left its side.
+    leads.sort_unstable_by_key(|p| (s.procs[p].who.is_app.is_none(), s.procs[p].start, *p));
+    let mut taken = std::collections::HashSet::new();
+    leads.retain(|p| taken.insert((s.procs[p].uid, s.procs[p].who.app.clone())) || s.procs[p].who.is_app == Some(true));
+    for pid in leads {
+        s.procs.entry(pid).and_modify(|p| p.leads_app = true);
+    }
+    s.families = Families::of(&s.procs, known);
+    s
+}
+
+fn uid_of(dir: &Path) -> Option<u32> {
+    std::fs::read_to_string(dir.join("status")).ok()?.lines().find_map(|l| l.strip_prefix("Uid:"))?.split_whitespace().next()?.parse().ok()
 }
 
 /// Like `snapshot_with`, without the expensive per-process memory walk: memory is the resident size.
 /// For checks that only need to know who is who (ending a program).
 pub fn snapshot_cheap(root: &Path, page: u64, self_pid: u32) -> ProcSnapshot {
-    snapshot_using(root, page, self_pid, &mut |_, dir, _, rss| (exe_name_of(dir), rss))
+    grouped(snapshot_using(root, page, self_pid, &mut |s| (exe_name_of(s.dir), s.rss, Arc::default())), &|_| None)
 }
 
 /// Per-process facts that are costly to read and change slowly, kept between two looks: the program file's name and
@@ -184,7 +244,11 @@ pub struct ProcCache {
 }
 
 struct SlowFacts {
-    exe: Option<String>,
+    who: Arc<Ident>,
+    /// The short name `who` was read under: another one means the process became another program.
+    comm: String,
+    /// Read a second time: a process is often put in its own control group only after it started.
+    settled: bool,
     pss: Option<u64>,
     at: std::time::Instant,
 }
@@ -195,21 +259,38 @@ pub const SLOW_REFRESH: Duration = Duration::from_secs(10);
 const PRECISE_FROM: u64 = 24 * 1024 * 1024;
 
 pub fn snapshot_cached(root: &Path, page: u64, self_pid: u32, cache: &mut ProcCache) -> ProcSnapshot {
+    grouped(ungrouped(root, page, self_pid, cache), &|_| None)
+}
+
+fn ungrouped(root: &Path, page: u64, self_pid: u32, cache: &mut ProcCache) -> ProcSnapshot {
     let now = std::time::Instant::now();
     let mut seen: HashMap<(u32, u64), SlowFacts> = HashMap::new();
     let mut reads = 0u64;
+    let mine = uid_of(&root.join(self_pid.to_string()));
     let old = &mut cache.entries;
-    let snap = snapshot_using(root, page, self_pid, &mut |pid, dir, start, rss| {
-        let jitter = Duration::from_millis(u64::from(pid % 10) * 1000);
-        let facts = match old.remove(&(pid, start)) {
-            Some(f) if now.duration_since(f.at) < SLOW_REFRESH + jitter => f,
-            _ => {
+    let snap = snapshot_using(root, page, self_pid, &mut |s| {
+        let jitter = Duration::from_millis(u64::from(s.pid % 10) * 1000);
+        let read = || Arc::new(who::read(s.dir, s.pid, s.comm, mine == Some(s.uid)));
+        let pss = || (s.rss >= PRECISE_FROM).then(|| pss_of(s.dir)).flatten();
+        let facts = match old.remove(&(s.pid, s.start)) {
+            Some(f) if f.comm != s.comm => {
                 reads += 1;
-                SlowFacts { exe: exe_name_of(dir), pss: (rss >= PRECISE_FROM).then(|| pss_of(dir)).flatten(), at: now }
+                SlowFacts { who: read(), comm: s.comm.to_string(), settled: false, ..f }
+            }
+            Some(f) if now.duration_since(f.at) < SLOW_REFRESH + jitter => f,
+            Some(f) => {
+                reads += 1;
+                // Only the program link says whether a known process is still the same program.
+                let same = f.settled && std::fs::read_link(s.dir.join("exe")).ok().map(|p| clean_exe(&p)) == f.who.exe;
+                SlowFacts { who: if same { f.who } else { read() }, comm: f.comm, settled: true, pss: pss(), at: now }
+            }
+            None => {
+                reads += 1;
+                SlowFacts { who: read(), comm: s.comm.to_string(), settled: false, pss: pss(), at: now }
             }
         };
-        let out = (facts.exe.clone(), facts.pss.unwrap_or(rss));
-        seen.insert((pid, start), facts);
+        let out = (facts.who.exe_file(), facts.pss.unwrap_or(s.rss), facts.who.clone());
+        seen.insert((s.pid, s.start), facts);
         out
     });
     cache.slow_reads += reads;
@@ -217,9 +298,20 @@ pub fn snapshot_cached(root: &Path, page: u64, self_pid: u32, cache: &mut ProcCa
     snap
 }
 
-type Lookup<'a> = dyn FnMut(u32, &Path, u64, u64) -> (Option<String>, u64) + 'a;
+/// What is read of every process on every look.
+struct Look<'a> {
+    pid: u32,
+    dir: &'a Path,
+    comm: &'a str,
+    uid: u32,
+    start: u64,
+    /// The resident size in bytes.
+    rss: u64,
+}
 
-/// `lookup(pid, dir, start, resident bytes)` gives the program file's name and the memory figure to use.
+type Lookup<'a> = dyn FnMut(&Look) -> (Option<String>, u64, Arc<Ident>) + 'a;
+
+/// `lookup` gives the program file's name, the memory figure to use and who the process is.
 fn snapshot_using(root: &Path, page: u64, self_pid: u32, lookup: &mut Lookup) -> ProcSnapshot {
     let mut procs = HashMap::new();
     if let Ok(rd) = std::fs::read_dir(root) {
@@ -230,7 +322,7 @@ fn snapshot_using(root: &Path, page: u64, self_pid: u32, lookup: &mut Lookup) ->
             }
         }
     }
-    ProcSnapshot { procs, total_jiffies: read_total_jiffies(root), self_pid, root: root.to_path_buf() }
+    ProcSnapshot { procs, total_jiffies: read_total_jiffies(root), self_pid, families: Families::default() }
 }
 
 fn exe_name_of(dir: &Path) -> Option<String> {
@@ -251,11 +343,11 @@ fn read_total_jiffies(root: &Path) -> u64 {
 
 #[cfg(test)]
 fn read_proc(dir: &Path, page: u64) -> Option<Proc> {
-    read_proc_with(dir, page, 0, &mut |_, dir, _, rss| (exe_name_of(dir), pss_of(dir).unwrap_or(rss)))
+    read_proc_with(dir, page, 0, &mut |s| (exe_name_of(s.dir), pss_of(s.dir).unwrap_or(s.rss), Arc::default()))
 }
 
 fn read_proc_cheap(dir: &Path, page: u64) -> Option<Proc> {
-    read_proc_with(dir, page, 0, &mut |_, dir, _, rss| (exe_name_of(dir), rss))
+    read_proc_with(dir, page, 0, &mut |s| (exe_name_of(s.dir), s.rss, Arc::default()))
 }
 
 fn read_proc_with(dir: &Path, page: u64, pid: u32, lookup: &mut Lookup) -> Option<Proc> {
@@ -270,9 +362,15 @@ fn read_proc_with(dir: &Path, page: u64, pid: u32, lookup: &mut Lookup) -> Optio
     let comm = std::fs::read_to_string(dir.join("comm")).map_or_else(|_| String::new(), |s| s.trim_end().to_string());
     let rss = std::fs::read_to_string(dir.join("statm")).ok().and_then(|t| Some(t.split_whitespace().nth(1)?.parse::<u64>().ok()? * page));
     // Without statm (a kernel thread's file may be empty) the precise figure is the only one there is.
-    let (exe_name, mem) = lookup(pid, dir, start, rss.unwrap_or(0));
+    let (exe_name, mem, who) = lookup(&Look { pid, dir, comm: &comm, uid, start, rss: rss.unwrap_or(0) });
     let mem = if rss.is_none() { mem.max(pss_of(dir)?) } else { mem };
-    Some(Proc { ppid, uid, comm, exe_name, jiffies, mem, start })
+    Some(Proc { ppid, uid, comm, exe_name, jiffies, mem, start, who, leads_app: false })
+}
+
+/// When a process started, to tell it from a later one with the same id.
+pub(crate) fn start_of(root: &Path, pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(root.join(pid.to_string()).join("stat")).ok()?;
+    stat[stat.rfind(')')? + 1..].split_whitespace().nth(19)?.parse().ok()
 }
 
 /// A program file's path without the " (deleted)" the kernel adds after an update replaced it.
@@ -346,28 +444,13 @@ pub fn light_scan(root: &Path, self_pid: u32) -> LightScan {
 }
 
 /// "firefox-bin" becomes "Firefox".
-fn pretty(name: &str) -> String {
+pub(crate) fn pretty(name: &str) -> String {
     let n = name.strip_suffix("-bin").filter(|n| !n.is_empty()).unwrap_or(name);
     let mut c = n.chars();
     c.next().map_or_else(String::new, |f| f.to_uppercase().collect::<String>() + c.as_str())
 }
 
 impl ProcSnapshot {
-    /// The process at the top of this one's own program.
-    fn app_root(&self, pid: u32) -> u32 {
-        let mut cur = pid;
-        for _ in 0..64 {
-            let Some(p) = self.procs.get(&cur) else { break };
-            let parent = p.ppid;
-            let Some(pp) = self.procs.get(&parent) else { break };
-            if parent <= 1 || pp.uid != p.uid || STOPPERS.contains(&pp.comm.as_str()) {
-                break;
-            }
-            cur = parent;
-        }
-        cur
-    }
-
     /// Every process above Lunaris: the terminal or session that launched it.
     fn ancestors_of_self(&self) -> std::collections::HashSet<u32> {
         let mut set = std::collections::HashSet::new();
@@ -381,9 +464,50 @@ impl ProcSnapshot {
         set
     }
 
-    /// The program-root pid `pid` folds under, or `None` when the process is not in this snapshot.
+    /// The process that stands for the program `pid` belongs to, or `None` when it is not in this snapshot.
     pub(crate) fn root_of(&self, pid: u32) -> Option<u32> {
-        self.procs.contains_key(&pid).then(|| self.app_root(pid))
+        self.families.lead_of(pid)
+    }
+
+    /// Whether the rows `a` and `b` (by key) belong to one game: one of them surely closes with the other, or `a` is what
+    /// `b` was started from.
+    pub(crate) fn runs_with(&self, a: u32, b: u32) -> bool {
+        a == b || self.families.carried(a, b).is_some() || self.families.carried(b, a) == Some(true)
+    }
+
+    /// The X server gamescope brings along for one game is that game's, not the session's.
+    fn is_games_own_x(&self, pid: u32) -> bool {
+        let Some(p) = self.procs.get(&pid).filter(|p| p.comm == "Xwayland") else { return false };
+        self.families.is_games_gamescope(p.ppid) && self.families.lead_of(p.ppid) == self.families.lead_of(pid)
+    }
+
+    /// Whether `pid` is what a gamescope that is somebody's whole desktop was started for (Steam, mostly): gamescope
+    /// ends with it, and the session with gamescope.
+    fn holds_the_desktop(&self, pid: u32) -> bool {
+        let row = |p: &u32| self.families.lead_of(*p);
+        let mut between: Vec<u32> = Vec::new();
+        let mut cur = pid;
+        for _ in 0..64 {
+            let Some((up, p)) = self.procs.get(&cur).and_then(|p| Some((p.ppid, self.procs.get(&p.ppid)?))) else { return false };
+            if p.comm.starts_with("gamescope") {
+                // What stands in between only starts the next one: a script, or a part of gamescope's own row.
+                let starts = |b: &u32| row(b) == row(&pid) || row(b) == row(&up) || family::around(&self.procs[b]);
+                return !self.families.is_games_gamescope(up) && between.iter().all(starts);
+            }
+            between.push(up);
+            cur = up;
+        }
+        false
+    }
+
+    /// What one process is called among a program's parts: a script or a Windows program by its own file.
+    fn part_name(&self, p: &Proc) -> String {
+        if let Some(w) = &p.who.windows {
+            return who::windows_stem(w);
+        }
+        let Some(host) = &p.who.host else { return p.comm.clone() };
+        // A script started by its own name gives the process that name, which may be the one that is not shown.
+        p.who.script.as_deref().and_then(who::script_name).unwrap_or_else(|| host.clone())
     }
 
     fn is_self_tree(&self, pid: u32) -> bool {
@@ -413,32 +537,36 @@ pub fn is_user_service(cgroup: &str) -> bool {
 
 /// A short fingerprint (FNV-1a) of a set of (process id, start time) pairs, in order.
 pub fn fingerprint(pids: &[(u32, u64)]) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for (p, st) in pids {
-        for b in p.to_le_bytes().into_iter().chain(st.to_le_bytes()) {
-            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-    format!("{h:016x}")
+    format!("{:016x}", fnv(pids.iter().flat_map(|(p, st)| p.to_le_bytes().into_iter().chain(st.to_le_bytes()))))
 }
 
-/// The busiest programs, folded by app root. CPU comes from the change between
-/// the two snapshots.
+fn fnv(bytes: impl Iterator<Item = u8>) -> u64 {
+    bytes.fold(0xcbf2_9ce4_8422_2325, |h: u64, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// `top_named` with the names the processes give by themselves.
 pub fn top(prev: &ProcSnapshot, now: &ProcSnapshot, by: By, my_uid: u32, limit: usize) -> Vec<ProgramUse> {
+    top_named(prev, now, by, my_uid, limit, &mut Book::default())
+}
+
+/// The busiest programs, folded by what belongs together (`family`) and called what `book` says. CPU comes from the
+/// change between the two snapshots.
+pub fn top_named(prev: &ProcSnapshot, now: &ProcSnapshot, by: By, my_uid: u32, limit: usize, book: &mut Book) -> Vec<ProgramUse> {
     let total_delta = now.total_jiffies.saturating_sub(prev.total_jiffies);
     let ancestors = now.ancestors_of_self();
-    struct Acc { name: String, pids: Vec<(u32, u64)>, jiffies: u64, mem: u64, mine: bool, critical: bool, own: bool, names: Vec<String>, exe: String }
+    let gamescope = now.procs.values().any(|p| p.comm.starts_with("gamescope"));
+    struct Acc { pids: Vec<(u32, u64)>, jiffies: u64, mem: u64, mine: bool, critical: bool, own: bool, names: Vec<String>, exe: String }
     let mut groups: HashMap<u32, Acc> = HashMap::new();
     for (&pid, p) in &now.procs {
-        let root = now.app_root(pid);
+        let root = now.families.lead_of(pid).unwrap_or(pid);
         let rp = &now.procs[&root];
-        let name = pretty(rp.exe_name.as_deref().filter(|n| !n.is_empty()).unwrap_or(&rp.comm));
         // A pid we did not see before (or that was reused) has no baseline: 0.
         let delta = prev.procs.get(&pid).filter(|o| o.start == p.start).map_or(0, |o| p.jiffies.saturating_sub(o.jiffies));
-        let g = groups.entry(root).or_insert(Acc { name, pids: vec![], jiffies: 0, mem: 0, mine: rp.uid == my_uid, critical: false, own: false, names: vec![], exe: rp.exe_name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| rp.comm.clone()) });
+        let g = groups.entry(root).or_insert(Acc { pids: vec![], jiffies: 0, mem: 0, mine: rp.uid == my_uid, critical: false, own: false, names: vec![], exe: rp.exe_name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| rp.comm.clone()) });
         g.pids.push((pid, p.start));
-        if !p.comm.is_empty() && !g.names.contains(&p.comm) {
-            g.names.push(p.comm.clone());
+        let part = now.part_name(p);
+        if !part.is_empty() && !g.names.contains(&part) {
+            g.names.push(part);
         }
         g.jiffies += delta;
         g.mem += p.mem;
@@ -446,10 +574,11 @@ pub fn top(prev: &ProcSnapshot, now: &ProcSnapshot, by: By, my_uid: u32, limit: 
             g.mine = false;
             g.own = true;
         }
-        if ancestors.contains(&pid) || p.exe_name.as_deref().is_some_and(is_critical_name) || is_critical_comm(&p.comm) {
+        if ancestors.contains(&pid) || ((p.exe_name.as_deref().is_some_and(is_critical_name) || is_critical_comm(&p.comm)) && !now.is_games_own_x(pid)) || (gamescope && now.holds_the_desktop(pid)) {
             g.critical = true;
         }
     }
+    let row_mem: HashMap<u32, u64> = groups.iter().map(|(lead, g)| (*lead, g.mem)).collect();
     let mut out: Vec<ProgramUse> = groups
         .into_iter()
         .map(|(root, mut g)| {
@@ -460,7 +589,6 @@ pub fn top(prev: &ProcSnapshot, now: &ProcSnapshot, by: By, my_uid: u32, limit: 
             ProgramUse {
                 id: String::new(),
                 key: root.to_string(),
-                name: g.name,
                 parts: g.pids.len(),
                 pids: g.pids.iter().map(|x| x.0).collect(),
                 starts: g.pids.iter().map(|x| x.1).collect(),
@@ -481,14 +609,111 @@ pub fn top(prev: &ProcSnapshot, now: &ProcSnapshot, by: By, my_uid: u32, limit: 
             By::Cpu | By::Busy => b.cpu_pct.total_cmp(&a.cpu_pct).then(b.mem_bytes.cmp(&a.mem_bytes)),
             By::Memory => b.mem_bytes.cmp(&a.mem_bytes).then(b.cpu_pct.total_cmp(&a.cpu_pct)),
         };
-        ord.then_with(|| a.name.cmp(&b.name)).then_with(|| a.pids.cmp(&b.pids))
+        ord.then_with(|| a.exe.cmp(&b.exe)).then_with(|| a.pids.cmp(&b.pids))
     });
     out.truncate(limit);
-    // The control group is read only for the rows that are kept.
+    book.refresh();
     for r in &mut out {
-        r.service = std::fs::read_to_string(now.root.join(&r.key).join("cgroup")).ok().is_some_and(|t| is_user_service(&t));
+        let Ok(lead) = r.key.parse::<u32>() else { continue };
+        // Only for the button: what may be ended is decided from a fresh read (`check_pid`).
+        r.service = now.procs.get(&lead).is_some_and(|p| p.who.service);
+        let named = book.name(now, lead);
+        (r.name, r.known_app, r.game, r.kept_name) = (named.name, named.app, named.game, named.kept);
+        let Some(f) = now.families.get(lead) else { continue };
+        r.terminal = f.terminal;
+        r.inside = book.inside(now, f, &r.name);
+        let parts: Vec<(Named, u64)> = f.also.iter().filter_map(|(p, mem)| Some((book.part(now.procs.get(p)?), *mem))).collect();
+        r.also = listed(&r.name, parts.into_iter().map(|(n, mem)| (n, true, mem)));
+        if f.carries.is_empty() {
+            continue;
+        }
+        let runs: Vec<(Named, bool, u64)> = f.carries.iter().map(|&(l, ends)| (if f.terminal { book.command(now, l) } else { book.name(now, l) }, ends, row_mem.get(&l).copied().unwrap_or(0))).collect();
+        r.carries = listed(&r.name, runs.into_iter());
+        // A game that starts or ends after the question was asked changes the fingerprint, so it is asked again. By name:
+        // one more part of what the question names already is no reason to.
+        let mut set: Vec<(u32, u64)> = r.pids.iter().copied().zip(r.starts.iter().copied()).collect();
+        let mut told: Vec<(u32, u64)> = r.carries.iter().map(|c| (u32::from(c.ends), fnv(c.name.bytes()))).collect();
+        told.sort_unstable();
+        set.extend(told);
+        r.fingerprint = fingerprint(&set);
     }
     out
+}
+
+/// What the question names, each name once, the biggest first. The row's own name is not said again.
+fn listed(own: &str, all: impl Iterator<Item = (Named, bool, u64)>) -> Vec<Carried> {
+    let mut v: Vec<(Carried, u64)> = Vec::new();
+    for (n, ends, mem) in all.filter(|x| x.0.name != own) {
+        match v.iter_mut().find(|x| x.0.name == n.name) {
+            Some((c, m)) => {
+                (c.game, c.app, c.ends) = (c.game || n.game, c.app || n.app, c.ends || ends);
+                *m += mem;
+            }
+            None => v.push((Carried { name: n.name, game: n.game, app: n.app, ends }, mem)),
+        }
+    }
+    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
+    v.into_iter().map(|x| x.0).collect()
+}
+
+/// The one place that knows the programs of this computer: what is slow to read of a process, and what it is called.
+/// Every list uses the same one, so a program has the same name everywhere and is looked up once.
+#[derive(Default)]
+pub struct Names {
+    cache: Mutex<ProcCache>,
+    book: Mutex<Book>,
+}
+
+fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Names {
+    pub fn new(book: Book) -> Names {
+        Names { cache: Mutex::default(), book: Mutex::new(book) }
+    }
+
+    /// The names of this computer.
+    pub fn real() -> &'static Arc<Names> {
+        static REAL: OnceLock<Arc<Names>> = OnceLock::new();
+        REAL.get_or_init(|| Arc::new(Names::new(Book::new(book::Places::real()))))
+    }
+
+    /// The names for a process folder: this computer's for `/proc`, none looked up for one a test made.
+    pub fn for_root(root: &Path) -> Arc<Names> {
+        if root == Path::new("/proc") { Names::real().clone() } else { Arc::default() }
+    }
+
+    pub fn set_games(&self, f: book::GameNames) {
+        held(&self.book).set_games(f);
+    }
+
+    pub fn snapshot(&self, root: &Path) -> ProcSnapshot {
+        self.snapshot_as(root, page_size(), std::process::id())
+    }
+
+    /// Two lists that look at the same moment take turns: the second finds everything read already.
+    pub fn snapshot_as(&self, root: &Path, page: u64, self_pid: u32) -> ProcSnapshot {
+        let s = ungrouped(root, page, self_pid, &mut held(&self.cache));
+        let mut book = held(&self.book);
+        book.refresh();
+        grouped(s, &|w| book.knows(w))
+    }
+
+    pub fn top(&self, prev: &ProcSnapshot, now: &ProcSnapshot, by: By, my_uid: u32, limit: usize) -> Vec<ProgramUse> {
+        top_named(prev, now, by, my_uid, limit, &mut held(&self.book))
+    }
+
+    /// What the program that `pid` belongs to is called.
+    pub fn of(&self, snap: &ProcSnapshot, pid: u32) -> Option<String> {
+        let mut book = held(&self.book);
+        book.refresh();
+        Some(book.name(snap, snap.root_of(pid)?).name).filter(|n| !n.is_empty())
+    }
+
+    pub fn slow_reads(&self) -> u64 {
+        held(&self.cache).slow_reads
+    }
 }
 
 /// A random token for one listing row; None when the system's random source
@@ -630,6 +855,9 @@ pub fn real_alive(pid: u32) -> bool {
         Err(_) => false,
     }
 }
+
+#[cfg(test)]
+pub(crate) mod trees;
 
 #[cfg(test)]
 mod tests {

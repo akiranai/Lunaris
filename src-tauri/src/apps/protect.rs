@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-pub const LUNARIS_ITSELF: &str = "Lunaris itself — use its uninstall script";
+pub const LUNARIS_ITSELF: &str = "Lunaris itself. Remove it the way you installed it";
 pub const CLOSE_FIRST: &str = "Close it first";
 pub const NEEDED_BY_OTHERS: &str = "Other installed software needs this";
 pub const BASE_SYSTEM: &str = "Part of the base system";

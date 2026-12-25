@@ -120,6 +120,15 @@ export function placeRows(sorted, shownKeys, hold, all = [], before = new Map())
   return [...kept, ...sorted.filter((r) => !have.has(r.key))];
 }
 
+/**
+ * How many rows the first of two lists takes (a very wide window shows two side by side): half, the busiest ones.
+ * `held` is the split on screen while the pointer or the keyboard is on a list: it stays, so no row changes sides.
+ */
+export function firstHalf(count, two, held = null) {
+  if (!two) return count;
+  return Math.min(held ?? Math.ceil(count / 2), count);
+}
+
 /** The words of one row's cells. */
 export function cells(p) {
   const gpu = p.gpu_mem_bytes == null ? '—' : p.gpu_mem_bytes > 0 ? bytes(p.gpu_mem_bytes) : '—';
@@ -139,7 +148,7 @@ export function cells(p) {
 export const NO_ROWS = 'Nothing to show right now.';
 export const NO_WINDOW_ROWS = 'Nothing is running without a window.';
 export const INTRO = 'What is using the PC right now, busiest first. Refreshed every two seconds while this page is open.';
-export const OWN_ROW = 'Use Quit in the tray menu';
+export const OWN_ROW = 'Use Quit in Settings';
 export const DESKTOP_ROW = 'Runs in the background as part of your desktop.';
 export const NOT_YOURS = 'Not yours to close';
 export const NO_WINDOW_HELP = 'A program with no window may be a helper, or something still running after its window was closed.';

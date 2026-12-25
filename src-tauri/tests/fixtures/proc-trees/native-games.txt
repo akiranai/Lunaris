@@ -1,0 +1,45 @@
+# Games without Wine: one from Lutris that opened a link in the browser, and a shortcut in Steam that did the same.
+[6100] parent=1300 mem=90
+is=Lutris
+comm=lutris
+exe=/usr/bin/python3.14
+args=/usr/bin/python3 | /usr/bin/lutris
+[6101] parent=6100 mem=15
+is=-
+comm=lutris-wrapper:
+exe=/usr/bin/python3.14
+args=lutris-wrapper: Example Farm
+[6102] parent=6101 mem=3
+is=-
+comm=bash
+exe=/usr/bin/bash
+args=/bin/bash | /home/maren/Games/farm/start.sh
+[6103] parent=6102 mem=800
+is=Example Farm or Farm
+comm=farm
+exe=/home/maren/Games/farm/farm
+[6104] parent=6103 mem=600
+is=Firefox
+comm=firefox
+exe=/usr/lib/firefox/firefox
+[6105] parent=6104 mem=100
+is=Firefox
+comm=Web Content
+exe=/usr/lib/firefox/firefox
+[5010] parent=1300 mem=300
+is=Steam
+comm=steam
+exe=/home/maren/.local/share/Steam/ubuntu12_32/steam
+[5021] parent=5010 mem=1
+is=-
+comm=reaper
+exe=/home/maren/.local/share/Steam/ubuntu12_32/reaper
+args=/home/maren/.local/share/Steam/ubuntu12_32/reaper | SteamLaunch | AppId=3000000004 | -- | /home/maren/Games/chess/chess
+[5022] parent=5021 mem=400
+is=Chess
+comm=chess
+exe=/home/maren/Games/chess/chess
+[5023] parent=5022 mem=700
+is=Chromium
+comm=chromium
+exe=/usr/lib/chromium/chromium

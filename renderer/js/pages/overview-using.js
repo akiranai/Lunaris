@@ -119,6 +119,7 @@ function paint(p, list) {
     if (!row) { row = makeRow(p); p.rows.set(prog.key, row); }
     row.prog = prog;
     row.name.textContent = prog.name;
+    row.name.title = prog.name;
     row.sub.textContent = prog.parts > 1 ? `${prog.parts} parts` : '';
     row.val.textContent = value(p, prog);
     row.fill.style.width = `${Math.max(2, ((p.id === 'cpu' ? prog.cpu_pct : prog.mem_bytes) / max) * 100)}%`;

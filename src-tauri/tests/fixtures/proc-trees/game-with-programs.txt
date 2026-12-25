@@ -1,0 +1,71 @@
+# A game from Steam whose start options bring other programs along: notes, a sync program, scripts (one with a private name)
+# and a Windows tool from a folder for temporary files.
+[5010] parent=1300 mem=300
+is=Steam
+comm=steam
+exe=/home/maren/.local/share/Steam/ubuntu12_32/steam
+[5020] parent=5010 mem=3
+is=-
+comm=gamestart.sh
+exe=/usr/bin/bash
+args=/bin/bash | /home/maren/bin/gamestart.sh
+[5021] parent=5020 mem=1
+is=-
+comm=reaper
+exe=/home/maren/.local/share/Steam/ubuntu12_32/reaper
+args=/home/maren/.local/share/Steam/ubuntu12_32/reaper | SteamLaunch | AppId=1000001 | -- | /home/maren/.local/share/Steam/steamapps/common/Proton/proton | waitforexitandrun | /games/steamapps/common/Example Racer/Racer.exe
+[5022] parent=5021 mem=9
+is=-
+comm=python3
+exe=/usr/bin/python3.14
+args=python3 | /home/maren/.local/share/Steam/steamapps/common/Proton/proton | waitforexitandrun
+[5030] parent=5022 mem=10
+is=-
+comm=wineserver
+exe=/home/maren/.local/share/Steam/steamapps/common/Proton/files/bin/wineserver
+env=WINEPREFIX=/home/maren/.local/share/Steam/steamapps/compatdata/1000001/pfx | SteamAppId=1000001
+[5034] parent=5022 mem=4000
+is=Racer
+comm=Racer.exe
+exe=/home/maren/.local/share/Steam/steamapps/common/Proton/files/bin/wine64-preloader
+args=Z:\games\steamapps\common\Example Racer\Racer.exe
+env=WINEPREFIX=/home/maren/.local/share/Steam/steamapps/compatdata/1000001/pfx | SteamAppId=1000001
+[5035] parent=5022 mem=40
+is=-
+comm=EasyAntiCheat.e
+exe=/home/maren/.local/share/Steam/steamapps/common/Proton/files/bin/wine64-preloader
+args=C:\Program Files (x86)\EasyAntiCheat\EasyAntiCheat.exe
+env=WINEPREFIX=/home/maren/.local/share/Steam/steamapps/compatdata/1000001/pfx | SteamAppId=1000001
+[5036] parent=5022 mem=25
+is=Unpacker
+comm=Unpacker.exe
+exe=/home/maren/.local/share/Steam/steamapps/common/Proton/files/bin/wine64-preloader
+args=C:\users\maren\Temp\Unpacker.exe
+env=WINEPREFIX=/home/maren/.local/share/Steam/steamapps/compatdata/1000001/pfx | SteamAppId=1000001
+[5040] parent=5020 mem=120
+is=Notes
+comm=notes
+exe=/home/maren/apps/notes/notes
+[5041] parent=5020 mem=80
+is=Syncthing
+comm=syncthing
+exe=/usr/bin/syncthing
+[5042] parent=5041 mem=60
+is=Syncthing
+comm=syncthing
+exe=/usr/bin/syncthing
+[5043] parent=5020 mem=30
+is=overlay.py
+comm=python3
+exe=/usr/bin/python3.14
+args=python3 | /home/maren/tools/overlay.py
+[5044] parent=5020 mem=20
+is=Python script
+comm=python3
+exe=/usr/bin/python3.14
+args=python3 | /home/maren/Letter to Holt.py
+[5045] parent=5020 mem=2
+is=backup.sh
+comm=backup.sh
+exe=/usr/bin/bash
+args=/bin/bash | /home/maren/bin/backup.sh

@@ -1,0 +1,75 @@
+# Steam with one Proton game: Steam starts a game through its launch wrapper and "reaper"; the game's processes run in a
+# container, and every Windows process hangs flat below the container's first process.
+[5000] parent=1300 mem=2
+is=Steam
+comm=bash
+exe=/usr/bin/bash
+args=bash | /home/maren/.local/share/Steam/steam.sh
+[5010] parent=5000 mem=300
+is=Steam
+comm=steam
+exe=/home/maren/.local/share/Steam/steamrt64/steam
+[5011] parent=5010 mem=5
+is=Steam
+comm=srt-bwrap
+exe=/home/maren/.local/share/Steam/steamrt64/pv-runtime/steam-runtime-steamrt/pressure-vessel/libexec/steam-runtime-tools-0/srt-bwrap
+[5012] parent=5011 mem=800
+is=Steam
+comm=steamwebhelper
+exe=/home/maren/.local/share/Steam/steamrt64/steamwebhelper
+# a leftover of Steam's own container that hangs below the service manager
+[5013] parent=1200 mem=1
+is=Steam
+comm=srt-logger
+exe=/home/maren/.local/share/Steam/steamrt64/pv-runtime/steam-runtime-steamrt/pressure-vessel/libexec/steam-runtime-tools-0/srt-logger
+[5020] parent=5010 mem=1
+is=-
+comm=steam-launch-wr
+exe=/home/maren/.local/share/Steam/ubuntu12_32/steam-launch-wrapper
+args=/home/maren/.local/share/Steam/ubuntu12_32/steam-launch-wrapper | -- | /home/maren/.local/share/Steam/ubuntu12_32/reaper | SteamLaunch | AppId=1000001 | -- | /home/maren/.local/share/Steam/steamapps/common/SteamLinuxRuntime_4/_v2-entry-point | --verb=waitforexitandrun | -- | /home/maren/.local/share/Steam/steamapps/common/Proton/proton | waitforexitandrun | /games/steamapps/common/Example Racer/Racer.exe
+[5021] parent=5020 mem=1
+is=-
+comm=reaper
+exe=/home/maren/.local/share/Steam/ubuntu12_32/reaper
+args=/home/maren/.local/share/Steam/ubuntu12_32/reaper | SteamLaunch | AppId=1000001 | -- | /home/maren/.local/share/Steam/steamapps/common/SteamLinuxRuntime_4/_v2-entry-point
+[5022] parent=5021 mem=3
+is=-
+comm=srt-bwrap
+exe=/home/maren/.local/share/Steam/steamapps/common/SteamLinuxRuntime_4/pressure-vessel/libexec/steam-runtime-tools-0/srt-bwrap
+[5023] parent=5022 mem=3
+is=-
+comm=pv-adverb
+exe=/home/maren/.local/share/Steam/steamapps/common/SteamLinuxRuntime_4/pressure-vessel/bin/pv-adverb
+[5024] parent=5023 mem=20
+is=-
+comm=python3
+exe=/usr/bin/python3.13
+args=python3 | /home/maren/.local/share/Steam/steamapps/common/Proton/proton | waitforexitandrun | /games/steamapps/common/Example Racer/Racer.exe
+[5030] parent=5023 mem=10
+is=-
+comm=wineserver
+exe=/home/maren/.local/share/Steam/steamapps/common/Proton/files/bin/wineserver
+args=/home/maren/.local/share/Steam/steamapps/common/Proton/files/bin/wineserver
+env=WINEPREFIX=/home/maren/.local/share/Steam/steamapps/compatdata/1000001/pfx
+[5031] parent=5023 mem=5
+is=-
+comm=services.exe
+exe=/home/maren/.local/share/Steam/steamapps/common/Proton/files/bin/wine64-preloader
+args=C:\windows\system32\services.exe
+env=WINEPREFIX=/home/maren/.local/share/Steam/steamapps/compatdata/1000001/pfx
+[5032] parent=5023 mem=4000 cpu=50
+is=Racer
+comm=GameThread
+exe=/home/maren/.local/share/Steam/steamapps/common/Proton/files/bin/wine64-preloader
+args=Z:\games\steamapps\common\Example Racer\Binaries\Win64\Racer-Win64-Shipping.exe | -secret
+env=WINEPREFIX=/home/maren/.local/share/Steam/steamapps/compatdata/1000001/pfx
+[5033] parent=5023 mem=30
+is=Racer or Game
+comm=CrashReportClie
+exe=/home/maren/.local/share/Steam/steamapps/common/Proton/files/bin/wine64-preloader
+args=Z:\games\steamapps\common\Example Racer\Engine\CrashReportClient.exe
+env=WINEPREFIX=/home/maren/.local/share/Steam/steamapps/compatdata/1000001/pfx
+[5040] parent=5010 mem=20
+is=Steam
+comm=gameoverlayui
+exe=/home/maren/.local/share/Steam/ubuntu12_64/gameoverlayui

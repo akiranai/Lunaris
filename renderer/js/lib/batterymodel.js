@@ -12,7 +12,9 @@ const LOW_PCT = 20;
 // A device without a percentage says one of these, the emptiest first.
 const WORDS = ['Critical', 'Low', 'Normal', 'High', 'Full'];
 const TILE_LINES = 3;
-export const HOW = 'Lunaris notes the level when it changes by 2 points, or every half hour, and keeps 90 days. A charge is a rise of 20 points or more. These are guesses from past readings, not measurements of what is left.';
+const NOTED = 'Lunaris notes the level when it changes by 2 points, or every half hour, and keeps 90 days. A charge is a rise of 20 points or more.';
+export const HOW = `${NOTED} These are guesses from past readings, not measurements of what is left.`;
+export const OWN_HOW = `${NOTED} The time left is worked out from the power used in the last minutes.`;
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 const clock = (d) => `${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`;
@@ -21,11 +23,38 @@ const clock = (d) => `${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}
 const pctOf = (b) => b.percent ?? b.level ?? null;
 const isCharging = (b) => b.charging ?? String(b.status ?? '').toLowerCase() === 'charging';
 
-/** The name shown: the computer's own battery is called what it is. */
-export function batteryName(b) {
-  if (b.kind !== 'computer') return b.label;
-  return b.label === 'Battery' ? 'This computer' : `This computer (${b.label})`;
+/** The heading over a list: a laptop's own battery is no device. */
+export const batteriesTitle = (list) => (list.some((b) => b.kind === 'computer') ? 'Batteries' : 'Device batteries');
+
+/** "about 2 h 10 min": steps of ten minutes above an hour, of five below. */
+export function aboutTime(secs) {
+  const m = Math.floor(secs / 60);
+  if (m < 8) return 'a few minutes';
+  if (m < 58) return `about ${Math.floor((m + 2) / 5) * 5} min`;
+  const t = Math.floor((m + 5) / 10) * 10;
+  return `about ${Math.floor(t / 60)} h${t % 60 ? ` ${t % 60} min` : ''}`;
 }
+
+/** What the laptop's own battery is doing, beside its level; '' when that is not known. */
+export function ownNote(b) {
+  const o = b.own;
+  if (!o) return '';
+  if (b.status === 'Charging') return `charging${o.limit_pct != null ? ` up to ${o.limit_pct}%` : ''}`;
+  // On a charger a time means that it does run down. Without one it is held where it is, whatever word it uses for that.
+  if (o.plugged_in && b.status === 'Discharging' && o.secs_left != null) return 'plugged in, but running down';
+  if (o.secs_left != null) return o.count > 1 ? `${o.count > 2 ? 'all' : 'both'} last ${aboutTime(o.secs_left)}` : `${aboutTime(o.secs_left)} left`;
+  if (!o.plugged_in) return b.status === 'Discharging' ? 'on battery' : '';
+  return b.status === 'Full' ? 'full, plugged in' : `plugged in, ${o.limit_pct != null ? `stops at ${o.limit_pct}%` : 'not charging'}`;
+}
+
+/** How much a full charge still is of what it was; '' when the battery does not say. */
+export function wearText(own) {
+  const p = own?.health_pct;
+  if (p == null) return '';
+  return p >= 100 ? 'It holds as much as it did when new.' : `It holds ${p}% of what it did when new.`;
+}
+
+export const limitText = (own) => (own?.limit_pct == null ? '' : `A charge limit is set, so charging stops at ${own.limit_pct}%. That is not a fault.`);
 
 /** "67%", or the word a device gives instead ("Normal"). */
 export function plainLevel(b) {
@@ -41,8 +70,9 @@ export function isLow(b) {
   return p != null ? p < LOW_PCT : b.level_word === 'Low' || b.level_word === 'Critical';
 }
 
-/** The charging words for a battery; '' when the state is not known. */
-export function batteryState(status) {
+/** The charging words for a battery; '' when the state is not known. `own`: what is known of a laptop's own. */
+export function batteryState(status, own) {
+  if (own && status !== 'Charging') return own.plugged_in ? 'Plugged in' : status === 'Discharging' ? 'On battery' : '';
   if (status === 'Charging') return 'Charging';
   if (status === 'Full') return 'Full';
   if (status == null || status === '' || status === 'Unknown') return '';
@@ -50,14 +80,14 @@ export function batteryState(status) {
 }
 
 /**
- * What needs attention first: the computer itself, then the lowest percentage, then the devices with only a word,
+ * What needs attention first: the computer itself (by number when it has two), then the lowest percentage, then the devices with only a word,
  * then those that say nothing, and last the ones that are gone. A new list.
  */
 export function sortBatteries(list) {
   const rank = (b) => {
     const p = pctOf(b);
     const group = b.kind === 'computer' ? 0 : b.present === false ? 4 : p != null ? 1 : b.level_word ? 2 : 3;
-    return [group, p ?? WORDS.indexOf(b.level_word)];
+    return [group, group === 0 ? 0 : p ?? WORDS.indexOf(b.level_word)];
   };
   return list
     .map((b) => ({ b, r: rank(b) }))
@@ -76,23 +106,28 @@ function lastLine(more, silent) {
 }
 
 /**
- * The Overview's tile: at most three devices, and one last line for the rest and for the ones that are connected
+ * The Overview's tile: at most three lines, and one last line for the rest and for the ones that are connected
  * but do not say their level (`silent`, the rows of `battery_unlisted`). One device alone gets its short name.
+ * What the laptop's own battery is doing has a line of its own under it (`note`), or the last one when it is alone.
  */
 export function tileModel(batteries, silent) {
   const list = sortBatteries(batteries ?? []);
   const one = list.length === 1;
+  const own = list.filter((b) => b.own);
+  const note = own.length ? ownNote(own.find((b) => b.status === 'Discharging' || b.status === 'Charging') ?? own[0]) : '';
+  const lines = list.map((b) => ({ name: one && !b.own ? b.model ?? b.label : b.label, title: b.label, text: b.own ? plainLevel(b) : levelText(b), percent: pctOf(b), low: isLow(b), note: false }));
+  if (note && !one) lines.splice(Math.min(own.length, TILE_LINES - 1), 0, { name: note, title: note, text: '', percent: null, low: false, note: true });
   return {
-    cap: !one ? 'Device batteries' : list[0].kind === 'computer' ? 'Battery' : 'Device battery',
-    lines: list.slice(0, TILE_LINES).map((b) => ({ name: one && b.kind !== 'computer' ? b.model ?? b.label : batteryName(b), title: batteryName(b), text: levelText(b), percent: pctOf(b), low: isLow(b) })),
-    last: lastLine(list.length - TILE_LINES, silent ?? []),
+    cap: one ? (own.length ? 'Battery' : 'Device battery') : batteriesTitle(list),
+    lines: lines.slice(0, TILE_LINES),
+    last: one && note ? { name: note, text: '' } : lastLine(lines.length - TILE_LINES, silent ?? []),
   };
 }
 
 /** Why there is no chart for this device, or null when there is one. */
 export function noChartText(row) {
   if (row.chart) return null;
-  if (row.kind === 'computer' || row.kind === 'ups') return 'Lunaris keeps a charge history only for wireless devices, so there is no chart for this one.';
+  if (row.kind === 'ups') return 'Lunaris keeps no charge history of an emergency power supply.';
   if (row.level_word) return 'It only gives a rough word instead of a percentage, so there is no chart.';
   return 'There are no readings to draw yet.';
 }
@@ -105,7 +140,8 @@ export function pickDevice(rows, wanted) {
 
 /** One device in a line of its own. */
 export function deviceLine(row) {
-  return `${batteryName(row)}: ${levelText(row)}${row.present ? '' : ' · not seen lately'}`;
+  const text = row.own ? [plainLevel(row), ownNote(row)].filter(Boolean).join(' · ') : levelText(row);
+  return `${row.label}: ${text}${row.present ? '' : ' · not seen lately'}`;
 }
 
 /** The sentence about days per charge. */

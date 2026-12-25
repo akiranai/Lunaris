@@ -24,7 +24,7 @@ export function openReady() {
   const list = h('ul', 'ready-list');
   const result = h('p', 'muted set-note');
   result.setAttribute('role', 'status');
-  const note = h('p', 'muted set-note', 'This only looks. It changes nothing, and it is not run by itself while you play; when a game starts, Lunaris keeps a quiet note for the recap.');
+  const note = h('p', 'muted set-note', 'This only looks. It changes nothing.');
   const again = h('button', 'btn', 'Check again');
   again.type = 'button';
   const closeBtn = h('button', 'btn', 'Close');

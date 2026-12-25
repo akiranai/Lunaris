@@ -8,7 +8,7 @@ import { call } from '../api.js';
 import { everyWhileShown, visibility } from '../lib/visibility.js';
 import { closeProgram } from '../lib/endprogram.js';
 import { FORCE_AFTER_MS, SERVICE_ROW, GONE_ROW, endState, endResultText } from '../lib/endwords.js';
-import { COLUMNS, INTRO, NO_ROWS, NO_WINDOW_ROWS, NO_WINDOW_HELP, OWN_ROW, DESKTOP_ROW, NOT_YOURS, cells, columnsShown, filterRows, noteFor, placeRows, sameNameHints, sortRows, focusHolds } from '../lib/busymodel.js';
+import { COLUMNS, INTRO, NO_ROWS, NO_WINDOW_ROWS, NO_WINDOW_HELP, OWN_ROW, DESKTOP_ROW, NOT_YOURS, cells, columnsShown, filterRows, firstHalf, noteFor, placeRows, sameNameHints, sortRows, focusHolds } from '../lib/busymodel.js';
 
 const REFRESH_MS = 2000;
 // Kept while the window is open: the page is rebuilt on every visit.
@@ -29,7 +29,37 @@ export function unmount() {
   S.alive = false;
   S.timer?.stop();
   clearTimeout(S.msgTimer);
+  S.wide.removeEventListener('change', S.onWide);
   S = null;
+}
+
+/** One table with its headings: a very wide window shows two side by side, each with half the programs. */
+function makeTable() {
+  const table = h('table', 'busy-table');
+  const thead = h('thead');
+  const hr = h('tr');
+  const th = { name: h('th', 'c-name', 'Program') };
+  hr.append(th.name);
+  for (const c of COLUMNS) {
+    const t = h('th', `c-${c.id} num`);
+    t.scope = 'col';
+    const b = h('button', 'busy-sort', c.short ? null : c.head);
+    // A long heading has a shorter form the stylesheet shows in a narrow window; read aloud whole.
+    if (c.short) { b.append(h('span', 'h-long', c.head), h('span', 'h-short', c.short)); b.setAttribute('aria-label', c.head); }
+    b.type = 'button';
+    t.append(b);
+    th[c.id] = t;
+    if (c.id === 'gpu') t.title = 'A dash means the program uses none, or the graphics driver does not say.';
+    b.addEventListener('click', () => { if (S) sortBy(S, c.id); });
+    hr.append(t);
+  }
+  // The order of the columns is processor, memory, graphics memory, disk, then the close button.
+  const actHead = h('th', 'c-act');
+  actHead.append(h('span', 'sr-only', 'Close this program'));
+  hr.append(actHead);
+  thead.append(hr);
+  table.append(thead);
+  return { table, thead, th };
 }
 
 export async function mount(el) {
@@ -46,50 +76,32 @@ export async function mount(el) {
   bar.append(busiest, nowin);
 
   const panel = h('section', 'panel busy-panel');
-  const table = h('table', 'busy-table');
-  const thead = h('thead');
-  const hr = h('tr');
-  const th = { name: h('th', 'c-name', 'Program') };
-  hr.append(th.name);
-  for (const c of COLUMNS) {
-    const t = h('th', `c-${c.id} num`);
-    t.scope = 'col';
-    const b = h('button', 'busy-sort', c.short ? null : c.head);
-    // A long heading has a shorter form the stylesheet shows in a narrow window; read aloud whole.
-    if (c.short) { b.append(h('span', 'h-long', c.head), h('span', 'h-short', c.short)); b.setAttribute('aria-label', c.head); }
-    b.type = 'button';
-    t.append(b);
-    th[c.id] = t;
-    if (c.id === 'gpu') t.title = 'A dash means the program uses none, or the graphics driver does not say.';
-    b.addEventListener('click', () => { sortBy(me, c.id); });
-    hr.append(t);
-  }
-  // The order of the columns is processor, memory, graphics memory, disk, then the close button.
-  const actHead = h('th', 'c-act');
-  actHead.append(h('span', 'sr-only', 'Close this program'));
-  hr.append(actHead);
-  thead.append(hr);
-  table.append(thead);
+  const tables = [makeTable(), makeTable()];
+  tables[1].table.hidden = true;
+  const lists = h('div', 'busy-tables');
+  lists.append(...tables.map((t) => t.table));
   const empty = h('p', 'muted busy-empty');
   empty.hidden = true;
   const msg = h('p', 'busy-msg');
   msg.setAttribute('role', 'status');
-  panel.append(table, empty);
+  panel.append(lists, empty);
   root.append(bar, panel, msg);
   el.append(root);
 
-  const me = (S = { alive: true, table, thead, th, busiest, nowin, empty, msg, rows: new Map(), shown: [], before: new Map(), list: null, waiting: new Map(), hold: false, loading: false, msgTimer: null, timer: null, cols: null });
+  const me = (S = { alive: true, tables, wide: matchMedia('(min-width: 2800px)'), onWide: null, split: null, busiest, nowin, empty, msg, rows: new Map(), shown: [], before: new Map(), list: null, waiting: new Map(), hold: false, loading: false, msgTimer: null, timer: null, cols: null });
   busiest.addEventListener('click', () => { KEEP.by = 'busiest'; KEEP.dir = 'desc'; render(me); });
   nowin.addEventListener('click', () => { KEEP.noWindow = !KEEP.noWindow; render(me); });
+  me.onWide = () => { me.split = null; render(me); };
+  me.wide.addEventListener('change', me.onWide);
   // The list holds still while the pointer (or the keyboard) is on it.
   const holdOn = () => { me.hold = true; };
   // Only a row (or its button) holds the list by keyboard focus; a clicked heading must not keep it frozen.
-  const inRows = () => table.contains(document.activeElement) && focusHolds(document.activeElement);
+  const inRows = () => lists.contains(document.activeElement) && focusHolds(document.activeElement);
   const holdOff = () => { if (!inRows()) { me.hold = false; render(me); } };
-  table.addEventListener('pointerenter', holdOn);
-  table.addEventListener('pointerleave', holdOff);
-  table.addEventListener('focusin', () => { if (inRows()) holdOn(); });
-  table.addEventListener('focusout', () => queueMicrotask(() => { if (S === me && !table.matches(':hover') && !inRows()) { me.hold = false; render(me); } }));
+  lists.addEventListener('pointerenter', holdOn);
+  lists.addEventListener('pointerleave', holdOff);
+  lists.addEventListener('focusin', () => { if (inRows()) holdOn(); });
+  lists.addEventListener('focusout', () => queueMicrotask(() => { if (S === me && !lists.matches(':hover') && !inRows()) { me.hold = false; render(me); } }));
   me.timer = everyWhileShown(() => refresh(me), REFRESH_MS);
   await refresh(me);
 }
@@ -134,9 +146,10 @@ function render(me) {
   if (!me.list) return;
   const cols = columnsShown(me.list);
   me.cols = cols;
-  const t = me.table;
-  t.classList.toggle('no-gpu', !cols.gpu);
-  t.classList.toggle('no-disk', !cols.disk);
+  for (const { table } of me.tables) {
+    table.classList.toggle('no-gpu', !cols.gpu);
+    table.classList.toggle('no-disk', !cols.disk);
+  }
   me.nowin.hidden = !cols.window;
   const filter = cols.window && KEEP.noWindow;
   me.nowin.classList.toggle('on', filter);
@@ -144,9 +157,11 @@ function render(me) {
   const byBusiest = KEEP.by === 'busiest';
   me.busiest.classList.toggle('on', byBusiest);
   me.busiest.setAttribute('aria-pressed', String(byBusiest));
-  for (const c of COLUMNS) {
-    me.th[c.id].setAttribute('aria-sort', KEEP.by === c.id ? (KEEP.dir === 'desc' ? 'descending' : 'ascending') : 'none');
-    me.th[c.id].classList.toggle('sorted', KEEP.by === c.id);
+  for (const { th } of me.tables) {
+    for (const c of COLUMNS) {
+      th[c.id].setAttribute('aria-sort', KEEP.by === c.id ? (KEEP.dir === 'desc' ? 'descending' : 'ascending') : 'none');
+      th[c.id].classList.toggle('sorted', KEEP.by === c.id);
+    }
   }
 
   const sorted = sortRows(filterRows(me.list, { noWindow: filter }), KEEP.by, KEEP.dir);
@@ -158,16 +173,22 @@ function render(me) {
     if (!seen.has(key)) { row.tb.remove(); me.rows.delete(key); me.waiting.delete(key); }
   }
   const hints = sameNameHints(placed);
+  // The note under a row spans the columns on show: one more would leave an empty column beside the names.
+  const span = [...me.tables[0].thead.rows[0].cells].filter((c) => getComputedStyle(c).display !== 'none').length || 6;
   for (const prog of placed) {
     let row = me.rows.get(prog.key);
     if (!row) { row = makeRow(me); me.rows.set(prog.key, row); }
     paintRow(me, row, prog, hints.get(prog.key) ?? '');
+    if (row.note.colSpan !== span) row.note.colSpan = span;
   }
-  const same = keys.length === me.shown.length && keys.every((k, i) => k === me.shown[i]);
-  if (!same || me.table.tBodies.length !== keys.length) {
-    me.table.replaceChildren(me.thead, ...keys.map((k) => me.rows.get(k).tb));
-    me.shown = keys;
-  }
+  me.shown = keys;
+  me.split = firstHalf(keys.length, me.wide.matches, me.hold ? me.split : null);
+  const halves = [keys.slice(0, me.split), keys.slice(me.split)];
+  me.tables.forEach(({ table }, i) => {
+    const want = halves[i].map((k) => me.rows.get(k).tb);
+    if (want.length !== table.tBodies.length || want.some((tb, n) => tb !== table.tBodies[n])) table.append(...want);
+  });
+  me.tables[1].table.hidden = !halves[1].length;
   me.empty.hidden = keys.length > 0;
   if (!keys.length) me.empty.textContent = filter ? NO_WINDOW_ROWS : NO_ROWS;
 }
@@ -182,7 +203,12 @@ function makeRow(me) {
   chip.hidden = true;
   // The words that belong in the last column; on a narrow window they sit under the program's name instead.
   const sub = h('span', 'busy-sub muted');
-  name.append(nm, parts, chip, sub);
+  // The labels go under the name, together, when the column has no room for them beside it.
+  const tags = h('span', 'busy-tags');
+  tags.append(parts, chip);
+  const who = h('div', 'busy-who');
+  who.append(nm, tags);
+  name.append(who, sub);
   const cpu = h('td', 'c-cpu num');
   const mem = h('td', 'c-mem num');
   const gpu = h('td', 'c-gpu num');

@@ -17,11 +17,12 @@ pub const FOR_GOOD: i64 = i64::MAX;
 pub const SAFETY: [&str; 6] = ["look_alert", "look_drive", "drive_verdict", "file_errors", "drive_full", "fan_stopped"];
 
 /// Every kind of card, with the words Settings shows for it.
-pub const KINDS: [(&str, &str); 31] = [
+pub const KINDS: [(&str, &str); 35] = [
     ("drive_full", "A drive is getting full"),
     ("cleanable", "Things Clean up can clear"),
     ("drive_verdict", "A drive's health"),
     ("file_errors", "Errors counted by a drive's file system"),
+    ("files_check", "The reminder to check your files for damage"),
     ("apps_unused", "Apps you have not used in a while"),
     ("log_errors", "Repeating errors or a failed service"),
     ("slow_start", "Slow start-up"),
@@ -49,6 +50,9 @@ pub const KINDS: [(&str, &str); 31] = [
     ("look_battery", "A wireless device is running low"),
     ("look_leftovers", "Leftovers to clean up"),
     ("look_other", "Other things worth a look"),
+    ("restart_needed", "A restart to finish an update"),
+    ("settings_files", "Settings files left by updates"),
+    ("firmware_update", "A firmware update is waiting"),
 ];
 
 pub fn known(kind: &str) -> bool {
@@ -63,9 +67,15 @@ pub fn safety(kind: &str) -> bool {
     SAFETY.contains(&kind)
 }
 
+/// Hidden for a day only: the safety kinds, and a restart without which something may already not work. An ordinary
+/// restart after an update is a suggestion like any other; hidden, it still comes back when it gets to that.
+pub fn day_only(kind: &str, level: u8) -> bool {
+    safety(kind) || (kind == "restart_needed" && level >= 2)
+}
+
 /// How long "Not now" lasts for this kind, in seconds.
-pub fn not_now_s(kind: &str) -> i64 {
-    if safety(kind) { DAY_S } else { NOT_NOW_S }
+pub fn not_now_s(kind: &str, level: u8) -> i64 {
+    if day_only(kind, level) { DAY_S } else { NOT_NOW_S }
 }
 
 /// The hidden kinds: when each shows again, and how bad it was when hidden.
@@ -86,16 +96,16 @@ impl Hidden {
     }
 
     /// "Not now" (a day or 30 days), or with `for_good` "Don't suggest this".
-    /// `level` is how bad the card is right now. Unknown kinds, and a for-good hide of a
-    /// safety kind, are refused.
+    /// `level` is how bad the card is right now. Unknown kinds, and a for-good hide of what
+    /// hides for a day only, are refused.
     pub fn hide(&mut self, kind: &str, for_good: bool, now_s: i64, level: u8) -> Result<(), String> {
         if !known(kind) {
             return Err("That suggestion is not known.".into());
         }
-        if for_good && safety(kind) {
+        if for_good && day_only(kind, level) {
             return Err("This one can only be hidden for a day, because it is about something that can hurt.".into());
         }
-        let until = if for_good { FOR_GOOD } else { now_s.saturating_add(not_now_s(kind)) };
+        let until = if for_good { FOR_GOOD } else { now_s.saturating_add(not_now_s(kind, level)) };
         self.until.insert(kind.to_string(), until);
         self.level.insert(kind.to_string(), level.max(1));
         Ok(())
@@ -153,6 +163,20 @@ mod tests {
             assert!(h.is_hidden(k, 1000 + 86_399, 1));
             assert!(!h.is_hidden(k, 1000 + 86_400, 1));
         }
+    }
+
+    #[test]
+    fn a_restart_can_be_put_away_like_any_suggestion_until_something_may_not_work() {
+        let mut h = hidden();
+        h.hide("restart_needed", false, 1000, 1).unwrap();
+        assert_eq!(h.until["restart_needed"], 1000 + 30 * 86_400);
+        h.hide("restart_needed", true, 1000, 1).unwrap();
+        assert!(!h.prune(2000) && h.is_hidden("restart_needed", 2000, 1));
+        // The kernel's or the graphics driver's files are gone: back at once, and then for a day only.
+        assert!(!h.is_hidden("restart_needed", 2000, 2));
+        assert!(h.hide("restart_needed", true, 2000, 2).is_err());
+        h.hide("restart_needed", false, 2000, 2).unwrap();
+        assert!(h.is_hidden("restart_needed", 2000 + 86_399, 2) && !h.is_hidden("restart_needed", 2000 + 86_400, 2));
     }
 
     #[test]

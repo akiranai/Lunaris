@@ -3,18 +3,21 @@ import { applyTheme } from './lib/theme.js';
 import { wire, visibility, everyWhileShown } from './lib/visibility.js';
 import { duration } from './lib/format.js';
 import { noticeBanner } from './lib/trouble.js';
-import { PAGES, pageFromHash, routeKey, shouldRemount } from './lib/route.js';
+import { PAGES, TABS, goTo, openAddress, pageFromHash, rememberTab, routeKey, shouldRemount, tabOf } from './lib/route.js';
+import { pageName } from './lib/pagearg.js';
 import { startMotion, arrive, reduced, onReduceMotion, setSavedReduceMotion } from './lib/motion.js';
 import { startSky } from './lib/sky.js';
 import { startLogo } from './lib/logo.js';
+import { askQuit, askClose } from './lib/quit.js';
 import { startKeys } from './keys.js';
 import { openReady } from './pages/overview-ready.js';
 import { startContextMenu } from './ctxmenu.js';
 import { startGlow } from './lib/glow.js';
+import { followHeat, heatRows } from './lib/heatlevels.js';
 
 const TITLES = {
   overview: 'Overview',
-  advice: 'Advice',
+  problems: 'Problems',
   storage: 'Storage',
   drives: 'Drives',
   cleanup: 'Clean up',
@@ -25,17 +28,17 @@ const TITLES = {
   network: 'Network',
   busy: 'Busy now',
   games: 'Games',
-  changes: 'What changed',
-  logs: 'Logs',
+  tools: 'Extra tools',
   settings: 'Settings',
 };
 
 let current = null;
+let openName = null; // the page on screen
 let openKey = null; // the view on screen: page plus argument
 let token = 0;
 let stopArrive = null;
 
-// The sidebar's Advice entry shows how many things are worth a look (the logo's list).
+// The sidebar's Problems entry shows how many things are worth a look (the logo's list).
 const badge = document.querySelector('.sidebar .nav-badge');
 function setBadge(items) {
   const n = items.length;
@@ -57,21 +60,39 @@ function readUptime() {
   }).catch(() => {});
 }
 
+/** Marks the open page in the sidebar; the entry of a page with tabs leads to the tab it was left on. */
+function markMenu(name) {
+  for (const a of document.querySelectorAll('.sidebar a')) {
+    a.classList.toggle('active', a.dataset.page === name);
+    if (TABS[a.dataset.page]) a.href = openAddress(`#${a.dataset.page}`);
+  }
+}
+
 async function route() {
+  // An address of an earlier version, or one of a page with tabs that names none, gives way to the full one of
+  // today. It is replaced, so Back never lands on it, and the page is built once.
+  const to = openAddress(location.hash);
+  if (to !== location.hash) history.replaceState(history.state, '', to);
   // The same view asked for again (an empty address then "#overview", the tray naming
   // the open page) must not rebuild it: a rebuilt page starts again at the top.
   if (!shouldRemount(openKey, location.hash)) return;
   const name = pageFromHash(location.hash);
   openKey = routeKey(location.hash);
+  rememberTab(name, tabOf(location.hash));
+  // Another tab of the page that is open: the page goes there itself.
+  if (name === openName && current?.follow) {
+    current.follow();
+    markMenu(name);
+    return;
+  }
+  openName = name;
   const mine = ++token;
   const el = document.getElementById('page');
   delete el.dataset.mounted;
   if (current?.unmount) current.unmount();
   current = null;
   el.replaceChildren();
-  for (const a of document.querySelectorAll('.sidebar a')) {
-    a.classList.toggle('active', a.dataset.page === name);
-  }
+  markMenu(name);
   // The new page fades in and rises a little; its cards arrive one after another.
   stopArrive?.();
   el.classList.remove('page-in');
@@ -90,6 +111,7 @@ async function route() {
   } catch (err) {
     if (mine !== token) return;
     openKey = null;
+    openName = null;
     el.textContent = `Could not open ${TITLES[name]}.`;
     console.error(err);
   }
@@ -114,7 +136,9 @@ call('get_config').then((c) => { sky.setStyle(c?.sky_style); sky.setFollowTime(c
 document.addEventListener('lunaris-sky', (e) => { sky.setStyle(e.detail?.style); sky.setFollowTime(e.detail?.followTime ?? true); sky.setBackgroundMotion(e.detail?.backgroundMotion ?? true); });
 // The sky's mood follows the logo's list and the live temperatures.
 startLogo(document.querySelector('.brand'), call, (items) => { setBadge(items); sky.setWorth(items); });
-listen('sample', (x) => sky.setSample(x));
+listen('sample', (x) => {
+  followHeat(call, () => document.dispatchEvent(new Event('lunaris-heat'))).then(() => sky.setSample(x, heatRows()));
+});
 // `?mock&perf`: the dev-only counter (sky frames, DOM writes per sample, running animations).
 if (!window.__TAURI__ && /[?&]perf\b/.test(location.search)) import('./lib/perf.js').then((m) => m.startPerf({ listen, sky }));
 readUptime();
@@ -132,10 +156,16 @@ listen('quit-blocked', (text) => {
   document.body.append(noticeBanner(String(text)));
 });
 
+// The tray's Quit while a drive is being copied, and closing the window on a desktop without a tray.
+listen('quit-asked', () => askQuit());
+listen('close-asked', () => askClose());
+
 window.addEventListener('hashchange', route);
+// A page with tabs put another tab in the address.
+document.addEventListener('lunaris-address', route);
 // The tray menu's page shortcuts.
 listen('navigate', (id) => {
-  if (PAGES.includes(id) && shouldRemount(openKey, `#${id}`)) location.hash = `#${id}`;
+  if (PAGES.includes(pageName(openAddress(`#${id}`)))) goTo(`#${id}`);
 });
 // The tray menu's "Ready to play?": the Overview, with that dialog on top.
 listen('ready-to-play', () => {

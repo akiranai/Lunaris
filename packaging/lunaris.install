@@ -1,0 +1,5 @@
+post_install() {
+  echo 'Lunaris starts with your PC only if you want it to: Settings, "Start with the PC".'
+  echo 'If you installed it with packaging/install.sh before, remove that copy with packaging/uninstall.sh: your launcher'
+  echo 'would go on starting it instead of this one. Your settings are kept.'
+}

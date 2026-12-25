@@ -3,6 +3,8 @@
 //! clock and touches no files.
 
 use crate::config::{AlertConfig, Threshold};
+use crate::heat::{self, Known, Why};
+use crate::heatwatch::Track;
 use crate::sample::Sample;
 use serde::Serialize;
 
@@ -18,6 +20,8 @@ pub enum Kind {
     Health,
     /// A quiet "worth a look" after a package update (raised by the after-update check, never by the engine).
     AfterUpdate,
+    /// The computer's own battery runs low (raised by `lowbattery`, never by the engine).
+    LaptopBattery,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Hash, Debug, Serialize)]
@@ -31,6 +35,8 @@ pub struct Metric {
     pub kind: Kind,
     pub subject: String,
     pub value: f64,
+    /// Of a temperature: what else is known of the part (see `heat`).
+    pub known: Known,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize)]
@@ -55,10 +61,19 @@ fn percent(used: u64, total: u64) -> Option<f64> {
     (total > 0).then(|| used as f64 * 100.0 / total as f64)
 }
 
+/// The name a drive's temperature goes by: its model and its disk.
+pub fn drive_subject(d: &crate::sample::disks::Drive) -> String {
+    let disk = d.disk.as_ref().unwrap_or(&d.device);
+    match &d.model {
+        Some(m) => format!("{m} ({disk})"),
+        None => disk.clone(),
+    }
+}
+
 /// The readings the engine watches, taken from one sample.
 pub fn metrics(sample: &Sample) -> Vec<Metric> {
     let mut out = Vec::new();
-    let mut push = |kind, subject: String, value: f64| out.push(Metric { kind, subject, value });
+    let mut push = |kind, subject: String, value: f64| out.push(Metric { kind, subject, value, known: Known::default() });
     let mut hot: Vec<String> = Vec::new();
     for d in &sample.drives {
         let mount = d.mount.to_string_lossy().into_owned();
@@ -66,11 +81,7 @@ pub fn metrics(sample: &Sample) -> Vec<Metric> {
             push(Kind::DiskFull, mount, p);
         }
         if let Some(t) = d.temp_c {
-            let disk = d.disk.as_ref().unwrap_or(&d.device);
-            let subject = match &d.model {
-                Some(m) => format!("{m} ({disk})"),
-                None => disk.clone(),
-            };
+            let subject = drive_subject(d);
             // Two folders on one drive share its temperature: that is one part getting warm.
             if hot.contains(&subject) {
                 continue;
@@ -104,7 +115,7 @@ fn threshold(kind: Kind, cfg: &AlertConfig) -> Option<&Threshold> {
         Kind::GpuHot => &cfg.gpu_temp,
         Kind::DriveHot => &cfg.drive_temp,
         Kind::MemoryFull => &cfg.memory,
-        Kind::Crash | Kind::Health | Kind::AfterUpdate => return None,
+        Kind::Crash | Kind::Health | Kind::AfterUpdate | Kind::LaptopBattery => return None,
     };
     t.enabled.then_some(t)
 }
@@ -139,36 +150,38 @@ fn describe(kind: Kind, level: Level, subject: &str, value: f64) -> (String, Str
             format!("{name} is {v}% full"),
             if bad { "There is almost no room left; free up some space soon." } else { "Space is getting short; consider clearing some files." }.into(),
         ),
-        Kind::CpuHot => (
-            format!("Processor is running hot — {v} °C"),
-            if bad { "The processor is dangerously hot; close heavy programs and check the cooling." } else { "The processor is warmer than usual." }.into(),
-        ),
-        Kind::GpuHot => (
-            format!("Graphics card is running hot — {v} °C"),
-            if bad { "The graphics card is dangerously hot; stop heavy graphics work and check the cooling." } else { "The graphics card is warmer than usual." }.into(),
-        ),
-        Kind::DriveHot => (
-            format!("{name} is running hot — {v} °C"),
-            if bad { "This drive is dangerously hot; reduce disk activity and check the airflow." } else { "This drive is warmer than usual." }.into(),
-        ),
+        // What to say about heat depends on what is known of the part (`heat::body`).
+        Kind::CpuHot => (format!("Processor is running hot — {v} °C"), String::new()),
+        Kind::GpuHot => (format!("Graphics card is running hot — {v} °C"), String::new()),
+        Kind::DriveHot => (format!("{name} is running hot — {v} °C"), String::new()),
         Kind::MemoryFull => (
             format!("Memory is nearly full — {v}%"),
             if bad { "Almost all memory is in use; close some programs to avoid slowdowns." } else { "Memory use is high; closing unused programs would help." }.into(),
         ),
         Kind::Crash => (format!("{subject} crashed"), "A program stopped unexpectedly.".into()),
         Kind::Health => (format!("{subject}: its health got worse"), "The Drives page has the numbers.".into()),
-        Kind::AfterUpdate => (subject.to_string(), "It was not failing before the update. The Advice page has the details.".into()),
+        Kind::AfterUpdate => (subject.to_string(), "It was not failing before the update. The Problems page has the details.".into()),
+        Kind::LaptopBattery => (format!("The laptop battery is at {v}%"), "Plug in the charger soon.".into()),
     }
 }
 
-/// A reading not seen for longer than this restarts its hold timers.
-const SAMPLING_GAP_MS: i64 = 30_000;
+/// A reading not seen for longer than this restarts its hold timers: half a minute, and the five seconds between two readings.
+const SAMPLING_GAP_MS: i64 = 35_000;
 /// Heat and memory go up and down all evening. The same level of the same part is told again only after this much
 /// time in a row below it (a short pause counts as neither warm nor cool; after one of more than 45 minutes a first
 /// reading below it is enough) ...
 const COOL_MS: i64 = 10 * 60_000;
 /// ... and never sooner than this after the last time.
 const AGAIN_MS: i64 = 45 * 60_000;
+/// "Worth a look" for the same heat comes less often than that: compiling or playing all day is the same news every time.
+/// Never held back by this: "not good", heat for another reason than its level, a level the owner chose, and heat that is
+/// this much above all there was after the last message (a build in the morning says nothing about a fan that dies later).
+const SAME_HEAT_MS: i64 = 4 * 3_600_000;
+const HOTTER_C: f64 = 3.0;
+
+fn is_heat(kind: Kind) -> bool {
+    matches!(kind, Kind::CpuHot | Kind::GpuHot | Kind::DriveHot)
+}
 
 /// Whether a kind follows the two rules above; a full drive is told again as soon as it was cleared and fills up.
 fn wavers(kind: Kind) -> bool {
@@ -187,8 +200,19 @@ struct Entry {
     cool: [Option<i64>; 2],
     /// and when it was last announced.
     sent: [Option<i64>; 2],
+    /// The most heat that lasted since "worth a look" was last told, until it cooled down; the half minute that is being
+    /// looked at (since when, and its lowest reading); and since when it has been clearly hotter than that.
+    most: f64,
+    half_minute: Option<(i64, f64)>,
+    hotter_since: Option<i64>,
+    /// "Worth a look" was told for another sensor of the card, not for its own heat; and when each was last told.
+    told_spot: bool,
+    spot: Option<i64>,
+    own: Option<i64>,
     /// Level the reading currently qualifies for (held long enough).
     reached: Option<Level>,
+    /// What a temperature says over time besides its level.
+    track: Track,
     last_seen: i64,
     /// How long the part has had no reading while others were taken.
     gone: i64,
@@ -218,15 +242,26 @@ impl Engine {
         // remembered a while longer, so that a sensor that misses a reading does not repeat it.
         self.entries.retain_mut(|e| {
             // The clock was set back: a time that now lies ahead counts as this moment.
-            for t in [&mut e.notice_since, &mut e.alarm_since].into_iter().chain(&mut e.sent).flatten() {
+            for t in [&mut e.notice_since, &mut e.alarm_since, &mut e.hotter_since, &mut e.spot, &mut e.own].into_iter().chain(&mut e.sent).flatten() {
                 *t = (*t).min(now_ms);
             }
-            if threshold(e.kind, cfg).is_some() && m.iter().any(|x| x.kind == e.kind && x.subject == e.subject) {
+            let watched = threshold(e.kind, cfg).is_some();
+            if watched && m.iter().any(|x| x.kind == e.kind && x.subject == e.subject) {
                 return true;
             }
-            (e.notice_since, e.alarm_since, e.reached) = (None, None, None);
+            // One missed reading ends nothing: every count goes on with the next one.
+            if watched && wavers(e.kind) && (0..=SAMPLING_GAP_MS).contains(&(now_ms - e.last_seen)) {
+                e.gone += awake;
+                return true;
+            }
+            (e.notice_since, e.alarm_since, e.hotter_since, e.half_minute, e.reached, e.track) = (None, None, None, None, None, Track::default());
             e.gone += awake;
-            wavers(e.kind) && e.sent.iter().flatten().any(|&t| now_ms - t < AGAIN_MS || e.gone < COOL_MS)
+            if !wavers(e.kind) || !e.sent.iter().flatten().any(|&t| now_ms - t < AGAIN_MS || e.gone < COOL_MS) {
+                // A new start, except that its mild heat is not told again so soon.
+                (e.fired, e.cool, e.sent[1]) = ([false; 2], [None; 2], None);
+                return is_heat(e.kind) && e.sent[0].is_some_and(|t| now_ms - t < SAME_HEAT_MS);
+            }
+            true
         });
 
         let mut events = Vec::new();
@@ -235,7 +270,7 @@ impl Engine {
             let idx = match self.entries.iter().position(|e| e.kind == x.kind && e.subject == x.subject) {
                 Some(i) => i,
                 None => {
-                    self.entries.push(Entry { kind: x.kind, subject: x.subject.clone(), value: x.value, notice_since: None, alarm_since: None, fired: [false; 2], cool: [None; 2], sent: [None; 2], reached: None, last_seen: now_ms, gone: 0 });
+                    self.entries.push(Entry { kind: x.kind, subject: x.subject.clone(), value: x.value, notice_since: None, alarm_since: None, fired: [false; 2], cool: [None; 2], sent: [None; 2], most: f64::MIN, half_minute: None, hotter_since: None, told_spot: false, spot: None, own: None, reached: None, track: Track::default(), last_seen: now_ms, gone: 0 });
                     self.entries.len() - 1
                 }
             };
@@ -244,21 +279,28 @@ impl Engine {
             let passed = now_ms - e.last_seen.min(now_ms);
             if passed > SAMPLING_GAP_MS {
                 // Sampling paused: the old timers prove nothing about the pause.
-                e.notice_since = None;
-                e.alarm_since = None;
+                (e.notice_since, e.alarm_since, e.hotter_since, e.half_minute, e.track) = (None, None, None, None, Track::default());
+            }
+            if now_ms < e.last_seen {
+                e.track = Track::default();
             }
             e.last_seen = now_ms;
             e.value = x.value;
-            e.notice_since = if x.value >= t.notice { e.notice_since.or(Some(now_ms)) } else { None };
-            e.alarm_since = if x.value >= t.alarm { e.alarm_since.or(Some(now_ms)) } else { None };
             let wavers = wavers(x.kind);
-            let (cool_ms, again_ms) = if wavers { (COOL_MS, AGAIN_MS) } else { (0, 0) };
+            let heat = is_heat(x.kind).then(|| heat::lines(x.kind, t, &x.known));
+            let (notice, alarm) = heat.map_or((t.notice, t.alarm), |l| (l.notice, l.alarm));
+            e.notice_since = if x.value >= notice { e.notice_since.or(Some(now_ms)) } else { None };
+            e.alarm_since = if x.value >= alarm { e.alarm_since.or(Some(now_ms)) } else { None };
             // A full drive has one line to drop below, for both levels.
-            for (i, limit) in [t.notice, if wavers { t.alarm } else { t.notice }].into_iter().enumerate() {
+            let floor = [notice, if wavers { alarm } else { notice }];
+            let (cool_ms, again_ms) = if wavers { (COOL_MS, AGAIN_MS) } else { (0, 0) };
+            // Hot for another reason than its level: that has not cooled down either.
+            let still = [Level::Notice, Level::Alarm].map(|l| wavers && e.reached.is_some_and(|r| r >= l));
+            for (i, limit) in floor.into_iter().enumerate() {
                 // A short pause adds nothing; after a long one the count starts again.
                 let before = e.cool[i].filter(|_| passed <= AGAIN_MS);
                 let more = if passed > SAMPLING_GAP_MS { 0 } else { passed };
-                e.cool[i] = (x.value < limit - margin(x.kind)).then(|| before.map_or(0, |c| c + more));
+                e.cool[i] = (x.value < limit - margin(x.kind) && !still[i]).then(|| before.map_or(0, |c| c + more));
                 // Below the limit after such a long pause: it cooled down in the meantime.
                 let slept = wavers && passed > AGAIN_MS && x.value < limit;
                 if slept || e.cool[i].is_some_and(|c| c >= cool_ms) {
@@ -267,20 +309,65 @@ impl Engine {
             }
             let hold = (t.hold_secs as i64).saturating_mul(1000);
             let held = |since: Option<i64>| since.is_some_and(|s| now_ms - s >= hold);
-            e.reached = if held(e.alarm_since) {
-                Some(Level::Alarm)
-            } else if held(e.notice_since) {
-                Some(Level::Notice)
-            } else {
-                None
+            let mut why = [Why::Level; 2];
+            let mut over = [held(e.notice_since), held(e.alarm_since)];
+            let mut same_heat = false;
+            if let Some(l) = &heat {
+                let more = e.track.step(now_ms, x.kind, x.value, l, &x.known);
+                // A number the owner chose is all there is to that level.
+                let auto = heat::automatic(x.kind, t);
+                e.hotter_since = if x.value >= e.most + HOTTER_C { e.hotter_since.or(Some(now_ms)) } else { None };
+                same_heat = auto[0] && !held(e.hotter_since);
+                if e.fired[0] {
+                    let (from, low) = e.half_minute.get_or_insert((now_ms, x.value));
+                    *low = low.min(x.value);
+                    if now_ms - *from >= hold {
+                        e.most = e.most.max(*low);
+                        e.half_minute = None;
+                    }
+                }
+                for i in 0..2 {
+                    if let Some(w) = more[i].filter(|_| auto[i]) {
+                        (over[i], why[i]) = (true, w);
+                    }
+                }
+                // What is known to be wrong says more than the number.
+                if auto[1] && why[1] == Why::Level && matches!(more[0], Some(Why::Jump { .. } | Why::Idle)) {
+                    why[1] = more[0].unwrap_or(Why::Level);
+                }
+            }
+            let within = |t: Option<i64>, long: i64| t.is_some_and(|t| now_ms - t < long);
+            let spot_known = within(e.spot, SAME_HEAT_MS);
+            // The other sensor of the card was told; the card's own heat is judged by itself, and the first time it is news.
+            if spot_known && held(e.notice_since) && matches!(why[0], Why::Spot(..)) {
+                why[0] = Why::Level;
+            }
+            // Also when the spot has cooled again by then.
+            if held(e.notice_since) && why[0] == Why::Level && std::mem::take(&mut e.told_spot) {
+                (e.fired[0], e.sent[0]) = (false, e.own);
+            }
+            e.reached = if over[1] { Some(Level::Alarm) } else { over[0].then_some(Level::Notice) };
+            let known = match why[0] {
+                Why::Level => same_heat && within(e.own, SAME_HEAT_MS),
+                Why::Spot(..) => spot_known,
+                _ => false,
             };
-            let due = |l: Level| !e.fired[l as usize] && e.sent[l as usize].is_none_or(|s| now_ms - s >= again_ms);
+            let due = |l: Level| !e.fired[l as usize] && !within(e.sent[l as usize], again_ms) && !(known && l == Level::Notice);
             if let Some(level) = e.reached.filter(|&l| !muted && due(l)) {
                 // "Not good" says "worth a look" as well.
                 for i in 0..=level as usize {
                     (e.fired[i], e.sent[i]) = (true, Some(now_ms));
                 }
-                let (title, body) = describe(x.kind, level, &x.subject, x.value);
+                let why = why[level as usize];
+                // From the level on: one reading says little about how hot it gets.
+                (e.most, e.half_minute, e.hotter_since) = (notice, None, None);
+                let spot = matches!(why, Why::Spot(..));
+                e.told_spot = spot && level == Level::Notice;
+                *if spot { &mut e.spot } else { &mut e.own } = Some(now_ms);
+                let (title, mut body) = describe(x.kind, level, &x.subject, if let Why::Spot(_, v, _) = why { f64::from(v) } else { x.value });
+                if heat.is_some() {
+                    body = heat::body(x.kind, level, why, x.value, t, &x.known);
+                }
                 events.push(AlertEvent { kind: x.kind, level, subject: x.subject.clone(), value: x.value, title, body });
             }
         }
@@ -292,6 +379,8 @@ impl Engine {
         let mut v: Vec<ActiveAlert> = self
             .entries
             .iter()
+            // A part without a reading is not shown as hot.
+            .filter(|e| Some(e.last_seen) == self.last_step)
             .filter_map(|e| e.reached.map(|level| ActiveAlert { kind: e.kind, level, subject: e.subject.clone(), value: e.value }))
             .collect();
         v.sort_by(|a, b| b.level.partial_cmp(&a.level).unwrap_or(std::cmp::Ordering::Equal));
@@ -307,10 +396,10 @@ mod tests {
     use crate::sample::{CpuView, LockedView, MemView, Rates, Rates2};
 
     fn cpu(v: f64) -> Metric {
-        Metric { kind: Kind::CpuHot, subject: "Processor".into(), value: v }
+        Metric { kind: Kind::CpuHot, subject: "Processor".into(), value: v, known: Known::default() }
     }
     fn disk(s: &str, v: f64) -> Metric {
-        Metric { kind: Kind::DiskFull, subject: s.into(), value: v }
+        Metric { kind: Kind::DiskFull, subject: s.into(), value: v, known: Known::default() }
     }
     fn step(e: &mut Engine, secs: i64, m: &[Metric]) -> Vec<AlertEvent> {
         e.step(secs * 1000, m, &AlertConfig::default())
@@ -400,17 +489,26 @@ mod tests {
     fn heat_is_told_again_only_after_ten_cool_minutes_and_not_within_forty_five() {
         let hot_again = |cool_from: i64, cool_to: i64| {
             let mut e = Engine::new();
-            play(&mut e, 0, cool_to + 60 * MIN, |s| cpu(if (cool_from..cool_to).contains(&s) { 81.9 } else { 86.0 }))
+            play(&mut e, 0, cool_to + 60 * MIN, |s| cpu(if (cool_from..cool_to).contains(&s) { 91.9 } else { 96.0 }))
         };
         assert_eq!(hot_again(60 * MIN, 69 * MIN).len(), 1, "nine cool minutes are too few");
-        assert_eq!(hot_again(60 * MIN, 71 * MIN), [(30, Level::Notice), (71 * MIN + 30, Level::Notice)]);
+        assert_eq!(hot_again(60 * MIN, 71 * MIN), [(30, Level::Alarm), (71 * MIN + 30, Level::Alarm)]);
         // Cool long enough but soon hot again: told once the forty-five minutes are over, as it is still hot.
-        assert_eq!(hot_again(5 * MIN, 16 * MIN), [(30, Level::Notice), (30 + 45 * MIN, Level::Notice)]);
+        assert_eq!(hot_again(5 * MIN, 16 * MIN), [(30, Level::Alarm), (30 + 45 * MIN, Level::Alarm)]);
         // Within the margin is not cool, and a warm reading starts the ten minutes again.
         let mut e = Engine::new();
-        assert_eq!(play(&mut e, 0, 120 * MIN, |s| cpu(if (50 * MIN..70 * MIN).contains(&s) { 83.0 } else { 86.0 })).len(), 1);
+        assert_eq!(play(&mut e, 0, 120 * MIN, |s| cpu(if (50 * MIN..70 * MIN).contains(&s) { 92.5 } else { 96.0 })).len(), 1);
         let mut e = Engine::new();
-        assert_eq!(play(&mut e, 0, 120 * MIN, |s| cpu(if (50 * MIN..68 * MIN).contains(&s) && s != 59 * MIN { 70.0 } else { 86.0 })).len(), 1);
+        assert_eq!(play(&mut e, 0, 120 * MIN, |s| cpu(if (50 * MIN..68 * MIN).contains(&s) && s != 59 * MIN { 70.0 } else { 96.0 })).len(), 1);
+    }
+
+    #[test]
+    fn a_part_built_for_95_has_cooled_down_below_92_and_not_only_below_90() {
+        // Two hours of building at 91 °C, and then its pump fails.
+        let known = Known { limit: crate::heat::Limit::new(Kind::CpuHot, Some(95.0), None), ..Known::default() };
+        let mut e = Engine::new();
+        let got = play(&mut e, 0, 150 * MIN, |s| Metric { known, ..cpu(if (5 * MIN..125 * MIN).contains(&s) { 91.0 } else { 95.5 }) });
+        assert_eq!(got, [(30, Level::Alarm), (125 * MIN + 30, Level::Alarm)]);
     }
 
     #[test]
@@ -426,15 +524,15 @@ mod tests {
 
     #[test]
     fn graphics_card_drives_and_memory_follow_the_same_rule() {
-        for (kind, warm, cool) in [(Kind::GpuHot, 81.0, 76.0), (Kind::DriveHot, 71.0, 66.0), (Kind::MemoryFull, 91.0, 87.0)] {
-            let m = |v: f64| Metric { kind, subject: "Part".into(), value: v };
+        for (kind, warm, cool) in [(Kind::GpuHot, 91.0, 76.0), (Kind::DriveHot, 81.0, 66.0), (Kind::MemoryFull, 91.0, 87.0)] {
+            let m = |v: f64| Metric { kind, subject: "Part".into(), value: v, known: Known::default() };
             let mut e = Engine::new();
             assert_eq!(play(&mut e, 0, 180 * MIN, |s| m(if s / MIN % 6 < 4 { warm } else { cool })).len(), 1, "{kind:?}");
             let mut e = Engine::new();
             assert_eq!(play(&mut e, 0, 80 * MIN, |s| m(if (50 * MIN..61 * MIN).contains(&s) { cool } else { warm })).len(), 2, "{kind:?}");
         }
         // Two parts each have their own count.
-        let two = |v: f64| [Metric { kind: Kind::GpuHot, subject: "A".into(), value: 85.0 }, Metric { kind: Kind::GpuHot, subject: "B".into(), value: v }];
+        let two = |v: f64| [Metric { kind: Kind::GpuHot, subject: "A".into(), value: 85.0, known: Known::default() }, Metric { kind: Kind::GpuHot, subject: "B".into(), value: v, known: Known::default() }];
         let mut e = Engine::new();
         step(&mut e, 0, &two(50.0));
         assert_eq!(step(&mut e, 30, &two(85.0)).len(), 1);
@@ -487,7 +585,7 @@ mod tests {
         assert_eq!(play(&mut e, 0, 5 * MIN, |_| cpu(86.0)).len(), 1);
         play(&mut e, 5 * MIN, 11 * MIN, |_| cpu(60.0));
         play(&mut e, 51 * MIN, 56 * MIN, |_| cpu(60.0));
-        assert_eq!(play(&mut e, 56 * MIN, 60 * MIN, |_| cpu(86.0)).len(), 1);
+        assert_eq!(play(&mut e, 56 * MIN, 60 * MIN, |_| cpu(96.0)).len(), 1);
         // Hot before and after the sleep: the thirty seconds start again, and it is the same heat, told once.
         let mut e = Engine::new();
         assert!(step(&mut e, 0, &[cpu(86.0)]).is_empty());
@@ -500,11 +598,11 @@ mod tests {
     fn a_clock_set_back_silences_nothing_for_longer_than_forty_five_minutes() {
         let day = 86_400;
         let mut e = Engine::new();
-        assert_eq!(play(&mut e, 10 * day, 10 * day + 5 * MIN, |_| cpu(86.0)).len(), 1);
+        assert_eq!(play(&mut e, 10 * day, 10 * day + 5 * MIN, |_| cpu(96.0)).len(), 1);
         // The clock goes back nine days. Cool for eleven minutes, then hot: told 45 minutes after the change.
         let back = day;
-        let got = play(&mut e, back, back + 90 * MIN, |s| cpu(if s < back + 11 * MIN { 60.0 } else { 86.0 }));
-        assert_eq!(got, [(back + 45 * MIN, Level::Notice)]);
+        let got = play(&mut e, back, back + 90 * MIN, |s| cpu(if s < back + 11 * MIN { 60.0 } else { 96.0 }));
+        assert_eq!(got, [(back + 45 * MIN, Level::Alarm)]);
         // Getting worse is told at once even then, once it lasted thirty seconds by the new clock.
         let mut e = Engine::new();
         play(&mut e, 10 * day, 10 * day + 5 * MIN, |_| cpu(86.0));
@@ -532,11 +630,11 @@ mod tests {
         assert!(play(&mut e, 180 * MIN + 5, 185 * MIN, |_| cpu(86.0)).is_empty());
         // Gone for an hour (a drive unplugged and plugged in again): a new start.
         let mut e = Engine::new();
-        assert_eq!(play(&mut e, 0, 5 * MIN, |_| cpu(86.0)).len(), 1);
+        assert_eq!(play(&mut e, 0, 5 * MIN, |_| cpu(96.0)).len(), 1);
         for s in (5 * MIN..65 * MIN).step_by(5) {
             step(&mut e, s, &[]);
         }
-        assert_eq!(play(&mut e, 65 * MIN, 70 * MIN, |_| cpu(86.0)).len(), 1);
+        assert_eq!(play(&mut e, 65 * MIN, 70 * MIN, |_| cpu(96.0)).len(), 1);
     }
 
     #[test]
@@ -553,7 +651,7 @@ mod tests {
         for s in (day..day + 50 * MIN).step_by(5) {
             step(&mut e, s, &[]);
         }
-        assert_eq!(play(&mut e, day + 50 * MIN, day + 55 * MIN, |_| cpu(86.0)).len(), 1);
+        assert_eq!(play(&mut e, day + 50 * MIN, day + 55 * MIN, |_| cpu(96.0)).len(), 1);
     }
 
     #[test]
@@ -645,7 +743,7 @@ mod tests {
     #[test]
     fn crash_metric_is_ignored() {
         let mut e = Engine::new();
-        let m = Metric { kind: Kind::Crash, subject: "x".into(), value: 1.0 };
+        let m = Metric { kind: Kind::Crash, subject: "x".into(), value: 1.0, known: Known::default() };
         assert!(step(&mut e, 0, &[m]).is_empty());
     }
 
@@ -663,7 +761,7 @@ mod tests {
             disk: None,
             disks: vec![],
         };
-        let gpu = |name: &str, t| Gpu { name: name.into(), kind: GpuKind::Discrete, load_pct: None, temp_c: t, watts: None, clock_mhz: None, vram_used_mb: None, vram_total_mb: None, volts: None, power_limit_w: None };
+        let gpu = |name: &str, t| Gpu { name: name.into(), kind: GpuKind::Discrete, load_pct: None, temp_c: t, watts: None, clock_mhz: None, vram_used_mb: None, vram_total_mb: None, volts: None, power_limit_w: None, asleep: false, missing: None };
         let s = Sample {
             t_ms: 0,
             cpu: CpuView { load_pct: 0.0, per_thread: vec![], temp_c: Some(70.0), freq_mhz: None, watts: None, model: String::new() },
@@ -712,7 +810,7 @@ mod tests {
     }
 
     fn gpu_at(t: f32) -> Gpu {
-        Gpu { name: "Same Card".into(), kind: GpuKind::Discrete, load_pct: None, temp_c: Some(t), watts: None, clock_mhz: None, vram_used_mb: None, vram_total_mb: None, volts: None, power_limit_w: None }
+        Gpu { name: "Same Card".into(), kind: GpuKind::Discrete, load_pct: None, temp_c: Some(t), watts: None, clock_mhz: None, vram_used_mb: None, vram_total_mb: None, volts: None, power_limit_w: None, asleep: false, missing: None }
     }
 
     #[test]

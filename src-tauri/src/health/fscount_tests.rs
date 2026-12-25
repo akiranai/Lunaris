@@ -331,3 +331,93 @@ fn nothing_that_names_the_file_system_leaves_and_odd_files_are_not_guessed_at() 
     let none = Places { btrfs: "/nonexistent".into(), ext4: "/nonexistent".into(), ..p };
     assert!(read(&none, SALT).is_empty());
 }
+
+/// The brief of the last check of `UUID`, for the drives `shown` gives.
+fn with_check(p: &Places, saved: &BTreeMap<String, Remembered>, check: Brief) -> Vec<DriveHealth> {
+    let mut v = drives();
+    attach(&mut v, &read(p, SALT), &p.block, SALT);
+    v.iter_mut().flat_map(|d| &mut d.files).for_each(|f| f.check = Some(check.clone()));
+    settle(&mut v, saved);
+    v
+}
+
+fn news(quiet: u64, places: usize, left: usize) -> BTreeMap<String, News> {
+    BTreeMap::from([(volume_key(UUID, SALT), News { quiet, places, left, ..Default::default() })])
+}
+
+#[test]
+fn a_check_that_meets_known_damage_again_is_not_told_and_a_new_damaged_file_is() {
+    let (d, p) = tree();
+    btrfs(d.path(), UUID, &["dm-0"], &[(1, stats(0, 0, 0, 168, 0))]);
+    let mut saved = BTreeMap::new();
+    let v = shown(&p, &saved);
+    observe(&mut saved, &v, false);
+    let k = shown(&p, &saved)[0].files[0].parts[0].0.clone();
+    // The owner has looked into it; the monthly check meets the five places of the one damaged file: 168, then 173.
+    assert_eq!(confirm(&mut saved, &[(k.clone(), 168)], &read(&p, SALT)), Checked::Remembered);
+    btrfs(d.path(), UUID, &["dm-0"], &[(1, stats(0, 0, 0, 173, 0))]);
+    let v = shown(&p, &saved);
+    let (told, changed, came) = observe_with(&mut saved, &v, false, &news(5, 0, 0));
+    assert!(told.is_empty() && changed, "{told:?}");
+    assert_eq!(came, vec![(volume_key(UUID, SALT), false)]);
+    assert_eq!(saved[&k], Remembered { base: 173, checked: true, seen: 173 });
+    assert_eq!((shown(&p, &saved)[0].verdict, shown(&p, &saved)[0].files[0].level), (Verdict::Healthy, Level::Quiet), "the drive does not need attention again");
+    // The next one meets a second damaged file as well: two places more, told at once, with the right number.
+    btrfs(d.path(), UUID, &["dm-0"], &[(1, stats(0, 0, 0, 180, 0))]);
+    let v = shown(&p, &saved);
+    let (told, _, came) = observe_with(&mut saved, &v, true, &news(5, 2, 2));
+    assert_eq!((told.len(), came[0].1), (1, false), "over a game it waits, and is not taken as told");
+    let (told, _, came) = observe_with(&mut saved, &v, false, &news(0, 2, 2));
+    assert_eq!(told[0].title, "Example SSD n: its file system counted 2 more errors");
+    assert_eq!(told[0].body, "A check of the files found 2 damaged places. The Drives page says more.");
+    assert!(came[0].1);
+    let v = shown(&p, &saved);
+    assert_eq!((v[0].verdict, v[0].files[0].level), (Verdict::Attention, Level::Risen));
+    assert!(v[0].files[0].note.contains("up by 2 since you last checked"), "{}", v[0].files[0].note);
+    // An ordinary read that meets damage afterwards is told as before: nothing is quiet any more.
+    btrfs(d.path(), UUID, &["dm-0"], &[(1, stats(0, 0, 0, 190, 0))]);
+    let v = shown(&p, &saved);
+    let (told, _, _) = observe_with(&mut saved, &v, false, &news(0, 0, 0));
+    assert_eq!(told[0].title, "Example SSD n: its file system counted 10 more errors");
+}
+
+#[test]
+fn damage_a_check_found_is_told_and_watched_also_where_the_counter_does_not_move() {
+    let (d, p) = tree();
+    btrfs(d.path(), UUID, &["dm-0"], &[(1, stats(0, 0, 0, 0, 0))]);
+    let mut saved = BTreeMap::new();
+    let v = shown(&p, &saved);
+    observe(&mut saved, &v, false);
+    let bad = Brief { day: "24 December 2026".into(), places: 5, can: true, ..Default::default() };
+    let v = with_check(&p, &saved, bad.clone());
+    let f = &v[0].files[0];
+    assert_eq!((v[0].verdict, f.level, f.total()), (Verdict::Watch, Level::Watch, 0));
+    assert_eq!(v[0].reason, "its file system has found damaged data; the drive itself reports nothing wrong, 7 % of its rated life used");
+    assert_eq!(f.line, "The check of this drive's file system on 24 December 2026 found damage in 5 places.");
+    let (told, _, _) = observe_with(&mut saved, &v, false, &news(0, 5, 5));
+    assert_eq!((told.len(), told[0].title.as_str()), (1, "Example SSD n: a check found 5 damaged places"));
+    // Repaired from a second copy: still told, because a drive that damages data may be failing.
+    let (told, _, _) = observe_with(&mut saved, &v, false, &news(0, 1, 0));
+    assert_eq!((told[0].title.as_str(), told[0].body.as_str()), ("Example SSD n: a check found 1 damaged place", "Some files there may be damaged. The system had a good copy to repair them from. The Drives page says more."));
+    // Only of its own check does Lunaris know that it could write.
+    let ours = BTreeMap::from([(volume_key(UUID, SALT), News { places: 1, ours: true, ..Default::default() })]);
+    assert_eq!(observe_with(&mut saved, &v, false, &ours).0[0].body, "Some files there may be damaged. The system reports them as repaired. The Drives page says more.");
+    // The next check finds nothing: the drive is as healthy as it says.
+    let v = with_check(&p, &saved, Brief { day: "3 January 2027".into(), clean: true, can: true, ..Default::default() });
+    assert_eq!((v[0].verdict, v[0].files[0].line.as_str()), (Verdict::Healthy, ""));
+}
+
+#[test]
+fn the_note_says_what_the_last_check_found_and_the_command_goes_where_there_is_a_button() {
+    let (d, p) = tree();
+    btrfs(d.path(), UUID, &["dm-0"], &[(1, stats(0, 0, 0, 168, 0))]);
+    put(d.path(), "mountinfo", "36 1 0:30 /@ / rw - btrfs /dev/mapper/example-root rw\n");
+    let saved = BTreeMap::new();
+    let f = |check: Brief| with_check(&p, &saved, check).remove(0).files.remove(0);
+    let none = f(Brief::default());
+    assert!(none.command.is_some() && none.note.ends_with("A check of the whole drive tells whether there are still damaged files."), "{}", none.note);
+    let bad = f(Brief { day: "24 December 2026".into(), places: 1, more: true, can: true, ..Default::default() });
+    assert_eq!(bad.command, None);
+    assert_eq!(bad.note, "The count never goes down by itself, so this can be from long ago. The check on 24 December 2026 found damage in at least 1 place.");
+    assert_eq!(f(Brief { day: "3 January 2027".into(), clean: true, ..Default::default() }).note, "The count never goes down by itself, so this can be from long ago. The check on 3 January 2027 found nothing damaged.");
+}

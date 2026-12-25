@@ -575,6 +575,8 @@ fn r2_minor_4_copying_back_again_never_replaces_a_file_changed_on_the_new_drive(
     write(&src.path().join("a.txt"), "from the copy");
     write(&src.path().join("b.txt"), "from the copy too");
     write(&dst.path().join("a.txt"), "edited by the owner afterwards");
+    // "Afterwards" in so many words: two files written in the same instant can carry the same date.
+    std::fs::File::options().write(true).open(dst.path().join("a.txt")).unwrap().set_modified(std::time::SystemTime::now() + Duration::from_secs(2)).unwrap();
     let t = std::fs::metadata(src.path().join("b.txt")).unwrap().modified().unwrap();
     write(&dst.path().join("b.txt"), "a flipped copy");
     std::fs::File::options().write(true).open(dst.path().join("b.txt")).unwrap().set_modified(t).unwrap();

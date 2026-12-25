@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { stepParts, opinionLabel, rememberedNote, outcomeText, canSend, STATES, STEPS_NOTE, restLine, otherLabel, sureText, joinedText, CONSENT, waitText, SETTINGS_ON, PHASES, runSend } from '../js/lib/askmodel.js';
+import { stepParts, opinionLabel, rememberedNote, outcomeText, canSend, STATES, STEPS_NOTE, restLine, otherLabel, sureText, joinedText, CONSENT, waitText, SETTINGS_ON, PHASES, runSend, shortNames, newOwnLines, testedNote } from '../js/lib/askmodel.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const askJs = readFileSync(join(root, 'js/pages/logs-ask.js'), 'utf8');
@@ -41,7 +41,7 @@ test('the opinion label and the remembered note give the date', () => {
 });
 
 test('every outcome has a plain sentence, and only the backend\'s fixed sentence or the fallback is shown', () => {
-  for (const s of ['answered', 'unreadable', 'missing', 'not_signed_in', 'offline', 'timed_out', 'cancelled', 'unsafe', 'not_sent', 'failed']) {
+  for (const s of ['answered', 'unreadable', 'missing', 'not_signed_in', 'offline', 'timed_out', 'cancelled', 'unsafe', 'not_sent', 'new_own', 'failed']) {
     assert.ok(STATES.includes(s), s);
     const t = outcomeText(s, null);
     assert.ok(t.length > 5 && t.endsWith('.'), `${s}: ${t}`);
@@ -194,12 +194,12 @@ test('the mock follows the shipped build-time switch', () => {
   assert.equal(def, on === 'true' ? 'on' : 'off');
   // The mock's unsafe sentence is the window's.
   assert.ok(mockJs.includes(outcomeText('unsafe')));
-  assert.ok(mockJs.includes('This version of Claude Code starts with something extra attached, so Lunaris did not send anything.'));
+  assert.ok(mockJs.includes(outcomeText('new_own')));
 });
 
 test('the window and the backend say the same unsafe sentences', () => {
   assert.ok(runRs.includes(outcomeText('unsafe')), 'message_for("unsafe")');
-  assert.ok(runRs.includes('This version of Claude Code starts with something extra attached, so Lunaris did not send anything.'));
+  assert.ok(runRs.includes(outcomeText('new_own')), 'NEW_OWN');
 });
 
 const modRs = readFileSync(join(root, '../src-tauri/src/ask/mod.rs'), 'utf8');
@@ -245,7 +245,7 @@ test('a stop while the phase listener is being set up means ask_send is never ca
 
 test('the page sends only through runSend, and Stop and close are remembered before the send starts', () => {
   assert.equal(askJs.split("call('ask_send'").length - 1, 1);
-  assert.match(askJs, /send: \(\) => call\('ask_send', \{ token, version \}\),/);
+  assert.match(askJs, /send: \(\) => call\('ask_send', \{ token, version, allow \}\),/);
   assert.match(askJs, /stopped: \(\) => st\.gone \|\| st\.stopAsked,/);
   assert.match(askJs, /function stopWaiting\(st\) \{\n[^\n]*\n\s+st\.stopAsked = true;/);
   assert.match(askJs, /function closed\(st\) \{\n\s+st\.gone = true;\n\s+st\.stopAsked = true;/);
@@ -262,4 +262,60 @@ test('only refusals from before anything ran are titled "Nothing was sent"', () 
   for (const t of items) assert.ok(modRs.includes(`"${t}"`), `not a backend refusal: ${t}`);
   assert.ok(!items.includes(outcomeText('failed')), 'a stopped background task is not a refusal');
   assert.match(askJs, /Lunaris cannot tell whether your text was sent\. Nothing was kept\./);
+});
+
+test('new add-ons are named, counted and asked about in plain words', () => {
+  const t = (addons) => ({ claude: '2.1.355', own: { addons } });
+  assert.deepEqual(newOwnLines(t(['cc-plugin-btw', 'cc-plugin-buddy'])), [
+    'Claude Code 2.1.355 now starts with 2 more add-ons of its own: btw, buddy. Your text was not sent.',
+    'Lunaris cannot see what they do. Allow them?',
+  ]);
+  assert.deepEqual(newOwnLines(t(['cc-plugin-btw'])), [
+    'Claude Code 2.1.355 now starts with 1 more add-on of its own: btw. Your text was not sent.',
+    'Lunaris cannot see what it does. Allow it?',
+  ]);
+});
+
+test('no helper is offered anywhere: the backend refuses one it does not know', () => {
+  const askModelJs = readFileSync(new URL('../js/lib/askmodel.js', import.meta.url), 'utf8');
+  const askMock = mockJs.slice(mockJs.indexOf('const mockAskMode'), mockJs.indexOf('handlers.ask_forget_all'));
+  assert.ok(askMock.length > 1000);
+  for (const [name, js] of [['askmodel.js', askModelJs], ['logs-ask.js', askJs], ['the mock', askMock]]) assert.doesNotMatch(js, /helper/i, name);
+  assert.doesNotMatch(settingsJs, /helpers|\(helper\)/);
+});
+
+test('a short name is used only while it tells the names apart', () => {
+  assert.deepEqual(shortNames(['cc-plugin-btw', 'example']), ['btw', 'example']);
+  // Two that would read the same are given in full; the others stay short.
+  assert.deepEqual(shortNames(['cc-plugin-btw', 'btw']), ['cc-plugin-btw', 'btw']);
+  assert.deepEqual(shortNames(['cc-plugin-buddy', 'btw', 'cc-plugin-btw']), ['buddy', 'btw', 'cc-plugin-btw']);
+  assert.deepEqual(shortNames(['cc-plugin-']), ['cc-plugin-']);
+  assert.deepEqual(shortNames(undefined), []);
+});
+
+test('an answer from an earlier test says so, with the day', () => {
+  const at = new Date(2026, 11, 24, 9, 0, 0).getTime() / 1000;
+  assert.equal(testedNote({ atS: at, earlier: false }, at), '');
+  assert.equal(testedNote({ atS: at, earlier: true }, at + 60), 'Lunaris tested this today and did not test again now.');
+  assert.equal(testedNote({ atS: at, earlier: true }, at + 86400), 'Lunaris tested this on 24 Dec and did not test again now.');
+  assert.equal(testedNote(null, at), '');
+});
+
+test('"Allow and send" goes through the one Send, with the names the backend gave, and "Not now" has the focus', () => {
+  assert.match(askJs, /button\('Allow and send', 'btn', \(\) => sendIt\(st, tested\.own\)\)/);
+  assert.equal(askJs.split("call('ask_send'").length - 1, 1);
+  assert.match(askJs, /const no = button\('Not now', 'btn', \(\) => st\.dlg\.close\(\)\);[\s\S]*?no\.focus\(\);/);
+  // Closing the dialog, or a question that comes back after it was closed, drops the text the backend holds.
+  assert.match(askJs, /function askToAllow\(st, tested\) \{\n[^\n]*\n\s+st\.tokens\.add\(st\.token\);/);
+  assert.match(askJs, /if \(out\?\.state === 'new_own'\) call\('ask_close', \{ token \}\)/);
+  // Where the text goes stays in view, and the text itself can be read again.
+  assert.match(askJs, /The text that would be sent \(the same as before\)'\), st\.pre\);/);
+  // "Try again" never sends: it forgets the test and shows a fresh preview.
+  assert.match(askJs, /async function previewAndTest\(st\) \{\n\s+await call\('ask_test_again'\);\n\s+return call\('ask_preview'/);
+});
+
+test('Settings lists what was allowed, by its short name, and takes back the exact one', () => {
+  assert.match(settingsJs, /const names = askKept\.allowed\?\.addons \?\? \[\];/);
+  assert.match(settingsJs, /button\('Stop allowing', 'btn set-small'/);
+  assert.match(settingsJs, /call\('ask_stop_allowing', \{ name: names\[i\] \}\)/);
 });

@@ -3,6 +3,7 @@
 import { levelFor } from './motion.js';
 import { percent, temp } from './format.js';
 import { usedPct } from './space.js';
+import { rimOf } from './heatlevels.js';
 
 const RANK = { calm: 0, warn: 1, alarm: 2 };
 export const worst = (levels) => levels.reduce((a, b) => (RANK[b] > RANK[a] ? b : a), 'calm');
@@ -18,20 +19,15 @@ export function miniDials(s, limits = {}) {
   const memPct = pct(s.mem?.used_kb, s.mem?.total_kb);
   const drivePct = d ? usedPct(d) : null;
   return [
-    { id: 'cpu', name: 'Processor', color: 'var(--c1)', value: s.cpu?.load_pct ?? 0, label: percent(s.cpu?.load_pct), level: levelFor(s.cpu?.temp_c, limits.cpu_temp) },
-    { id: 'gpu', name: 'Graphics', color: 'var(--c2)', value: g?.load_pct ?? 0, label: g ? percent(g.load_pct) : '—', level: levelFor(g?.temp_c, limits.gpu_temp) },
+    { id: 'cpu', name: 'Processor', color: 'var(--c1)', value: s.cpu?.load_pct ?? 0, label: percent(s.cpu?.load_pct), level: rimOf(limits.heat?.cpu) },
+    { id: 'gpu', name: 'Graphics', color: 'var(--c2)', value: g?.load_pct ?? 0, label: g?.asleep ? 'Asleep' : percent(g?.load_pct), level: rimOf(limits.heat?.gpu) },
     { id: 'mem', name: 'Memory', color: 'var(--c3)', value: memPct ?? 0, label: percent(memPct), level: levelFor(memPct, limits.memory) },
     { id: 'drive', name: 'Drive', color: 'var(--c4)', value: drivePct ?? 0, label: d ? percent(drivePct) : '—', level: levelFor(drivePct, limits.disk) },
   ];
 }
 
-/** The worst state over everything that has an alert limit, drive heat included. */
-export function worstState(s, limits = {}) {
-  const levels = miniDials(s, limits).map((x) => x.level);
-  const hottestDrive = Math.max(...(s.drives ?? []).map((d) => d.temp_c).filter((t) => Number.isFinite(t)), -Infinity);
-  if (Number.isFinite(hottestDrive)) levels.push(levelFor(hottestDrive, limits.drive_temp));
-  return worst(levels);
-}
+/** The worst state over everything that has an alert limit, the heat of every part included. */
+export const worstState = (s, limits = {}) => worst([...miniDials(s, limits).map((x) => x.level), rimOf(limits.heat?.worst)]);
 
 // ---- the moon view (Version 6): one moon instead of four dials ----
 

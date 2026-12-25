@@ -8,11 +8,11 @@ The pictures on this page show the built-in demo data, not a real computer.
 
 ## At a glance
 
-**Is this error a problem?** The Logs page sorts every warning and error into Needs attention, Worth a look, Harmless and Not sure, and explains the ones it knows: what it means, what it can affect, and what to do. For the rest you can ask Claude, if you want to and only after seeing the exact text that would be sent.
+**Is this error a problem?** The Problems page sorts every warning and error from the system's log into Needs attention, Worth a look, Harmless and Not sure, and explains the ones it knows: what it means, what it can affect, and what to do. For the rest you can ask Claude, if you want to and only after seeing the exact text that would be sent.
 
-![The Logs page with messages sorted into Worth a look, Harmless and Not sure](docs/screenshots/logs.png)
+![The Problems page with log messages sorted into Worth a look, Harmless and Not sure](docs/screenshots/logs.png)
 
-**How are my drives?** Health in plain words (healthy, keep an eye on it, needs attention, replace soon), with wear, temperature, hours of use and the drive's own self-test. It also tells you when a drive's file system has counted damaged data, which a "healthy" drive can hide.
+**How are my drives?** Health in plain words (healthy, keep an eye on it, needs attention, replace soon), with wear, temperature, hours of use and the drive's own self-test. It also tells you when a drive's file system has counted damaged data, which a "healthy" drive can hide. On a Btrfs drive you can check every file, see which ones are damaged and how to get good copies back.
 
 ![The Drives page with one card per drive](docs/screenshots/drives.png)
 
@@ -20,30 +20,34 @@ The pictures on this page show the built-in demo data, not a real computer.
 
 ![The Storage page with drive bars and a folder map](docs/screenshots/storage.png)
 
-**What can I safely clear?** Old package versions, build leftovers, thumbnails, old logs, the trash and game leftovers, each with its size and a "Show what would go" list. Nothing happens until you tick and confirm. Folders that hold AI models are never offered.
+**What can I safely clear?** Old package versions, build leftovers, thumbnails, old logs, the trash, unused Flatpak parts and game leftovers, each with its size and a "Show what would go" list. Nothing happens until you tick and confirm. Folders that hold AI models are never offered.
 
 ![The Clean up page with ticked items and their sizes](docs/screenshots/cleanup.png)
+
+**What should I look at first?** Short suggestions drawn from all the pages: a drive that is filling up, a part that runs warmer than before, a restart that finishes an update, a service that failed. Each has a button to the page that can act, and nothing happens by itself.
+
+![The Problems page with suggestions, each with buttons to act or to put it away](docs/screenshots/problems.png)
 
 **What is using the PC right now?** Programs with their processor, memory, graphics memory and disk use, and a button to close the ones that are yours to close.
 
 ![The Busy now page listing programs by how busy they are](docs/screenshots/busy.png)
 
-There is more: a week of history, the battery level of your wireless devices, network use per program, game sessions with temperatures and frame rates, a "what changed?" timeline, snapshots, installed apps, start-up entries, advice drawn from all of it, and a small always-on-top mini mode.
+There is more: a week of history, a "what changed" timeline, every message Lunaris sent, quiet hours, the battery level of your laptop and wireless devices, network use per program, game sessions with temperatures and frame rates, snapshots, installed apps, settings files left by updates, waiting firmware updates, start-up entries, a guide for moving a drive to a Linux format, and a small always-on-top mini mode.
 
 Every page and tool is described in [docs/features.md](docs/features.md).
 
 ## Requirements
 
 - **An Arch-based Linux system** (Arch, CachyOS, EndeavourOS and the like). Apps, updates and package clean-up speak to `pacman`; the rest works on any Linux desktop, but nothing else has been tried.
-- **A system tray** in your desktop or bar (the standard "status notifier" kind).
+- **A system tray** in your desktop or bar (the standard "status notifier" kind) is best. Without one Lunaris still works: closing the window asks once whether to keep running or quit.
 - **Fonts, for the look in the pictures:** Cormorant Garamond and Manrope installed on your system. Without them Lunaris falls back to your system's fonts and works the same.
-- **To build it:** the Rust toolchain plus WebKitGTK 4.1 and GTK 3. On Arch: `rust`, `webkit2gtk-4.1`, `gtk3` and `base-devel`.
+- **To build it:** Rust 1.95 or newer plus WebKitGTK 4.1 and GTK 3. On Arch: `rust`, `webkit2gtk-4.1`, `gtk3` and `base-devel`.
 
 Lunaris has been developed and used on one Arch-based desktop with Hyprland. Expect rough edges elsewhere, and please open an issue when you find one.
 
 ### Optional tools
 
-Lunaris works without any of these, and says so on the page that needs one: `pacman-contrib` (`checkupdates`, for update checks), `ss` from iproute2 (Network), udisks2 (drive health, self-tests, mount and unmount), `hyprctl` (game sessions; it stays off without Hyprland) and MangoHud (the in-game overlay and frame-rate history; Lunaris only writes its per-game settings file and reads its finished logs, it never starts MangoHud), UPower (the batteries of Bluetooth headsets, speakers and phones) and HeadsetControl (the battery of many wireless headsets that use their own USB dongle; Lunaris only asks how full it is). Two fonts give it its look and are not bundled: **Cormorant Garamond** (headings) and **Manrope** (everything else). Without them a fallback font is used; `packaging/install.sh` prints a note when either is missing.
+Lunaris works without any of these, and says so on the page that needs one: `pacman-contrib` (`checkupdates`, for update checks), `ss` from iproute2 (Network), udisks2 (drive health, self-tests, mount and unmount), btrfs-progs (starting and stopping a check of the files on a Btrfs drive; the results are read from the system's log), `hyprctl` (game sessions; it stays off without Hyprland) and MangoHud (the in-game overlay and frame-rate history; Lunaris only writes its per-game settings file and reads its finished logs, it never starts MangoHud), UPower (the batteries of Bluetooth headsets, speakers and phones) and HeadsetControl (the battery of many wireless headsets that use their own USB dongle; Lunaris only asks how full it is), and gvfs or trash-cli (either one empties the trash). Two fonts give it its look and are not bundled: **Cormorant Garamond** (headings) and **Manrope** (everything else). Without them a fallback font is used; `packaging/install.sh` prints a note when either is missing.
 
 ## Install
 
@@ -51,7 +55,7 @@ Lunaris works without any of these, and says so on the page that needs one: `pac
     cd Lunaris
     packaging/install.sh
 
-This builds Lunaris and installs it for you only (nothing needs administrator rights). It adds the program, alert sounds, icons and a launcher entry. On a first install it also makes Lunaris start hidden in the tray when you log in; you can turn that off in Settings ("Start with the PC"), and a later re-install will respect your choice.
+This first names anything the build still needs, then builds Lunaris and installs it for you only (nothing needs administrator rights). It adds the program, alert sounds, icons and a launcher entry. On a first install it also makes Lunaris start hidden in the tray when you log in; you can turn that off in Settings ("Start with the PC"), and a later re-install will respect your choice.
 
 To remove it again, run `packaging/uninstall.sh`: it lists exactly which files it will remove and asks first. Your settings and history are kept. The full list of installed files is in [docs/install.md](docs/install.md).
 

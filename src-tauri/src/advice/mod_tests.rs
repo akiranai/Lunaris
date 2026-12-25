@@ -11,7 +11,7 @@ fn look(id: &str, text: &str, page: &str) -> Look {
 }
 
 fn nothing(cfg: &Config) -> Sources<'_> {
-    Sources { sample: None, config: cfg, verdicts: vec![], apps: None, app_seen: Default::default(), history: None, snapshots: None, seen: None, cleanable: None, autostart_on: false, exe: None, home: "/home/me".into(), format: None, start_line: None, pressure_days: 0, swap_top: vec![], fans: None, board_driver: false, alert_alarm: false, looks: vec![], updates: None, after: None, game: None }
+    Sources { sample: None, config: cfg, verdicts: vec![], apps: None, app_seen: Default::default(), history: None, snapshots: None, seen: None, cleanable: None, autostart_on: false, exe: None, home: "/home/me".into(), format: None, start_line: None, pressure_days: 0, swap_top: vec![], fans: None, alert_alarm: false, looks: vec![], updates: None, after: None, game: None }
 }
 
 fn full_drive(mount: &str, used: u64) -> crate::sample::disks::Drive {
@@ -79,7 +79,7 @@ fn safety_cards_come_back_a_day_later_and_at_once_when_they_get_worse() {
 
 #[test]
 fn older_looks_become_cards_and_do_not_repeat_what_a_visible_rule_already_says() {
-    let looks = [look("alert:DiskFull:/", "Main drive is 91% full", "overview"), look("alert:DiskFull:/mnt/other", "Drive 'other' is 92% full", "overview"), look("drive:abc", "Example Disk: Replace", "drives"), look("drive:zzz", "Other Disk: Watch", "drives"), look("crash:1", "example crashed", "logs"), look("leftovers", "About 1.4 GB of leftovers", "cleanup"), look("odd:1", "Something else", "overview")];
+    let looks = [look("alert:DiskFull:/", "Main drive is 91% full", "overview"), look("alert:DiskFull:/mnt/other", "Drive 'other' is 92% full", "overview"), look("drive:abc", "Example Disk: Replace", "drives"), look("drive:zzz", "Other Disk: Watch", "drives"), look("crash:1", "example crashed", "problems"), look("leftovers", "About 1.4 GB of leftovers", "cleanup"), look("odd:1", "Something else", "overview")];
     let none = cards(&Facts { looks: &looks, ..Default::default() }, &Hidden::default(), NOW);
     assert_eq!(kinds(&none), vec!["look_alert", "look_alert", "look_drive", "look_drive", "look_crash", "look_leftovers", "look_other"]);
     // A rule that names a drive and a verdict that names a drive drop just those items' lines.
@@ -129,7 +129,7 @@ fn what_the_pages_saw_is_remembered_combined_and_goes_stale_after_an_hour() {
         failed_unread: vec![], past_cut: false,
         groups: vec![],
         ignored: 0,
-        truncated: false,
+        truncated: false, since_us: None, left_out: None,
         readable: true,
         note: None,
     };
@@ -230,21 +230,6 @@ fn history_facts_are_worked_out_once_per_five_minutes() {
 }
 
 #[test]
-fn the_boards_driver_must_exist_and_not_be_loaded() {
-    let root = tempfile::tempdir().unwrap();
-    let r = root.path();
-    assert!(!board_driver_available(r), "nothing to read: no help");
-    std::fs::create_dir_all(r.join("proc/sys/kernel")).unwrap();
-    std::fs::write(r.join("proc/sys/kernel/osrelease"), "6.1.0-example\n").unwrap();
-    std::fs::create_dir_all(r.join("usr/lib/modules/6.1.0-example/kernel/drivers/hwmon")).unwrap();
-    assert!(!board_driver_available(r));
-    std::fs::write(r.join("usr/lib/modules/6.1.0-example/kernel/drivers/hwmon/nct6775.ko.zst"), b"").unwrap();
-    assert!(board_driver_available(r));
-    std::fs::create_dir_all(r.join("sys/module/nct6775")).unwrap();
-    assert!(!board_driver_available(r), "already loaded: unlocking cannot add anything");
-}
-
-#[test]
 fn the_hidden_list_has_labels_and_skips_expired_and_unknown() {
     let h = Hidden { until: [("cleanable".to_string(), NOW + 10), ("slow_start".to_string(), NOW - 1), ("alien".to_string(), i64::MAX)].into(), level: Default::default() };
     let v = hidden_list(&h, NOW);
@@ -312,7 +297,7 @@ fn the_report_only_gets_what_the_pages_left_this_session_and_not_stale_notes() {
         failed_unread: vec![], past_cut: false,
         groups: vec![],
         ignored: 0,
-        truncated: false,
+        truncated: false, since_us: None, left_out: None,
         readable: true,
         note: None,
     };
@@ -351,7 +336,7 @@ fn the_start_line_card_shows_the_line_for_the_config_format_and_goes_when_found(
     let c = card(miss.clone(), Some(AutoFormat::Lua));
     assert_eq!(kinds(&c), vec!["start_line"]);
     assert_eq!(c[0].copy.as_deref(), Some(r#"hl.exec_cmd("~/.local/bin/lunaris --hidden")"#));
-    assert_eq!(c[0].page_arg.as_deref(), Some("start"));
+    assert_eq!(c[0].page_arg.as_deref(), Some("at=start"));
     assert_eq!(card(miss.clone(), None)[0].copy, None, "no format known: the sentence only");
     assert!(card(hit, Some(AutoFormat::Lua)).is_empty(), "found: the card is gone");
     // Not looked yet: silent.
@@ -378,4 +363,14 @@ fn the_pressure_card_needs_three_days_and_names_the_programs() {
     assert!(c[0].text.contains("3 of the last 7 days") && c[0].text.contains("Game, Firefox"));
     assert_eq!(c[0].page_arg.as_deref(), Some("metric=mem_full"));
     assert!(!card(5, &[])[0].text.contains("holding"), "no programs known: the sentence is left out");
+}
+
+#[test]
+fn a_low_laptop_battery_does_not_pass_by_itself() {
+    let looks = [look("alert:LaptopBattery:Laptop battery", "The laptop battery is at 12%", "overview")];
+    let c = cards(&Facts { looks: &looks, ..Default::default() }, &Hidden::default(), NOW);
+    assert_eq!((c[0].kind, c[0].why.as_str()), ("look_alert", "The computer switches off when it is empty. Plug in the charger."));
+    let looks = [look("alert:LaptopBattery:Laptop battery on the charger", "The laptop battery is at 12%", "overview")];
+    let c = cards(&Facts { looks: &looks, ..Default::default() }, &Hidden::default(), NOW);
+    assert_eq!(c[0].why, "The computer switches off when it is empty. It is plugged in but not charging. The charger may be too weak.");
 }

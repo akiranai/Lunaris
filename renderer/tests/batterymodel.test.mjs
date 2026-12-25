@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { batteryName, batteryState, chargeLines, chartModel, DAY, deviceLine, isLow, levelText, noChartText, perChargeText, pickDevice, projectionText, sortBatteries, tileModel } from '../js/lib/batterymodel.js';
+import { batteriesTitle, batteryState, chargeLines, chartModel, DAY, deviceLine, isLow, levelText, limitText, noChartText, ownNote, perChargeText, pickDevice, projectionText, sortBatteries, tileModel, aboutTime, wearText } from '../js/lib/batterymodel.js';
 
 const NOW = 1_800_000_000;
 const row = (o = {}) => ({ key: 'k', label: 'Example Mouse', present: true, level: 67, charging: false, last_seen: NOW, ...o });
@@ -58,7 +58,8 @@ test('the chart breaks the line where readings are missing for over a day, and m
 // ---- the list of devices: the same helpers for the Overview, History, the dialog and Drives ----
 
 const bat = (label, percent, o = {}) => ({ kind: 'other', label, model: null, percent, level_word: null, status: 'Discharging', is_peripheral: true, ...o });
-const own = (label, percent, o = {}) => bat(label, percent, { kind: 'computer', is_peripheral: false, ...o });
+const OWN = { secs_left: 7800, plugged_in: false, health_pct: 81, limit_pct: null, level_all: 81, count: 1 };
+const own = (label, percent, o = {}, more = {}) => bat(label, percent, { kind: 'computer', is_peripheral: false, own: { ...OWN, ...more }, ...o });
 
 test('a level reads the same from a reading and from the log list; a word stands in for a missing percentage', () => {
   assert.equal(levelText(bat('Mouse', 67)), '67%');
@@ -76,23 +77,51 @@ test('low is under 20 % or the words Low and Critical, never an unknown level', 
   assert.equal(isLow(row({ level: 5 })), true);
 });
 
-test("the computer's own battery is named as such", () => {
-  assert.equal(batteryName(own('Battery', 50)), 'This computer');
-  assert.equal(batteryName(own('Battery #2', 50)), 'This computer (Battery #2)');
-  assert.equal(batteryName(bat('Example Buds', 50)), 'Example Buds');
+test('what a laptop battery does, in words, and nothing where it is not known', () => {
+  const note = (status, more = {}) => ownNote(own('Laptop battery', 60, { status }, { secs_left: null, ...more }));
+  assert.equal(note('Discharging', { secs_left: 7800 }), 'about 2 h 10 min left');
+  assert.equal(note('Discharging', { secs_left: 7800, count: 2 }), 'both last about 2 h 10 min');
+  assert.equal(note('Discharging'), 'on battery');
+  assert.equal(note('Discharging', { plugged_in: true, secs_left: 7800 }), 'plugged in, but running down');
+  // Held at its limit some batteries say "Discharging" while nothing flows: then there is no time to tell.
+  assert.equal(note('Discharging', { plugged_in: true, limit_pct: 80 }), 'plugged in, stops at 80%');
+  assert.equal(note('Discharging', { plugged_in: true }), 'plugged in, not charging');
+  assert.equal(note('Charging', { plugged_in: true }), 'charging');
+  assert.equal(note('Charging', { plugged_in: true, limit_pct: 80 }), 'charging up to 80%');
+  assert.equal(note('Not charging', { plugged_in: true, limit_pct: 80 }), 'plugged in, stops at 80%');
+  assert.equal(note('Not charging', { plugged_in: true }), 'plugged in, not charging');
+  assert.equal(note('Full', { plugged_in: true }), 'full, plugged in');
+  assert.equal(note('Unknown'), '');
+  assert.equal(ownNote(bat('Mouse', 60)), '');
+});
+
+test('the time left is a round figure, the same steps as in the warning', () => {
+  assert.deepEqual([60, 7 * 60, 8 * 60, 23 * 60, 57 * 60, 58 * 60, 77 * 60, 170 * 60].map(aboutTime), ['a few minutes', 'a few minutes', 'about 10 min', 'about 25 min', 'about 55 min', 'about 1 h', 'about 1 h 20 min', 'about 2 h 50 min']);
+});
+
+test('wear and a charge limit are told only when they are known', () => {
+  assert.equal(wearText(OWN), 'It holds 81% of what it did when new.');
+  assert.equal(wearText({ ...OWN, health_pct: 100 }), 'It holds as much as it did when new.');
+  assert.deepEqual([wearText({ ...OWN, health_pct: null }), wearText(null), limitText(OWN), limitText(undefined)], ['', '', '', '']);
+  assert.equal(limitText({ ...OWN, limit_pct: 80 }), 'A charge limit is set, so charging stops at 80%. That is not a fault.');
 });
 
 test('the computer first, then the lowest, then those with only a word, then the silent, then the gone', () => {
+  assert.deepEqual(sortBatteries([own('Laptop battery 2', 5), bat('Mouse', 1), own('Laptop battery 1', 80)]).map((b) => b.label), ['Laptop battery 1', 'Laptop battery 2', 'Mouse']);
   const list = [bat('Pad', null, { level_word: 'Normal' }), bat('Mouse', 67), bat('Quiet', null), row({ label: 'Gone', level: 3, present: false }), bat('Buds', 74), bat('Pen', null, { level_word: 'Critical' }), own('Battery', 91), bat('Headset', 18), bat('Also 67', 67)];
   assert.deepEqual(sortBatteries(list).map((b) => b.label), ['Battery', 'Headset', 'Also 67', 'Mouse', 'Buds', 'Pen', 'Pad', 'Quiet', 'Gone']);
   assert.equal(list[0].label, 'Pad', 'the list given is left as it was');
 });
 
 test("the tile keeps the computer's own battery, shows what needs attention and counts the rest", () => {
-  const m = tileModel([bat('Buds', 74, { status: 'Charging' }), bat('Pad', null, { level_word: 'Normal' }), bat('Headset', 18), bat('Mouse', 67), own('Battery', 91)]);
-  assert.deepEqual(m.lines.map((l) => [l.name, l.text, l.low]), [['This computer', '91%', false], ['Headset', '18%', true], ['Mouse', '67%', false]]);
-  assert.deepEqual([m.cap, m.last], ['Device batteries', { name: '', text: 'and 2 more' }]);
-  assert.equal(tileModel([own('Battery', 91), bat('Mouse', 5)]).lines.length, 2);
+  const m = tileModel([bat('Buds', 74, { status: 'Charging' }), bat('Pad', null, { level_word: 'Normal' }), bat('Headset', 18), bat('Mouse', 67), own('Laptop battery', 91)]);
+  assert.deepEqual(m.lines.map((l) => [l.name, l.text, l.low, l.note]), [['Laptop battery', '91%', false, false], ['about 2 h 10 min left', '', false, true], ['Headset', '18%', true, false]]);
+  assert.deepEqual([m.cap, m.last], ['Batteries', { name: '', text: 'and 3 more' }]);
+  assert.equal(tileModel([own('Laptop battery', 91, { status: 'Unknown' }, { secs_left: null }), bat('Mouse', 5)]).lines.length, 2, 'nothing known, no line');
+  // Two of them, the first resting: both are shown, with the time of both together.
+  const two = tileModel([own('Laptop battery 1', 80, { status: 'Not charging' }, { count: 2 }), own('Laptop battery 2', 50, {}, { count: 2 }), bat('Mouse', 67)]);
+  assert.deepEqual(two.lines.map((l) => l.name), ['Laptop battery 1', 'Laptop battery 2', 'both last about 2 h 10 min']);
+  assert.equal(two.last.text, 'and 1 more');
   assert.equal(tileModel([]).lines.length, 0);
   assert.equal(tileModel(undefined).lines.length, 0);
 });
@@ -101,7 +130,9 @@ test('the tile with one device: the short name, and a bar only for a real percen
   const one = (b) => { const m = tileModel([b]); return [m.cap, m.lines[0].name, m.lines[0].title, m.lines[0].text, m.lines[0].percent, m.last]; };
   assert.deepEqual(one(bat('Logitech MX Master 3S', 67, { model: 'MX Master 3S' })), ['Device battery', 'MX Master 3S', 'Logitech MX Master 3S', '67%', 67, null]);
   assert.deepEqual(one(bat('Pad', null, { level_word: 'Low' })), ['Device battery', 'Pad', 'Pad', 'Low', null, null]);
-  assert.deepEqual(one(own('DELL X', 40, { model: 'X' })), ['Battery', 'This computer (DELL X)', 'This computer (DELL X)', '40%', 40, null]);
+  assert.deepEqual(one(own('Laptop battery', 40, { model: 'X' })), ['Battery', 'Laptop battery', 'Laptop battery', '40%', 40, { name: 'about 2 h 10 min left', text: '' }]);
+  assert.equal(batteriesTitle([bat('Mouse', 5)]), 'Device batteries');
+  assert.equal(deviceLine({ ...own('Laptop battery', null, { level: 40, present: true }) }), 'Laptop battery: 40% · about 2 h 10 min left');
 });
 
 test('the last line of the tile: devices that do not say their level, never a fifth line', () => {
@@ -131,8 +162,8 @@ test('a device without a chart says why, in one sentence', () => {
   const why = (o) => noChartText({ ...row({ chart: false, kind: 'gamepad', level_word: null }), ...o });
   assert.equal(noChartText(row({ chart: true })), null);
   assert.equal(why({ level: null, level_word: 'Normal' }), 'It only gives a rough word instead of a percentage, so there is no chart.');
-  assert.match(why({ kind: 'computer' }), /only for wireless devices/);
-  assert.match(why({ kind: 'ups' }), /only for wireless devices/);
+  assert.equal(why({ kind: 'computer' }), 'There are no readings to draw yet.');
+  assert.match(why({ kind: 'ups' }), /no charge history of an emergency power supply/);
   assert.match(why({ level: null }), /no readings to draw yet/);
 });
 
@@ -148,6 +179,8 @@ test('battery state: unknown shows no charging words at all', () => {
   assert.equal(batteryState('Charging'), 'Charging');
   assert.equal(batteryState('Full'), 'Full');
   assert.equal(batteryState('Discharging'), 'Not charging');
+  assert.deepEqual(['Charging', 'Discharging', 'Unknown'].map((s) => batteryState(s, OWN)), ['Charging', 'On battery', '']);
+  assert.equal(batteryState('Not charging', { ...OWN, plugged_in: true }), 'Plugged in', 'held at its limit is no fault');
   assert.equal(batteryState('Not charging'), 'Not charging');
   assert.equal(batteryState('Unknown'), '');
   assert.equal(batteryState(undefined), '');

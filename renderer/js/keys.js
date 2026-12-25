@@ -5,11 +5,13 @@
 // same functions those buttons call (so whatever asks first still asks). Every name goes in with textContent only.
 import { keyAction, moveSel } from './lib/shortcuts.js';
 import { jumpItems, jumpMatch } from './lib/jumpmodel.js';
-import { SETTINGS_SECTIONS } from './lib/settings-sections.js';
+import { sectionsHere } from './lib/settings-sections.js';
 import { knownApps, knownGames } from './lib/appnames.js';
 import { noticeBanner } from './lib/trouble.js';
 import { call } from './api.js';
-import { PAGES, NUMBERED_PAGES, pageFromHash } from './lib/route.js';
+import { PAGES, NUMBERED_PAGES, goTo, pageFromHash } from './lib/route.js';
+import { askQuit } from './lib/quit.js';
+import { mutedNotice } from './lib/quitmodel.js';
 import { openReady } from './pages/overview-ready.js';
 
 
@@ -32,7 +34,7 @@ let open = null; // the quick jump or the list, while it is up
 
 function go(hash) {
   open?.close();
-  if (location.hash !== hash) location.hash = hash;
+  goTo(hash);
 }
 
 /**
@@ -74,13 +76,14 @@ function notice(text) {
 const RUN = {
   ready: () => { if (pageFromHash(location.hash) !== 'overview') location.hash = '#overview'; openReady(); },
   mini: () => call('toggle_mini').catch(() => {}),
-  report: () => onPage('#settings?at=report', 'settings', 'saveReport'),
+  report: () => onPage('#tools?at=report', 'tools', 'saveReport'),
   mount: () => go('#storage?at=mounts'),
   updates: () => onPage('#apps', 'apps', 'checkForUpdates'),
   mute: () => call('mute_alerts')
-    .then((until) => notice(`Alerts are muted until ${until}. The tray menu can turn them back on sooner.`))
+    .then(async (until) => notice(mutedNotice(until, await call('tray_there').catch(() => null))))
     .catch((e) => notice(`Alerts could not be muted: ${String(e?.message ?? e)}`)),
   rescan: () => onPage('#storage', 'storage', 'scanAgain'),
+  quit: () => askQuit(),
 };
 
 function runItem(it) {
@@ -89,9 +92,12 @@ function runItem(it) {
   RUN[it.action]?.();
 }
 
+let settingsInfo = null; // which parts Settings has on this PC, from the last time the box was open
+
 function openSearch() {
   if (open) open.close();
-  const items = jumpItems({ pages: sidebarPages(), sections: SETTINGS_SECTIONS, apps: knownApps(), games: knownGames() });
+  const all = () => jumpItems({ pages: sidebarPages(), sections: sectionsHere(settingsInfo), apps: knownApps(), games: knownGames() });
+  let items = all();
   const dlg = h('dialog', 'dialog search-dialog');
   dlg.setAttribute('aria-label', 'Quick jump');
   const input = h('input', 'search-input');
@@ -153,17 +159,25 @@ function openSearch() {
   document.body.append(dlg);
   open = dlg;
   draw();
+  call('get_settings_info').then((info) => {
+    const known = sectionsHere(settingsInfo).length;
+    settingsInfo = info;
+    if (open !== dlg || sectionsHere(info).length === known) return;
+    items = all();
+    draw();
+  }).catch(() => {});
   dlg.showModal();
   input.focus();
 }
 
 const HELP = [
-  [['Ctrl', '1'], ['Ctrl', '9'], 'Open Overview … Drives, in sidebar order'],
-  [['Ctrl', '0'], null, 'Open Clean up (the tenth page; Busy now, Snapshots, Apps and Startup have no number, Ctrl+K reaches them)'],
+  [['Ctrl', '1'], ['Ctrl', '9'], 'Open Overview … Snapshots, in sidebar order'],
+  [['Ctrl', '0'], null, 'Open Apps (the tenth page; Busy now, Startup and Extra tools have no number, Ctrl+K reaches them)'],
   [['Ctrl', ','], null, 'Open Settings'],
   [['Ctrl', 'K'], null, 'Quick jump: type a few letters to open any page or run an action'],
   [['Ctrl', 'M'], null, 'Open or close the small mini-mode window'],
   [['?'], null, 'Show this list'],
+  [['←'], ['→'], 'On a row of tabs: the tab before or after'],
   [['Esc'], null, 'Close a window, the quick jump or this list'],
 ];
 

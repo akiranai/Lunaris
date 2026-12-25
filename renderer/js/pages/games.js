@@ -10,7 +10,7 @@ import { constellation, starCard, cardPlacement, SKY_TITLE, SKY_HELP } from '../
 import { weekBars, weekTitle, sinceView, RELATED_HEAD, RELATED_LINE, NOTHING_BETWEEN } from '../lib/gamepage.js';
 import { confirm } from '../lib/dialog.js';
 import { copyField } from '../lib/copyfield.js';
-import { NO_GAMES, GAMES_NOTE, HOT_HELP, SLOW_HELP, OVERLAY_MODES, OVERLAY_INTRO, RECORD_LABEL, RECORD_HELP, gameRows, sessionRows, chartModel, fpsChartModel, seriesPath, shortDate, hotterText, slowerText, overlayModel, previewWords, findGame, openGameChange } from '../lib/gamesmodel.js';
+import { NO_GAMES, gamesNote, HOT_HELP, SLOW_HELP, OVERLAY_MODES, overlayIntro, RECORD_LABEL, RECORD_HELP, gameRows, sessionRows, chartModel, fpsChartModel, seriesPath, shortDate, hotterText, slowerText, overlayModel, previewWords, findGame, openGameChange } from '../lib/gamesmodel.js';
 
 const NS = 'http://www.w3.org/2000/svg';
 const REFRESH_MS = 5 * 60_000;
@@ -41,24 +41,27 @@ export async function mount(el) {
   const root = h('div', 'games');
   const head = h('div', 'games-head');
   head.append(h('h1', null, 'Games'));
-  const note = h('p', 'muted games-note', GAMES_NOTE);
+  const note = h('p', 'muted games-note', gamesNote());
   const body = h('div', 'games-body');
   root.append(head, note, body);
   el.append(root);
-  const me = (S = { alive: true, body, head, key: '', games: null, pick: pageArg().get('game'), sessions: new Map() });
+  const me = (S = { alive: true, body, head, note, canSee: null, key: '', games: null, pick: pageArg().get('game'), sessions: new Map() });
   me.timer = everyWhileShown(() => load(me), REFRESH_MS);
   await load(me);
 }
 
 async function load(me) {
   let list = null;
+  let canSee = null;
   try {
-    list = await call('games_list');
+    [list, canSee] = await Promise.all([call('games_list'), call('games_can_see').catch(() => null)]);
   } catch (e) {
     console.error(e);
   }
   if (S !== me) return;
-  const key = JSON.stringify(list);
+  me.canSee = canSee;
+  me.note.textContent = gamesNote(canSee);
+  const key = JSON.stringify([list, canSee]);
   if (key === me.key) return;
   me.key = key;
   const was = me.games;
@@ -81,9 +84,11 @@ function draw(me) {
     return drawGame(me, open);
   }
   me.body.replaceChildren();
+  me.obs?.disconnect();
   me.pick = null;
   me.ov = null;
   if (!me.games.length) {
+    if (me.canSee === false) return; // the line under the title says why
     const p = h('p', 'panel games-empty', NO_GAMES);
     me.body.append(p);
     return;
@@ -91,7 +96,7 @@ function draw(me) {
   const now = Math.floor(Date.now() / 1000);
   const rows = gameRows(me.games, now);
   const sky = drawSky(me);
-  if (sky) me.body.append(sky);
+  if (sky) me.body.append(sky.panel);
   const panel = h('section', 'panel games-panel');
   const head = h('div', 'games-row games-row-head');
   head.append(h('span', null, 'Game'), h('span', 'num', 'Played'), h('span', 'num', 'Sessions'), h('span', null, 'Last played'), h('span', null, 'Last 30 days'));
@@ -126,18 +131,40 @@ function draw(me) {
   }
   panel.append(head, list);
   me.body.append(panel);
+  if (sky) {
+    // Drawn at the width it has, and again when that width changes, so its stars and names keep their size.
+    // The heading is watched, not the drawing: it is as wide, and drawing never changes its height.
+    let drawnW = 0;
+    me.obs = new ResizeObserver(() => {
+      const w = sky.wrap.clientWidth;
+      if (!w || Math.abs(w - drawnW) < 8) return;
+      fillSky(me, sky.wrap, w, drawnW > 0);
+      drawnW = w;
+    });
+    me.obs.observe(sky.title);
+  }
 }
 
 // The constellation of the last 30 days: drawn once for each change of the list (the panel is not animated).
 // Names and keys are put in with textContent and attributes only, never as markup.
 function drawSky(me) {
-  const W = Math.max(480, Math.min(1400, Math.round(me.body.clientWidth - 36) || 900));
-  const H = 250;
-  const m = constellation(me.games, W, H);
-  if (m.hidden) return null;
+  if (constellation(me.games).hidden) return null;
   const panel = h('section', 'panel games-sky');
-  panel.append(h('h3', null, SKY_TITLE), h('p', 'muted games-help', SKY_HELP));
   const wrap = h('div', 'games-sky-wrap');
+  const title = h('h3', null, SKY_TITLE);
+  panel.append(title, h('p', 'muted games-help', SKY_HELP), wrap);
+  return { panel, title, wrap };
+}
+
+function fillSky(me, wrap, width, again) {
+  // Drawn smaller by the page's text scale and shown at full width, so the names are as big as the rest of the page.
+  const fs = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--fs')) || 1;
+  const W = Math.max(480, Math.min(1400, Math.round(width / fs)));
+  // Beside the list (a wide window) there is room for a taller sky.
+  const H = width < me.body.clientWidth * 0.6 ? 330 : 250;
+  const m = constellation(me.games, W, H);
+  // A star that had the keyboard keeps it (the stars come in the same order).
+  const had = [...wrap.querySelectorAll('.games-star')].indexOf(document.activeElement);
   const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, class: 'games-sky-svg', role: 'group', 'aria-label': 'The games of the last 30 days as stars' });
   const at = new Map(m.stars.map((st) => [st.key, st]));
   for (const l of m.links) {
@@ -176,9 +203,9 @@ function drawSky(me) {
     g.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(st.key); } });
     svg.append(g);
   }
-  wrap.append(svg, card);
-  panel.append(wrap);
-  return panel;
+  if (again) svg.style.animation = 'none'; // it fades in once, not while the window is being resized
+  wrap.replaceChildren(svg, card);
+  if (had >= 0) wrap.querySelectorAll('.games-star')[had]?.focus({ preventScroll: true });
 }
 
 // One game's page as the backend builds it: hours per week, sessions, the "since" comparison.
@@ -225,8 +252,13 @@ async function drawGame(me, g) {
   const kept = me.ov?.key === g.key && me.ov.el.isConnected ? me.ov.el : null;
   const overlay = kept ?? h('section', 'panel games-overlay');
   me.ov = { key: g.key, el: overlay };
-  me.body.replaceChildren(top, overlay, h('section', 'panel games-chart-panel', null), list);
-  const panel = me.body.children[2];
+  const panel = h('section', 'panel games-chart-panel');
+  // The words above the charts, or side by side in a wide window.
+  const words = h('div', 'games-col');
+  words.append(top, overlay);
+  const charts = h('div', 'games-col');
+  charts.append(panel);
+  me.body.replaceChildren(words, charts, list);
   panel.append(h('h3', null, 'Peak temperature of each session'), chartBox);
   if (!kept) fillOverlay(me, overlay, g.key);
   const page = await pageOf(me, g.key);
@@ -283,7 +315,7 @@ async function fillOverlay(me, host, key) {
     console.error(e);
   }
   if (S !== me || me.pick !== key) return;
-  const head = [h('h3', null, 'In-game overlay'), h('p', 'muted games-help', OVERLAY_INTRO)];
+  const head = [h('h3', null, 'In-game overlay'), h('p', 'muted games-help', overlayIntro(v?.installed))];
   if (!v) {
     host.replaceChildren(...head, h('p', 'muted', 'The overlay settings could not be read just now.'));
     return;
@@ -444,7 +476,7 @@ function drawSince(page) {
         ul.append(li);
       }
       rel.append(ul);
-      if (v.related.more) rel.append(h('p', 'muted games-help', 'Only the 12 closest to the newer sessions are listed. The whole list is on the What changed page.'));
+      if (v.related.more) rel.append(h('p', 'muted games-help', 'Only the 12 closest to the newer sessions are listed. The whole list is in History, under What changed.'));
     }
     box.append(rel);
   }

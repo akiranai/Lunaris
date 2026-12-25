@@ -44,7 +44,7 @@ fn at_most_three_programs_per_kind_and_each_finding_has_plain_text_and_a_known_p
     let out = check(&Snapshot { top_cpu: many, top_mem: mems, pressure: Some(Level::Real), jobs: vec![Job::DriveScan], runners: vec![("r".into(), 7.0)], main_drive: drive(99.0, Some(90.0)), hottest: Some(("drive".into(), 75.0)) });
     assert_eq!(out.iter().filter(|x| x.kind == "busy_program").count(), 3);
     assert_eq!(out.iter().filter(|x| x.kind == "big_program").count(), 3);
-    let pages = ["overview", "storage", "apps", "startup", "cleanup"];
+    let pages = ["overview", "storage", "apps", "startup", "cleanup", "tools"];
     for x in &out {
         assert!(pages.contains(&x.page), "{x:?}");
         assert!(x.text.ends_with('.') && x.text.len() > 15, "{x:?}");
@@ -102,7 +102,7 @@ fn collect_finds_the_busy_the_big_and_the_runner_and_leaves_out_the_session_and_
             std::fs::write(&p, w.join(" ")).unwrap();
         }
     };
-    let Programs { mem, cpu, runners } = programs(r, 1000, &wait);
+    let Programs { mem, cpu, runners } = programs(r, 1000, &Names::default(), Starting::No, &wait);
     // Other users' programs count too: heavy is heavy. The session and the launcher never do.
     assert_eq!(mem[0].0, "Other-user");
     assert_eq!(mem[1].0, "Encoder");
@@ -114,6 +114,45 @@ fn collect_finds_the_busy_the_big_and_the_runner_and_leaves_out_the_session_and_
     assert_eq!(runners.len(), 1);
     assert_eq!(runners[0].0, "example-runner");
     assert!(runners[0].1 > 5.0);
+    assert!(!cpu.iter().any(|c| c.0 == "Worker"), "the runner is told once: {cpu:?}");
+}
+
+fn big(t: &procs::trees::Tree, starting: Starting) -> Vec<String> {
+    programs(t.path(), 1000, &Names::default(), starting, &|| {}).mem.into_iter().filter(|m| m.1 >= MEM_BIG_BYTES).map(|m| m.0).collect()
+}
+
+#[test]
+fn the_game_that_starts_and_its_launcher_are_not_in_its_own_way() {
+    let t = procs::trees::Tree::load("steam-launcher");
+    t.add("[6000] parent=1300 mem=3000\ncomm=encoder\nexe=/usr/bin/encoder\n");
+    let p = programs(t.path(), 1000, &Names::default(), Starting::Game(Some(5040)), &|| {});
+    let names: Vec<&str> = p.mem.iter().map(|m| m.0.as_str()).collect();
+    assert_eq!(names[0], "Encoder", "{names:?}");
+    assert!(!names.contains(&"Battle.net") && !names.contains(&"Quest"), "{names:?}");
+    // Before a game, a game that already runs is what the owner should hear about.
+    assert_eq!(big(&t, Starting::No), ["Quest", "Encoder"]);
+}
+
+#[test]
+fn a_forgotten_game_is_told_when_another_one_starts() {
+    let t = procs::trees::Tree::load("games-on-a-drive");
+    // Skies starts; Seas was left running with almost 4 GB.
+    assert_eq!(big(&t, Starting::Game(Some(6003))), ["Seas"]);
+    assert_eq!(big(&t, Starting::No), ["Seas"]);
+    assert_eq!(big(&t, Starting::Game(Some(6004))), [""; 0]);
+    // The window names no process, or one that is gone: it may be Seas itself that starts.
+    assert_eq!(big(&t, Starting::Game(None)), [""; 0]);
+    assert_eq!(big(&t, Starting::Game(Some(99_999))), [""; 0]);
+}
+
+#[test]
+fn what_is_written_down_names_no_script_and_no_document() {
+    let t = procs::trees::Tree::of(
+        "[10] parent=1300 mem=3000\ncomm=python3\nexe=/usr/bin/python3.14\nargs=python3 | /home/maren/tools/divorce_papers.py\n[11] parent=1300 mem=2900\ncomm=java\nexe=/usr/lib/jvm/x/bin/java\nargs=java | -jar | /home/maren/diary.jar\n\
+         [12] parent=1300 mem=2800\ncomm=electron\nexe=/usr/lib/electron39/electron\nargs=electron | /home/maren/holt-letters\n[13] parent=1300 mem=2700\ncomm=notepad.exe\nexe=/usr/bin/wine64-preloader\nargs=notepad | C:\\users\\maren\\Love letter.txt\n",
+    );
+    assert_eq!(big(&t, Starting::Game(None)), ["Python script", "Java program", "Electron program", "Notepad"]);
+    assert_eq!(big(&t, Starting::No)[..2], ["divorce_papers.py", "diary.jar"], "the screen may say which");
 }
 
 #[test]
@@ -124,14 +163,14 @@ fn collect_takes_the_pressure_the_drive_and_the_heat_from_the_sample() {
     s.mem.pressure_level = Level::Real;
     s.cpu.temp_c = Some(81.0);
     s.drives = vec![crate::sample::disks::Drive { mount: "/".into(), device: "d".into(), fs: "ext4".into(), total_bytes: 1000, used_bytes: 950, avail_bytes: 50, model: None, temp_c: Some(40.0), disk: None, disks: vec![] }];
-    let snap = collect(&Known { sample: Some(&s), drive_limit_pct: Some(90.0), jobs: vec![Job::HomeScan] }, d.path(), 1000, &|| {});
+    let snap = collect(&Known { sample: Some(&s), drive_limit_pct: Some(90.0), jobs: vec![Job::HomeScan], starting: Starting::No }, d.path(), 1000, &Names::default(), &|| {});
     assert_eq!(snap.pressure, Some(Level::Real));
     assert_eq!(snap.hottest, Some(("processor".into(), 81.0)));
     let m = snap.main_drive.clone().unwrap();
     assert_eq!((m.used_pct, m.free_bytes, m.limit_pct), (95.0, 50, Some(90.0)));
     assert_eq!(kinds(&check(&snap)), vec!["pressure", "job_scan", "drive_full", "hot"]);
     // No sample yet: only what the processes say.
-    let none = collect(&Known { sample: None, drive_limit_pct: None, jobs: vec![] }, d.path(), 1000, &|| {});
+    let none = collect(&Known { sample: None, drive_limit_pct: None, jobs: vec![], starting: Starting::No }, d.path(), 1000, &Names::default(), &|| {});
     assert!(none.pressure.is_none() && none.main_drive.is_none() && none.hottest.is_none());
 }
 
@@ -149,7 +188,7 @@ fn a_running_drive_conversion_is_named_with_its_page_and_the_pause_button() {
     let out = check(&Snapshot { jobs: vec![Job::Conversion { step: ConvStep::Copy, pct: Some(42) }], ..Default::default() });
     assert_eq!(kinds(&out), vec!["job_convert"]);
     let x = &out[0];
-    assert_eq!((x.page, x.page_arg.as_deref(), x.action), ("storage", Some("convert"), Some("pause_conversion")));
+    assert_eq!((x.page, x.page_arg.as_deref(), x.action), ("tools", Some("convert"), Some("pause_conversion")));
     assert!(x.text.contains("copying your files") && x.text.contains("42%") && x.text.contains("load slower"), "{x:?}");
     let back = check(&Snapshot { jobs: vec![Job::Conversion { step: ConvStep::CopyBack, pct: None }, Job::HomeScan], ..Default::default() });
     assert_eq!(kinds(&back), vec!["job_convert", "job_scan"]);

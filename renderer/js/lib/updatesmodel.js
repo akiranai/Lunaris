@@ -132,3 +132,60 @@ export function commandNote(v) {
     ? 'Some of these are community packages, so the helper updates them along with the rest. Run this in a terminal:'
     : 'To install them, run this in a terminal:';
 }
+
+// ---- Version 12: settings files left by updates, firmware ----
+
+export function leftSummary(v) {
+  const n = v.files.length;
+  const first = n === 0 ? 'No settings files are waiting.' : `${n} settings file${n === 1 ? ' is' : 's are'} waiting.`;
+  return v.unread ? `${first} Folders only the administrator can read were not looked into.` : first;
+}
+
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+
+/** "20 December", with the year when it is not this one. */
+export function dayMonth(atS, nowMs = Date.now()) {
+  const d = new Date(atS * 1000);
+  const year = d.getFullYear() === new Date(nowMs).getFullYear() ? '' : ` ${d.getFullYear()}`;
+  return `${d.getDate()} ${MONTHS[d.getMonth()]}${year}`;
+}
+
+/** One line. "No firmware updates" only when fwupd answered from a list it has. */
+export function firmwareSummary(v, nowMs = Date.now()) {
+  if (v.state === 'no_list') return 'No firmware list has been downloaded yet, so it is not known whether updates are waiting.';
+  if (v.state !== 'ok') return 'Not known whether firmware updates are waiting.';
+  const n = v.items.length;
+  const first = n === 0 ? 'No firmware updates' : `${n} firmware update${n === 1 ? ' is' : 's are'} waiting`;
+  return v.list_at == null ? `${first}.` : `${first}, list from ${dayMonth(v.list_at, nowMs)}.`;
+}
+
+export const needsRefresh = (v) => v.state === 'no_list' || v.old === true;
+
+/** The same signs as the terminal's comparison: + is the file in use. */
+export function diffWords(kind) {
+  return kind === 'saved'
+    ? 'Lines marked + are only in the file in use. Lines marked - are only in the one set aside.'
+    : 'Lines marked + are only in yours. Lines marked - are only in the new version.';
+}
+
+/**
+ * The words around the pacdiff command, as its script works: `before` the command (what running it does), what each
+ * `keys` does, and `after` them what it does with files of other kinds.
+ */
+export function commandWords(files) {
+  const after = [];
+  if (files.some((f) => f.kind === 'saved')) after.push('For a file whose settings file is gone, it only asks whether to delete it.');
+  if (files.some((f) => /\.pacsave\.\d+$/.test(f.path))) after.push('It skips a file whose name ends in a number.');
+  return {
+    before: 'Lunaris changes none of them. To go through them yourself, run this in a terminal. It asks for your password, and removes a file that is the same as yours without asking.',
+    keys: [
+      ['V', 'Shows what differs, the same way as here'],
+      ['S', 'Leaves both files as they are'],
+      ['O', 'Replaces yours with the waiting one; a copy of yours is kept, with .bak added to its name'],
+      ['R', 'Removes the waiting file'],
+      ['M', 'Better not: it keeps no copy and can leave conflict marks in your file'],
+      ['Q', 'Stops'],
+    ],
+    after,
+  };
+}

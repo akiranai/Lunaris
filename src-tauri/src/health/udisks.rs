@@ -253,7 +253,7 @@ pub fn read_drives_at(runner: &dyn Runner, salt: &str, now_s: u64) -> Option<Vec
             raw.selftest = h.selftest.as_ref().map(|t| t.status.clone());
             raw.has_health = non_neg(prop(ifaces, NVME, "SmartUpdated")).unwrap_or(0) > 0;
             raw.critical_warnings = prop(ifaces, NVME, "SmartCriticalWarning").and_then(Value::as_array).map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect());
-            h.power_on_hours = non_neg(prop(ifaces, NVME, "SmartPowerOnHours"));
+            h.power_on_hours = non_neg(prop(ifaces, NVME, "SmartPowerOnHours")).filter(|h| *h > 0);
             h.temp_c = celsius(prop(ifaces, NVME, "SmartTemperature").and_then(Value::as_f64));
             h.updated_s = non_neg(prop(ifaces, NVME, "SmartUpdated")).filter(|t| *t > 0);
             raw.reading_age_days = h.updated_s.map(|t| now_s.saturating_sub(t) / 86_400);
@@ -271,7 +271,7 @@ pub fn read_drives_at(runner: &dyn Runner, salt: &str, now_s: u64) -> Option<Vec
                 raw.attributes_failing = non_neg(prop(ifaces, ATA, "SmartNumAttributesFailing"));
                 raw.attributes_failed_in_past = non_neg(prop(ifaces, ATA, "SmartNumAttributesFailedInThePast"));
             }
-            h.power_on_hours = non_neg(prop(ifaces, ATA, "SmartPowerOnSeconds")).map(|s| s / 3600);
+            h.power_on_hours = non_neg(prop(ifaces, ATA, "SmartPowerOnSeconds")).map(|s| s / 3600).filter(|h| *h > 0);
             h.temp_c = celsius(prop(ifaces, ATA, "SmartTemperature").and_then(Value::as_f64));
             h.updated_s = non_neg(prop(ifaces, ATA, "SmartUpdated")).filter(|t| *t > 0);
             raw.reading_age_days = h.updated_s.map(|t| now_s.saturating_sub(t) / 86_400);

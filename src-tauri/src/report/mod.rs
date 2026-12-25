@@ -219,7 +219,7 @@ pub fn build(i: &ReportInput, ctx: &ScrubCtx) -> String {
             }
             for g in &s.gpus {
                 let vram = g.vram_total_mb.map(|mb| format!(" ({:.1} GB video memory)", mb as f64 / 1024.0)).unwrap_or_default();
-                o.push(format!("Graphics: {}{vram}", flat(&g.name)));
+                o.push(format!("Graphics: {}{vram}{}", flat(&g.name), if g.asleep { ", asleep to save power" } else { "" }));
             }
             o.push(format!("Memory: {} in all, {} in use", kb_gb(s.mem.total_kb), kb_gb(s.mem.used_kb)));
             o.push(if s.mem.swap_total_kb == 0 { "Swap: none".into() } else { format!("Swap: {} of {} in use", kb_gb(s.mem.swap_used_kb), kb_gb(s.mem.swap_total_kb)) });
@@ -440,6 +440,15 @@ impl ReportStore {
     }
 }
 
+/// Why the report's text did not get into its file.
+fn not_written(why: std::io::ErrorKind) -> String {
+    match why {
+        // On its own, so that "What changed" can tell it in full.
+        std::io::ErrorKind::StorageFull => "There is no space left to save the report there.".into(),
+        why => format!("The report could not be saved there: {why}"),
+    }
+}
+
 /// Writes `text` to a new file (mode 0600) or over an existing regular file. Never follows a link in the
 /// last part of the path, never writes through a folder, device or pipe, and decides only after opening,
 /// so the file it checks is the file it writes.
@@ -474,7 +483,7 @@ pub fn write_private(path: &Path, text: &str) -> Result<(), String> {
         return Err("That file has more than one name, so Lunaris did not write to it.".into());
     }
     f.set_len(0).map_err(|_| "The report could not be saved there.".to_string())?;
-    f.write_all(text.as_bytes()).and_then(|()| f.sync_all()).map_err(|e| format!("The report could not be saved there: {}", e.kind()))
+    f.write_all(text.as_bytes()).and_then(|()| f.sync_all()).map_err(|e| not_written(e.kind()))
 }
 
 #[cfg(test)]

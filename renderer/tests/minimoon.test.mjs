@@ -49,9 +49,9 @@ test('the moon view: load, the worst state for the rim, the hottest part under i
   assert.equal(v.state, 'calm');
   assert.deepEqual([v.temp, v.part], ['54 °C', 'Processor']);
   assert.equal(v.label, 'Processor 22% busy. Hottest: Processor, 54 °C.');
-  const hotGpu = moonView(sample({ gpus: [{ kind: 'discrete', load_pct: 90, temp_c: 83 }] }), limits);
+  const hotGpu = moonView(sample({ gpus: [{ kind: 'discrete', load_pct: 90, temp_c: 83 }] }), { ...limits, heat: { cpu: null, gpu: 'Notice', worst: 'Notice' } });
   assert.deepEqual([hotGpu.temp, hotGpu.part, hotGpu.state], ['83 °C', 'Graphics card', 'warn']);
-  const hotDrive = moonView(sample({ drives: [{ mount: '/', used_bytes: 10, total_bytes: 100, temp_c: 72 }] }), limits);
+  const hotDrive = moonView(sample({ drives: [{ mount: '/', used_bytes: 10, total_bytes: 100, temp_c: 72 }] }), { ...limits, heat: { cpu: null, gpu: null, worst: 'Alarm' } });
   assert.deepEqual([hotDrive.part, hotDrive.state], ['Drive', 'alarm']);
   assert.equal(moonView(sample({ mem: { used_kb: 1, total_kb: 2, stick_temps_c: [99] } }), limits).part, 'Memory');
 });

@@ -45,6 +45,14 @@ export function outcomeView(out) {
   return { text, changed, warn: !changed && out?.state !== 'busy' };
 }
 
+const WINDOWS = /^(ntfs3?|exfat|vfat)$/;
+/** One sentence naming the mounted drives in a Windows format; '' when there is none. The small part the PC starts from has to be one. */
+export function windowsFormat(drives = []) {
+  const names = drives.filter((d) => WINDOWS.test(d.fs) && !/^\/(boot|efi)(\/|$)/.test(d.mount)).map((d) => d.mount);
+  if (!names.length) return '';
+  return names.length === 1 ? `${names[0]} is in a Windows format.` : `${names.slice(0, -1).join(', ')} and ${names.at(-1)} are in a Windows format.`;
+}
+
 /** A short fingerprint of the drives the strip shows: when it changes, the list is read again. */
 export function listSignature(drives = [], unmounted = []) {
   return [...drives.map((d) => `m:${d.device}:${d.mount}`), ...unmounted.map((u) => `u:${u.device}`)].sort().join('|');

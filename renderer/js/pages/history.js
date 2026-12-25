@@ -1,14 +1,18 @@
-// History: a week of readings in one large graph. Readings, times and alert
-// texts all go in with textContent only.
+// History: the graphs of the last week, what changed, what Lunaris told you, and the monthly letters, one tab each.
+// This file holds the page and its first tab, "Graphs": a week of readings in one large graph. Readings, times and
+// alert texts all go in with textContent only.
 import { call } from '../api.js';
 import { everyWhileShown } from '../lib/visibility.js';
 import { pageArg } from '../lib/pagearg.js';
-import { mountLetter, lettersSection } from './history-letters.js';
+import { tabbedPage, tabHidden } from '../lib/tabs.js';
+import * as changes from './changes.js';
+import * as messages from './messages.js';
+import * as letters from './history-letters.js';
 import { normalStrip } from '../lib/normalmodel.js';
 import { openBatteryDialog } from './overview-battery.js';
-import { NO_DEVICES, deviceLine, isLow, noChartText, sortBatteries } from '../lib/batterymodel.js';
+import { NO_DEVICES, batteriesTitle, deviceLine, isLow, noChartText, sortBatteries } from '../lib/batterymodel.js';
 import { drawUnlisted, unlistedBox } from '../lib/batteryrows.js';
-import { METRICS, GROUPS, MAX_PICKED, EMPTY_TEXT, index, toggle, formatValue, linear, valueRange, valueTicks, segments, linePath, bandPath, pointAt, nearestIndex, axisRange, axisTicks, whenText, summaryLines } from '../lib/historygraph.js';
+import { METRICS, GROUPS, MAX_PICKED, EMPTY_TEXT, emptyText, index, toggle, formatValue, linear, valueRange, valueTicks, segments, linePath, bandPath, pointAt, nearestIndex, axisRange, axisTicks, whenText, summaryLines } from '../lib/historygraph.js';
 
 const NS = 'http://www.w3.org/2000/svg';
 const COLORS = ['var(--c1)', 'var(--c2)', 'var(--c3)'];
@@ -33,38 +37,40 @@ function s(tag, attrs = {}, text) {
   return n;
 }
 
-export function unmount() {
+function unmountGraphs() {
   if (S) { S.alive = false; S.timer?.stop(); S.obs?.disconnect(); }
   S = null;
 }
 
-export async function mount(el) {
-  unmount();
-  // A monthly letter opens as `#history?letter=2026-11`: its own view, in place of the graph.
-  const letterId = pageArg().get('letter');
-  if (letterId) {
-    const mine = (S = { alive: true, letter: true });
-    await mountLetter(el, letterId, () => S === mine);
-    return;
-  }
-  // An Advice card opens this page with `#history?metric=cpu_temp`: that reading is drawn first.
+/** A card opens this tab with `metric=cpu_temp` in the address: that reading is drawn first. */
+function wantedMetric() {
   const want = pageArg().get('metric');
-  if (want && METRICS.some((m) => m.id === want)) picked = [want];
+  if (!want || !METRICS.some((m) => m.id === want)) return false;
+  picked = [want];
+  return true;
+}
+
+/** A card about a battery opens this tab with `battery=<device>` in the address: its dialog opens at once. */
+function wantedBattery() {
+  const key = pageArg().get('battery');
+  if (key) openBatteryDialog(key);
+}
+
+async function mountGraphs(el) {
+  unmountGraphs();
+  wantedMetric();
   const root = h('div', 'history');
-  const head = h('div', 'hist-head');
-  head.append(h('h1', null, 'History'));
-  const tabs = h('div', 'tabs hist-span');
-  tabs.setAttribute('role', 'group');
-  tabs.setAttribute('aria-label', 'How far back');
+  const spans = h('div', 'chip-row hist-span');
+  spans.setAttribute('role', 'group');
+  spans.setAttribute('aria-label', 'How far back');
   const tabFor = {};
   for (const [id, label] of [['day', 'Last day'], ['week', 'Last week']]) {
-    const t = h('button', 'tab', label);
+    const t = h('button', 'pick', label);
     t.type = 'button';
     t.addEventListener('click', () => { if (span !== id && S) { span = id; S.view = null; sync(S); load(S); } });
     tabFor[id] = t;
-    tabs.append(t);
+    spans.append(t);
   }
-  head.append(tabs);
 
   const note = h('p', 'muted hist-note');
   note.hidden = true;
@@ -108,17 +114,15 @@ export async function mount(el) {
   bats.hidden = true;
   const batRows = h('div');
   const unlisted = unlistedBox();
-  bats.append(h('h2', null, 'Device batteries'), batRows, unlisted);
-  // The old list of game sessions moved to the Games page.
-  const games = h('p', 'hist-games');
-  const gamesLink = h('a', 'hist-games-link', 'Game sessions');
-  gamesLink.href = '#games';
-  games.append(gamesLink, document.createTextNode(' now have a page of their own: every game, its hours and its temperatures over the last year.'));
-  const letters = h('div', 'hist-letters-host');
-  root.append(head, note, chips, hint, graph, lines, normal, bats, letters, games);
+  const batsHead = h('h2', null, 'Device batteries');
+  bats.append(batsHead, batRows, unlisted);
+  // One under the other, or side by side in a wide window.
+  const cards = h('div', 'hist-cards');
+  cards.append(normal, bats);
+  root.append(spans, note, chips, hint, graph, lines, cards);
   el.append(root);
 
-  const me = (S = { alive: true, svg, tip, empty, note, tabFor, chipFor, hint, lineEls, view: null, summary: null, w: 0, h: 0, hover: null, normal, normalKey: '', bats, batRows, unlisted, batsKey: '' });
+  const me = (S = { alive: true, root, at: 0, svg, tip, empty, note, tabFor, chipFor, hint, lineEls, view: null, summary: null, w: 0, h: 0, hover: null, normal, normalKey: '', bats, batsHead, batRows, unlisted, batsKey: '' });
   me.obs = new ResizeObserver(() => {
     const r = graph.getBoundingClientRect();
     me.w = Math.round(r.width);
@@ -129,16 +133,27 @@ export async function mount(el) {
   svg.addEventListener('pointermove', (e) => hoverAt(me, e));
   svg.addEventListener('pointerleave', () => { me.hover = null; hoverDraw(me); });
   sync(me);
-  me.timer = everyWhileShown(() => load(me), REFRESH_MS);
-  lettersSection(() => S === me).then((sec) => { if (S === me) letters.replaceChildren(sec); });
+  me.timer = everyWhileShown(() => { if (!tabHidden(root)) load(me); }, REFRESH_MS);
   await load(me);
-  // An Advice card about a battery opens this page with `#history?battery=<device>`: its dialog opens at once.
-  const wantBat = pageArg().get('battery');
-  if (wantBat && S === me) openBatteryDialog(wantBat);
+  if (S === me) wantedBattery();
 }
 
+const graphs = {
+  mount: mountGraphs,
+  unmount: unmountGraphs,
+  /** Back on this tab: what is drawn stays; it is brought up to date when a refresh was left out meanwhile. */
+  shown() { if (S && Date.now() - S.at > REFRESH_MS) load(S); },
+  follow() {
+    if (!S) return;
+    if (wantedMetric()) { sync(S); draw(S); }
+    wantedBattery();
+  },
+};
+
+export const { mount, follow, unmount } = tabbedPage('history', 'History', { graphs, changes, messages, letters });
+
 function sync(me) {
-  for (const [id, b] of Object.entries(me.tabFor)) b.classList.toggle('on', id === span);
+  for (const [id, b] of Object.entries(me.tabFor)) { b.classList.toggle('on', id === span); b.setAttribute('aria-pressed', String(id === span)); }
   for (const [id, b] of Object.entries(me.chipFor)) {
     const on = picked.includes(id);
     b.classList.toggle('on', on);
@@ -154,6 +169,7 @@ async function load(me) {
   try {
     const [view, summary, base, devices, silent] = await Promise.all([call('history_range', { span: asked }), call('history_summary'), call('temp_baseline').catch(() => null), call('battery_devices').catch(() => []), call('battery_unlisted').catch(() => [])]);
     if (!me.alive || S !== me || asked !== span) return;
+    me.at = Date.now();
     me.view = view;
     me.summary = summary;
     drawNormal(me, base);
@@ -194,6 +210,7 @@ function drawBats(me, devices) {
   if (key === me.batsKey) return;
   me.batsKey = key;
   me.bats.hidden = false;
+  me.batsHead.textContent = batteriesTitle(list);
   const rows = list.map((r) => {
     const row = h('div', 'hist-bat-row');
     row.append(h('span', r.present && isLow(r) ? 'is-low' : null, deviceLine(r)));
@@ -230,7 +247,9 @@ function draw(me) {
   me.geom = null;
   const pts = me.view?.points ?? [];
   const enough = pts.length >= 2;
-  me.empty.hidden = enough || !me.view;
+  const none = emptyText(pts, picked);
+  me.empty.hidden = !none || !me.view;
+  me.empty.textContent = none;
   me.tip.hidden = true;
   if (!enough || !me.w || !me.h) return;
   const L = layout(me);

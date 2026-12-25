@@ -1,0 +1,62 @@
+# Windows programs without Steam: a game from Heroic (an Electron app that starts Proton through umu), one from Lutris,
+# and an office program in the usual Wine folder with a second program next to it.
+[6000] parent=1300 mem=300
+is=Heroic
+comm=heroic
+exe=/opt/Heroic/heroic
+[6001] parent=6000 mem=20
+is=-
+comm=umu-run
+exe=/usr/bin/python3.14
+args=/usr/bin/python3 | /usr/bin/umu-run | Z:\games\Example Skies\Skies.exe
+[6002] parent=6001 mem=3
+is=-
+comm=pv-adverb
+exe=/home/maren/.local/share/umu/steamrt3/pressure-vessel/bin/pv-adverb
+[6003] parent=6002 mem=900
+is=Skies
+comm=Skies.exe
+exe=/home/maren/.config/heroic/tools/proton/GE-Proton/files/bin/wine64-preloader
+args=Z:\games\Example Skies\Skies.exe
+env=WINEPREFIX=/home/maren/Games/Heroic/Prefixes/skies | PROTONPATH=/x
+[6004] parent=6002 mem=9
+is=-
+comm=wineserver
+exe=/home/maren/.config/heroic/tools/proton/GE-Proton/files/bin/wineserver
+env=WINEPREFIX=/home/maren/Games/Heroic/Prefixes/skies | PROTONPATH=/x
+[6100] parent=1300 mem=90
+is=Lutris
+comm=lutris
+exe=/usr/bin/python3.14
+args=/usr/bin/python3 | /usr/bin/lutris
+[6101] parent=6100 mem=15
+is=-
+comm=lutris-wrapper:
+exe=/usr/bin/python3.14
+args=lutris-wrapper: Example Tactics
+[6102] parent=6101 mem=800
+is=Example Tactics or Tactics
+comm=tactics.exe
+exe=/home/maren/.local/share/lutris/runners/wine/x/bin/wine64-preloader
+args=C:\Tactics\tactics.exe
+env=WINEPREFIX=/home/maren/Games/tactics
+[6200] parent=1200 mem=9
+is=-
+comm=wineserver
+exe=/usr/bin/wineserver
+args=/usr/bin/wineserver
+[6201] parent=1200 mem=9
+is=-
+comm=services.exe
+exe=/usr/bin/wine64-preloader
+args=C:\windows\system32\services.exe
+[6202] parent=1300 mem=200
+is=Writer
+comm=Writer.exe
+exe=/usr/bin/wine64-preloader
+args=C:\Program Files\Example Writer\Writer.exe | C:\users\maren\private letter.doc
+[6203] parent=1300 mem=100
+is=Paint
+comm=Paint.exe
+exe=/usr/bin/wine-preloader
+args=C:\Program Files\Example Paint\Paint.exe

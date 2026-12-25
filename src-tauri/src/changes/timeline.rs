@@ -1,8 +1,9 @@
 //! The timeline itself: the kept notes and the things read at the time of asking, merged, sorted and bounded.
 //! Pure but for `read_actions`, which reads the end of the action log.
 
+use super::actions::action_events;
 use super::*;
-use crate::actionlog::{ActionEntry, ALERT_ACTION};
+use crate::actionlog::ActionEntry;
 
 /// Events a window may hold at most.
 pub const MAX_EVENTS: usize = 1500;
@@ -25,11 +26,6 @@ pub struct Timeline {
 /// The window's days, held to 1..=30.
 pub fn clamp_days(days: Option<u32>) -> i64 {
     i64::from(days.unwrap_or(14)).clamp(1, MAX_WINDOW_DAYS)
-}
-
-fn base(name: &str) -> String {
-    let n = name.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-    cut(n, 60)
 }
 
 /// Package runs from the log's text: the transactions after one command, as one event.
@@ -63,7 +59,7 @@ pub fn package_runs(text: &str, from: i64, to: i64) -> Vec<Event> {
         let mut title = parts.join(", ");
         title[..1].make_ascii_uppercase();
         let names: Vec<String> = r.up.iter().chain(&r.inst).chain(&r.rem).cloned().collect();
-        out.push(Event { t: r.t, kind: K_UPDATES.into(), title, detail: names_text(&names), page: if r.up.is_empty() { "apps".into() } else { "advice".into() }, arg: None });
+        out.push(Event { t: r.t, kind: K_UPDATES.into(), title, detail: names_text(&names), page: if r.up.is_empty() { "apps".into() } else { "problems".into() }, arg: (!r.up.is_empty()).then(|| "tab=look".into()) });
     };
     for line in text.lines() {
         let Some(rest) = line.strip_prefix('[') else { continue };
@@ -101,35 +97,6 @@ pub fn package_runs(text: &str, from: i64, to: i64) -> Vec<Event> {
     }
     flush(&mut run, &mut out);
     out
-}
-
-/// The action log's lines in a window as events: alerts raised, and what Lunaris itself did.
-pub fn action_events(entries: &[ActionEntry], from: i64, to: i64) -> Vec<Event> {
-    entries
-        .iter()
-        .filter(|e| e.time >= from && e.time <= to)
-        .map(|e| {
-            if e.action == ALERT_ACTION {
-                return Event { t: e.time, kind: K_ALERTS.into(), title: cut(&e.message, 120), detail: "An alert Lunaris raised.".into(), page: "history".into(), arg: None };
-            }
-            let what = match e.action.as_str() {
-                "trash" | "leftover-trash" => "Moved to the trash",
-                "clean" => "Cleaned",
-                a => &cut(a, 30),
-            };
-            let (what, page) = (what.to_string(), if matches!(e.action.as_str(), "trash" | "leftover-trash" | "clean") { "cleanup" } else { "logs" });
-            let title = if e.ok { format!("{what}: {}", base(&e.target)) } else { format!("{what} failed: {}", base(&e.target)) };
-            let trashed = matches!(e.action.as_str(), "trash" | "leftover-trash");
-            let detail = if e.ok && trashed {
-                // An older version wrote the size of what it moved as if that was free.
-                if e.freed_bytes > 0 { crate::actionlog::moved_text(e.freed_bytes) } else { e.message.split_once(". ").map_or(String::new(), |(_, size)| cut(size, 160)) }
-            } else if e.ok && e.action == "clean" && e.freed_bytes == 0 && !e.message.starts_with("Done.") {
-                // Nothing came back yet, or not known: the line says why.
-                cut(&e.message, 160)
-            } else if e.ok && e.freed_bytes > 0 { format!("Freed {}.", crate::size::bytes(e.freed_bytes)) } else if e.ok { String::new() } else { cut(&e.message, 160) };
-            Event { t: e.time, kind: K_ACTIONS.into(), title, detail, page: page.into(), arg: None }
-        })
-        .collect()
 }
 
 /// The end of the action log (the last megabyte, from its first whole line).

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { bytes } from '../js/lib/format.js';
 import { selections, summarise, promptSentence, actionLabel, actionable, isGameRow, gameGroup, GAME_SHOWN, carryOver, forgetDone, keptText, clickPackage, packageTicked, sayAndDetail, heldLine, resultHead, resultWhat } from '../js/lib/cleanplan.js';
 
 const item = (o) => ({ id: 'x', tier: 'leftover', size: 1000, upper_bound: false, details: [], prompts: 0, disabled_reason: null, ...o });
@@ -261,4 +262,33 @@ test('snapshots that could not be asked about are not known to hold nothing', ()
   const it = { id: 'cache', tier: 'safe', size: 1024 ** 3, prompts: 0, details: [], held: 'unknown' };
   assert.equal(heldLine(it), 'Not known: whether your snapshots still hold these files. If so, the space comes back as they are deleted.');
   assert.equal(actionLabel(summarise([it], new Set(['cache']), new Set())), 'Clean 1 item — remove about 1.00 GB');
+});
+
+const gb = (n) => n * 1e9;
+const parts = { id: 'flatpak-parts', tier: 'choice', prompts: 0, upper_bound: true, size: gb(3), details: [{ name: 'Example graphics', key: 'system:runtime/a', size: gb(2) }, { name: 'Example graphics', key: 'user:runtime/a', size: gb(1) }], disabled_reason: null };
+
+test('Flatpak parts are ticked by their key, so two with the same name stay apart, and the sum is a ceiling', () => {
+  const one = clickPackage(parts, new Set(), new Set(), 'user:runtime/a', true);
+  assert.deepEqual(selections([parts], one.ticked, one.excluded), [{ id: 'flatpak-parts', exclude: ['system:runtime/a'] }]);
+  const s = summarise([parts], one.ticked, one.excluded);
+  assert.deepEqual([s.free, s.upTo, s.prompts], [0, gb(1), 0]);
+  assert.match(actionLabel(s), /free up to /);
+  assert.equal(keptText({ ...parts, kept: [{ name: 'x', reason: 'y' }] }), '1 part on the list is kept. The list says why.');
+});
+
+test('the packages and the Flatpak parts keep their own unticked things when one of the rows is not ticked', () => {
+  const pk = (names) => ({ id: 'orphans', tier: 'choice', details: names.map((name) => ({ name, size: 1 })), disabled_reason: null });
+  const own = new Map([['flatpak-parts', true], ['orphans', false]]);
+  const c = carryOver([pk(['a', 'b']), parts], { own, excluded: new Set(['a', 'user:runtime/a']) }, [pk(['a', 'b']), parts]);
+  assert.deepEqual([...c.excluded], ['user:runtime/a']);
+  assert.ok(c.ticked.has('flatpak-parts'));
+  // A part that is new on the list starts unticked.
+  const more = { ...parts, details: [...parts.details, { name: 'New', key: 'system:runtime/n', size: 1 }] };
+  assert.deepEqual([...carryOver([parts], { own, excluded: new Set() }, [more]).excluded], ['system:runtime/n']);
+});
+
+test('a mix of a known size and an "up to" says both', () => {
+  assert.equal(actionLabel({ count: 2, free: gb(1.8), upTo: gb(2.26) }), `Clean 2 items — free about ${bytes(gb(1.8))}, and up to ${bytes(gb(2.26))} more`);
+  assert.equal(actionLabel({ count: 2, free: gb(1), upTo: gb(2), atLeast: true, held: true }), `Clean 2 items — remove at least ${bytes(gb(1))}, and up to ${bytes(gb(2))} more`);
+  assert.equal(actionLabel({ count: 3, free: gb(1), upTo: gb(2), trash: gb(3) }), `Clean 3 items — free about ${bytes(gb(1))}, and up to ${bytes(gb(2))} more, move ${bytes(gb(3))} to the trash`);
 });

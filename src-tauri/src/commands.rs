@@ -26,20 +26,25 @@ pub struct DrivesReport {
     pub state: &'static str,
     pub age_s: Option<u64>,
     pub drives: Vec<crate::health::DriveHealth>,
+    /// What Lunaris's own record says of the months, by drive id.
+    pub wear: Vec<crate::health::wearlog::View>,
 }
 
 #[tauri::command]
-pub async fn drives_health(reader: State<'_, Arc<crate::health::Reader>>, tests: State<'_, Arc<crate::health::selftest::SelfTests>>) -> Result<DrivesReport, String> {
-    let (reader, tests) = (reader.inner().clone(), tests.inner().clone());
+pub async fn drives_health(checks: State<'_, Arc<crate::scrub::Checks>>, reader: State<'_, Arc<crate::health::Reader>>, tests: State<'_, Arc<crate::health::selftest::SelfTests>>, wear: State<'_, Arc<crate::health::wearlog::WearLog>>) -> Result<DrivesReport, String> {
+    let (checks, reader, tests, wear) = (checks.inner().clone(), reader.inner().clone(), tests.inner().clone(), wear.views(&crate::timeutil::local_offset_s));
     // The read has its own time limit; it runs off the command thread either way.
-    tauri::async_runtime::spawn_blocking(move || match reader.read() {
-        crate::health::Read::Fresh(drives) => {
-            tests.note_drives(&drives, now_s());
-            DrivesReport { state: "ok", age_s: None, drives: crate::health::shown(drives) }
+    tauri::async_runtime::spawn_blocking(move || {
+        checks.before_counters(now_s());
+        match reader.read() {
+            crate::health::Read::Fresh(drives) => {
+                tests.note_drives(&drives, now_s());
+                DrivesReport { state: "ok", age_s: None, drives: crate::health::shown(drives), wear }
+            }
+            crate::health::Read::Stale(drives, age) => DrivesReport { state: "stale", age_s: Some(age.as_secs()), drives: crate::health::shown(drives), wear },
+            crate::health::Read::StillReading => DrivesReport { state: "reading", age_s: None, drives: Vec::new(), wear },
+            crate::health::Read::Unavailable(drives) => DrivesReport { state: "unavailable", age_s: None, drives: crate::health::shown(drives), wear },
         }
-        crate::health::Read::Stale(drives, age) => DrivesReport { state: "stale", age_s: Some(age.as_secs()), drives: crate::health::shown(drives) },
-        crate::health::Read::StillReading => DrivesReport { state: "reading", age_s: None, drives: Vec::new() },
-        crate::health::Read::Unavailable(drives) => DrivesReport { state: "unavailable", age_s: None, drives: crate::health::shown(drives) },
     })
     .await
     .map_err(|e| e.to_string())
@@ -99,6 +104,29 @@ pub async fn selftest_status(tests: State<'_, Arc<crate::health::selftest::SelfT
     })
     .await
     .map_err(|e| format!("The self-test status could not be read: {e}"))
+}
+
+/// The checks of the files on every mounted Btrfs file system: the last one, and one that runs. Read from the system's
+/// log, no password; without Btrfs nothing is read.
+#[tauri::command]
+pub async fn files_checks(checks: State<'_, Arc<crate::scrub::Checks>>) -> Result<crate::scrub::Report, String> {
+    let checks = checks.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || checks.poll(now_s())).await.map_err(|e| format!("The checks of the files could not be read: {e}"))
+}
+
+/// Starts a check of every file on one file system, after the page's question. The system asks for the password in its own
+/// window; this returns when that was answered and the check was seen to begin.
+#[tauri::command]
+pub async fn files_check_start(id: String, checks: State<'_, Arc<crate::scrub::Checks>>) -> Result<crate::health::selftest::Outcome, String> {
+    let checks = checks.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || checks.start(&id, &now_s, &|| std::thread::sleep(crate::scrub::START_EVERY))).await.map_err(|e| format!("The request stopped: {e}"))
+}
+
+/// Stops the check that runs; the system asks for the password again.
+#[tauri::command]
+pub async fn files_check_stop(id: String, checks: State<'_, Arc<crate::scrub::Checks>>) -> Result<crate::health::selftest::Outcome, String> {
+    let checks = checks.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || checks.stop(&id, &now_s, &|| std::thread::sleep(crate::scrub::START_EVERY))).await.map_err(|e| format!("The request stopped: {e}"))
 }
 
 /// Whether the window is showing (false after a `--hidden` start), so the window can seed its timers.
@@ -202,6 +230,7 @@ pub fn sample_alarm(kind: Kind) -> AlertEvent {
         Kind::DiskFull => "a drive is 99% full",
         Kind::MemoryFull => "memory is nearly full",
         Kind::Health => "a drive needs a look",
+        Kind::LaptopBattery => "the laptop battery is almost empty",
         _ => "something is running hot",
     };
     AlertEvent { kind, level: Level::Alarm, subject: "test".into(), value: 99.0, title: format!("Test: {what}"), body: "This is only a test of the alert sound.".into() }
@@ -248,7 +277,7 @@ pub async fn top_programs(by: crate::procs::By, state: State<'_, Arc<ProcState>>
     }
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let root = std::path::Path::new("/proc");
+        let (root, names) = (std::path::Path::new("/proc"), crate::procs::Names::real());
         let prev = {
             let mut g = state.snap.lock().map_err(|_| "busy".to_string())?;
             match g.take() {
@@ -257,12 +286,12 @@ pub async fn top_programs(by: crate::procs::By, state: State<'_, Arc<ProcState>>
             }
         };
         let prev = prev.unwrap_or_else(|| {
-            let s = crate::procs::snapshot(root);
+            let s = names.snapshot(root);
             std::thread::sleep(std::time::Duration::from_millis(500));
             s
         });
-        let now = crate::procs::snapshot(root);
-        let mut out = crate::procs::top(&prev, &now, by, my_uid(), 8);
+        let now = names.snapshot(root);
+        let mut out = names.top(&prev, &now, by, my_uid(), 8);
         crate::procs::label(&mut out);
         *state.snap.lock().map_err(|_| "busy".to_string())? = Some((std::time::Instant::now(), now));
         state.store.lock().map_err(|_| "busy".to_string())?.add(by, now_s().max(0) as u64, out.clone());
@@ -274,7 +303,7 @@ pub async fn top_programs(by: crate::procs::By, state: State<'_, Arc<ProcState>>
 
 /// The before-you-play check right now, from what the app already holds plus a half-second look at the processes.
 /// Read-only; call it on a worker, never on the sampler thread.
-pub fn ready_now(app: &tauri::AppHandle) -> crate::ready::Ready {
+pub fn ready_now(app: &tauri::AppHandle, starting: crate::ready::Starting) -> crate::ready::Ready {
     use tauri::Manager;
     let now = now_s();
     let sample = app.try_state::<Arc<Sampler>>().and_then(|s| s.latest());
@@ -298,15 +327,15 @@ pub fn ready_now(app: &tauri::AppHandle) -> crate::ready::Ready {
     if let Some((step, pct)) = app.try_state::<Arc<crate::convert::Convert>>().and_then(|c| c.busy()) {
         jobs.push(crate::ready::Job::Conversion { step, pct });
     }
-    let known = crate::ready::Known { sample: sample.as_ref(), drive_limit_pct, jobs };
-    let snap = crate::ready::collect(&known, std::path::Path::new("/proc"), my_uid(), &|| std::thread::sleep(std::time::Duration::from_millis(500)));
+    let known = crate::ready::Known { sample: sample.as_ref(), drive_limit_pct, jobs, starting };
+    let snap = crate::ready::collect(&known, std::path::Path::new("/proc"), my_uid(), crate::procs::Names::real(), &|| std::thread::sleep(std::time::Duration::from_millis(500)));
     crate::ready::Ready { findings: crate::ready::check(&snap), checked_at_s: now }
 }
 
 /// "Ready to play?": what could get in a game's way right now, in plain words. Changes nothing.
 #[tauri::command]
 pub async fn ready_to_play(app: tauri::AppHandle) -> Result<crate::ready::Ready, String> {
-    blocking(move || ready_now(&app)).await
+    blocking(move || ready_now(&app, crate::ready::Starting::No)).await
 }
 
 /// Everything "Memory in detail" shows, apart from the history line (the window gets that from History).
@@ -343,7 +372,7 @@ pub async fn memory_detail(sampler: State<'_, Arc<Sampler>>) -> Result<Option<Me
             swap: crate::sample::swap::info(root),
             pressure: m.pressure,
             level: m.pressure_level,
-            top: crate::sample::swap::top_swapped(std::path::Path::new("/proc"), my_uid(), 8),
+            top: crate::sample::swap::top_swapped(std::path::Path::new("/proc"), my_uid(), 8, crate::procs::Names::real()),
         })
     })
     .await
@@ -421,14 +450,14 @@ pub async fn start_line_check(shared: State<'_, Arc<crate::hub::Shared>>, seen: 
         let honoured = Some(crate::startup::units::autostart_honoured(&crate::runner::RealRunner));
         let c = crate::startup::found::check_real(&shared.paths, honoured);
         seen.note_start_line(&c, now);
-        start_line_view(&c, std::env::current_exe().ok().as_deref(), &shared.paths.home, crate::advice::detect_format(&shared.paths))
+        start_line_view(&c, crate::paths::own_program().as_deref(), &shared.paths.home, crate::advice::detect_format(&shared.paths))
     })
     .await
 }
 
 #[tauri::command]
 pub fn set_autostart(on: bool, shared: State<'_, Arc<crate::hub::Shared>>) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::paths::own_program().ok_or("Lunaris could not find out where its own program is.")?;
     crate::tray::set_autostart(&shared.paths, on, &exe).map_err(|e| e.to_string())
 }
 
@@ -547,6 +576,13 @@ pub fn get_config(shared: State<'_, Arc<crate::hub::Shared>>) -> crate::config::
     shared.config.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// The heat levels in use (the owner's, else what follows from the part, see `heat`) and the heat alerts that hold now.
+#[tauri::command]
+pub fn heat_levels(shared: State<'_, Arc<crate::hub::Shared>>, sampler: State<'_, Arc<Sampler>>, hub: State<'_, Arc<crate::hub::AlertHub>>) -> crate::heat::Rows {
+    let alerts = shared.config.read().unwrap_or_else(|e| e.into_inner()).alerts.clone();
+    crate::heat::rows(&shared.heat, sampler.latest().as_ref(), &alerts, &hub.active())
+}
+
 /// What the Settings page needs besides the settings themselves.
 #[derive(serde::Serialize)]
 pub struct SettingsInfo {
@@ -582,7 +618,9 @@ fn check_threshold(name: &str, t: &crate::config::Threshold, max: f64) -> Result
         return Err(format!("{name}: the waiting time can be at most {MAX_HOLD_SECS} seconds (1 hour)."));
     }
     // Written so that NaN fails every comparison.
-    if !(t.notice > 0.0 && t.notice < t.alarm && t.alarm <= max) {
+    // Of a heat level that is automatic only the number for older versions is saved, which says nothing about the other one.
+    let ordered = t.notice < t.alarm || t.own_notice != t.own_alarm;
+    if !(t.notice > 0.0 && t.alarm > 0.0 && t.notice <= max && t.alarm <= max && ordered) {
         let unit = if max > 100.0 { "°C" } else { "%" };
         return Err(format!("{name}: \"Worth a look at\" must be above 0 and lower than \"Not good at\", and \"Not good at\" can be at most {max} {unit}."));
     }
@@ -649,8 +687,10 @@ pub fn save_lock() -> std::sync::MutexGuard<'static, ()> {
 
 /// Settings that another window owns stay as saved: the mini window's view is changed only from
 /// its own menu, so a Settings page opened earlier (holding the older value) cannot put it back.
+/// The same for the answer about closing the window without a tray (`commands_quit`).
 pub fn keep_window_owned(mut next: crate::config::Config, current: &crate::config::Config) -> crate::config::Config {
     next.mini_view = current.mini_view;
+    next.close_keeps_running = current.close_keeps_running;
     next
 }
 
@@ -680,6 +720,13 @@ pub async fn set_mini_view(view: String, app: tauri::AppHandle, shared: State<'_
     })
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Everything Lunaris sent or held back, for History's "Messages".
+#[tauri::command]
+pub async fn messages_list(shared: State<'_, Arc<crate::hub::Shared>>) -> Result<crate::messages::Messages, String> {
+    let paths = shared.paths.clone();
+    blocking(move || crate::messages::list(&paths)).await
 }
 
 /// Opens the log of removals with the system's default program. `false` when
@@ -736,10 +783,11 @@ mod settings_tests {
 
     #[test]
     fn saving_settings_never_changes_the_mini_windows_view() {
-        let current = Config { mini_view: crate::config::MiniView::Moon, ..Config::default() };
+        let current = Config { mini_view: crate::config::MiniView::Moon, close_keeps_running: Some(true), ..Config::default() };
         let next = Config { sounds_enabled: false, ..Config::default() };
         let kept = keep_window_owned(next, &current);
         assert_eq!(kept.mini_view, crate::config::MiniView::Moon);
+        assert_eq!(kept.close_keeps_running, Some(true));
         assert!(!kept.sounds_enabled, "everything else is the new settings");
     }
 
@@ -863,7 +911,11 @@ pub async fn trash_batch_preview(paths: Vec<String>, tc: State<'_, Arc<crate::tr
 pub async fn trash_batch_confirm(token: String, tc: State<'_, Arc<crate::trashcan::Trashcan>>, scan: State<'_, Arc<crate::scan::ScanState>>, shared: State<'_, Arc<crate::hub::Shared>>) -> Result<crate::trashcan::BatchDone, String> {
     let (tc, scan, shared) = (tc.inner().clone(), scan.inner().clone(), shared.inner().clone());
     shared.removal_gate()?;
-    blocking(move || tc.confirm_batch(&token, &trash_env(&shared), &*scan, &crate::trashcan::RealTrasher, &shared.paths, now_s())).await?
+    blocking(move || {
+        let _moving = crate::lifecycle::TRASH_MOVES.begin();
+        tc.confirm_batch(&token, &trash_env(&shared), &*scan, &crate::trashcan::RealTrasher, &shared.paths, now_s())
+    })
+    .await?
 }
 
 /// The dialog was closed without confirming: drop the waiting request.
@@ -877,7 +929,11 @@ pub fn trash_cancel(token: String, tc: State<'_, Arc<crate::trashcan::Trashcan>>
 pub async fn trash_confirm(token: String, tc: State<'_, Arc<crate::trashcan::Trashcan>>, scan: State<'_, Arc<crate::scan::ScanState>>, shared: State<'_, Arc<crate::hub::Shared>>) -> Result<crate::trashcan::Done, String> {
     let (tc, scan, shared) = (tc.inner().clone(), scan.inner().clone(), shared.inner().clone());
     shared.removal_gate()?;
-    blocking(move || tc.confirm(&token, &trash_env(&shared), &*scan, &crate::trashcan::RealTrasher, &shared.paths, now_s())).await?
+    blocking(move || {
+        let _moving = crate::lifecycle::TRASH_MOVES.begin();
+        tc.confirm(&token, &trash_env(&shared), &*scan, &crate::trashcan::RealTrasher, &shared.paths, now_s())
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -980,8 +1036,9 @@ use crate::sensors_unlock::{TryStatus, UnlockInfo, Unlocker};
 
 /// What is locked now, and the copy-only lines. Reads a few small system files; never prompts.
 #[tauri::command]
-pub async fn unlock_info() -> Result<UnlockInfo, String> {
-    blocking(|| crate::sensors_unlock::info(std::path::Path::new("/"))).await
+pub async fn unlock_info(shared: State<'_, Arc<crate::hub::Shared>>) -> Result<UnlockInfo, String> {
+    let tried = shared.drivers_tried();
+    blocking(move || crate::sensors_unlock::info(std::path::Path::new("/"), &tried)).await
 }
 
 /// What the one "Try it now" is doing; the page asks every second or so while it waits.
@@ -991,15 +1048,43 @@ pub fn unlock_status(un: State<'_, Arc<Unlocker>>) -> TryStatus {
 }
 
 /// One password prompt, then a short look for new readings. Returns at once; the work runs on its own
-/// thread and the page follows it with `unlock_status`. Nothing is sent from the window: the driver is fixed in the code.
+/// thread and the page follows it with `unlock_status`. Nothing is sent from the window: which driver it is
+/// follows from the board, out of a list that is fixed in the code.
 #[tauri::command]
 pub fn unlock_try(un: State<'_, Arc<Unlocker>>, shared: State<'_, Arc<crate::hub::Shared>>) -> Result<(), String> {
     let (un, shared) = (un.inner().clone(), shared.inner().clone());
-    let ticket = un.begin()?;
+    let root = std::path::Path::new("/");
+    let (driver, _) = crate::sensors_unlock::next_driver(root, &shared.drivers_tried()).ok_or("Lunaris knows no sensor driver that would help on this computer.")?;
+    let ticket = un.begin(driver)?;
     std::thread::spawn(move || {
-        un.run(ticket, &crate::runner::RealRunner, &shared.paths, std::path::Path::new("/"), &|| std::thread::sleep(crate::sensors_unlock::WATCH_EVERY));
+        un.run(ticket, &crate::runner::RealRunner, &shared.paths, root, &|| std::thread::sleep(crate::sensors_unlock::WATCH_EVERY), &|d, in_vain| shared.note_driver_tried(d, in_vain));
     });
     Ok(())
+}
+
+// ---- A failed service once more (version 12) ----
+
+use crate::services::Again;
+
+/// Which of the services that are failed now may be started again. Read only.
+#[tauri::command]
+pub async fn services_look(again: State<'_, Arc<Again>>) -> Result<Vec<crate::services::Row>, String> {
+    let again = again.inner().clone();
+    blocking(move || again.look(&crate::runner::RealRunner, std::path::Path::new("/"))).await
+}
+
+/// The question for one of them. The name counts only if it is on the list that is read again here.
+#[tauri::command]
+pub async fn service_ask(scope: String, name: String, again: State<'_, Arc<Again>>) -> Result<crate::services::Question, String> {
+    let again = again.inner().clone();
+    blocking(move || again.ask(&scope, &name, &crate::runner::RealRunner, std::path::Path::new("/"))).await?
+}
+
+/// Only the token of an answered question comes from the window. Ends when it is clear how the start went.
+#[tauri::command]
+pub async fn service_start(token: String, again: State<'_, Arc<Again>>, shared: State<'_, Arc<crate::hub::Shared>>) -> Result<crate::services::Answer, String> {
+    let (again, shared) = (again.inner().clone(), shared.inner().clone());
+    blocking(move || again.start(&token, &crate::runner::RealRunner, std::path::Path::new("/"), &shared.paths, &|| std::thread::sleep(crate::services::LOOK_EVERY))).await?
 }
 
 // ---- Startup (v2 task 3) ----
@@ -1246,6 +1331,7 @@ pub async fn apps_leftovers_preview(id: String, paths: Vec<String>, store: State
 pub async fn apps_leftovers_confirm(token: String, store: State<'_, Arc<LeftoverStore>>, shared: State<'_, Arc<crate::hub::Shared>>) -> Result<crate::apps::leftovers::LeftoverDone, String> {
     let (store, shared) = (store.inner().clone(), shared.inner().clone());
     blocking(move || {
+        let _moving = crate::lifecycle::TRASH_MOVES.begin();
         let others = || crate::apps::leftovers::installed_names(&crate::apps::live(&shared).0, &crate::runner::RealRunner);
         store.confirm(&token, &|| shared.removal_gate(), &others, &trash_env(&shared), &crate::trashcan::RealTrasher, &shared.paths)
     })
@@ -1283,7 +1369,7 @@ pub async fn unmount_start(id: String, m: State<'_, Arc<crate::mounting::Mountin
 #[tauri::command]
 pub async fn network_poll(reset: bool, watch: State<'_, Arc<crate::netwatch::Watch>>) -> Result<crate::netwatch::View, String> {
     let watch = watch.inner().clone();
-    blocking(move || watch.poll(&crate::runner::RealRunner, reset, now_s())).await
+    blocking(move || watch.poll(&crate::runner::RealRunner, crate::procs::Names::real(), std::path::Path::new("/proc"), reset, now_s())).await
 }
 
 /// The page was closed: forget the tally.
@@ -1367,5 +1453,40 @@ pub async fn dupes_remove_preview(paths: Vec<String>, store: State<'_, Arc<crate
 pub async fn dupes_remove_confirm(token: String, store: State<'_, Arc<crate::dupes::DupeStore>>, scan: State<'_, Arc<crate::scan::ScanState>>, shared: State<'_, Arc<crate::hub::Shared>>) -> Result<crate::dupes::RemoveDone, String> {
     let (store, scan, shared) = (store.inner().clone(), scan.inner().clone(), shared.inner().clone());
     shared.removal_gate()?;
-    blocking(move || store.remove_confirm(&token, &trash_env(&shared), &*scan, &crate::trashcan::RealTrasher, &shared.paths, now_s())).await?
+    blocking(move || {
+        let _moving = crate::lifecycle::TRASH_MOVES.begin();
+        store.remove_confirm(&token, &trash_env(&shared), &*scan, &crate::trashcan::RealTrasher, &shared.paths, now_s())
+    })
+    .await?
+}
+
+// ---- Version 12: restart, settings files left by updates, firmware (all of them only look) ----
+
+/// What still waits for a restart, in the card's own words; nothing when nothing does.
+#[tauri::command]
+pub async fn restart_view(watch: State<'_, Arc<crate::updates::restart::RestartWatch>>) -> Result<Option<[String; 2]>, String> {
+    let watch = watch.inner().clone();
+    blocking(move || watch.need(now_s()).map(|n| [n.text(), n.until_then().to_string()])).await
+}
+
+/// The settings files left by updates (nothing on a PC without pacman). `fresh`: the part was just opened.
+#[tauri::command]
+pub async fn left_files(fresh: bool, left: State<'_, Arc<crate::updates::leftfiles::LeftFiles>>) -> Result<Option<crate::updates::leftfiles::View>, String> {
+    let left = left.inner().clone();
+    blocking(move || left.view(now_s(), fresh)).await
+}
+
+/// The comparison for one file of that list.
+#[tauri::command]
+pub async fn left_file_diff(path: String, left: State<'_, Arc<crate::updates::leftfiles::LeftFiles>>) -> Result<crate::updates::leftfiles::Diff, String> {
+    let left = left.inner().clone();
+    blocking(move || left.diff(&path)).await?
+}
+
+/// Firmware updates fwupd knows of (nothing on a PC without it). Not asked while a game is open.
+#[tauri::command]
+pub async fn firmware_view(app: tauri::AppHandle, firmware: State<'_, Arc<crate::updates::firmware::Firmware>>) -> Result<Option<crate::updates::firmware::View>, String> {
+    let playing = tauri::Manager::try_state::<Arc<crate::games::Games>>(&app).is_some_and(|g| g.is_open());
+    let firmware = firmware.inner().clone();
+    blocking(move || firmware.view(now_s(), playing)).await
 }

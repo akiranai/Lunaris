@@ -11,6 +11,8 @@ pub const SNAPSHOTS: &str = "snapshots";
 pub const SENSORS: &str = "sensor driver";
 pub const SELFTEST: &str = "drive self-test";
 pub const MOUNTING: &str = "drive mounting";
+pub const SERVICE: &str = "service start";
+pub const FILES_CHECK: &str = "check of the files";
 
 /// What to tell the owner when another action holds the gate: says what is busy.
 pub fn busy_text(holder: &str) -> String {
@@ -20,7 +22,9 @@ pub fn busy_text(holder: &str) -> String {
         SNAPSHOTS => "A snapshot action is running. Wait for it to finish.".to_string(),
         SENSORS => "The sensor driver is being tried. Wait for it to finish.".to_string(),
         SELFTEST => "A drive self-test is waiting for its password window. Answer or close it first.".to_string(),
+        SERVICE => "A service is waiting for its password window. Answer or close it first.".to_string(),
         MOUNTING => "A drive is being mounted or unmounted and the system may be waiting for its password window. Answer or close it first.".to_string(),
+        FILES_CHECK => "The check of a drive's files is waiting for its password window. Answer or close it first.".to_string(),
         _ => "Another password window is open right now. Finish or close it first.".to_string(),
     }
 }
@@ -171,6 +175,7 @@ mod tests {
         assert!(busy_text(SNAPSHOTS).contains("snapshot"));
         assert!(busy_text(SENSORS).contains("sensor driver"));
         assert!(busy_text(SELFTEST).contains("self-test"));
+        assert!(busy_text(FILES_CHECK).starts_with("The check of a drive's files"));
         assert!(busy_text("something else").starts_with("Another password window"));
     }
 

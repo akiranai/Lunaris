@@ -1,11 +1,11 @@
-// "Check everything" on the Logs page: the band (button and result line), the four piles and the diagnosis card.
+// "Check everything" on Problems, From the logs: the band (button and result line), the four piles and the diagnosis card.
 // Everything from the backend, and every log line, goes into the page with textContent only. The check runs when the
-// page opens, when the period changes and when the button is pressed: never on a timer, never on a refresh tick.
+// tab opens, when the period changes and when the button is pressed: never on a timer, never on a refresh tick.
 import { call } from '../api.js';
 import { count } from '../lib/format.js';
 import { stepButton } from '../lib/fixmodel.js';
-import { runStep } from './advice-fix.js';
-import { PILES, pileTitle, markFor, startsOpen, resultLine, byPile, quietLine, pileRows, rowTitle } from '../lib/diagnosemodel.js';
+import { runStep, closeFix } from './advice-fix.js';
+import { PILES, pileTitle, markFor, startsOpen, resultLine, byPile, quietLine, pileRows, programRows, showsCount, rowTitle } from '../lib/diagnosemodel.js';
 import { startAsk, stopAsk, askRow, askPile, askCard, askIsOn } from './logs-ask.js';
 
 let st = null;
@@ -121,11 +121,11 @@ function render(view) {
   const me = st;
   if (!view.readable) {
     me.piles.replaceChildren();
-    me.line.textContent = 'The check needs the system log, which this account may not read yet. The "What went wrong" tab explains how to allow it.';
+    me.line.textContent = 'The check needs the system log, which this account may not read yet. "What went wrong" below explains how to allow it.';
     return;
   }
   const quiet = quietLine(view);
-  me.line.textContent = quiet || resultLine(view);
+  me.line.textContent = quiet || resultLine(view, when);
   const groups = byPile(view.findings);
   me.piles.replaceChildren(...PILES.filter((p) => groups[p].length).map((p) => pile(p, groups[p])));
 }
@@ -140,9 +140,32 @@ function pile(p, findings) {
   const list = h('div', 'dx-list');
   const bar = askPile(p, findings);
   if (bar) list.append(bar);
-  const { rows, more } = pileRows(findings);
-  list.append(...rows.map((f) => row(f)));
+  fill(list, p === 'unsure' ? programRows(findings) : pileRows(findings));
+  d.append(sum, list);
+  return d;
+}
+
+function fill(list, { rows, more }) {
+  list.append(...rows.map((r) => (r.findings ? programRow(r) : row(r))));
   if (more) list.append(h('p', 'dx-more muted', more));
+}
+
+/** One row for a program with many messages Lunaris does not know; opened, it shows each as a row of its own. */
+function programRow(g) {
+  const d = h('details', 'dx-prog');
+  const main = h('span', 'dx-main');
+  const meta = h('span', 'dx-meta muted');
+  meta.append(h('span', 'dx-unknown', 'Not known to Lunaris'), h('span', 'num', `last ${when(g.last_us)}`));
+  main.append(h('span', 'dx-title', g.title), meta);
+  const sum = h('summary', 'dx-row');
+  sum.append(mark('unsure'), main, h('span', 'dx-count num', `×${count(g.count)}`));
+  const list = h('div', 'dx-list');
+  const key = `program ${g.program}`;
+  // Its rows are drawn when it is opened: a program can have thousands.
+  const draw = () => { if (d.open && !list.childElementCount) fill(list, pileRows(g.findings)); };
+  d.addEventListener('toggle', () => { draw(); if (st) st.open[key] = d.open; });
+  d.open = st.open[key] ?? false;
+  draw();
   d.append(sum, list);
   return d;
 }
@@ -167,7 +190,8 @@ function row(f) {
   if (f.by === 'claude' && askIsOn()) meta.append(h('span', 'ask-chip', "Claude's opinion"));
   main.append(meta);
   if (f.reason) main.append(h('span', 'dx-reason muted', f.reason));
-  b.append(mark(f.pile), main, h('span', 'dx-count num', `×${count(f.count)}`));
+  b.append(mark(f.pile), main);
+  if (showsCount(f)) b.append(h('span', 'dx-count num', `×${count(f.count)}`));
   b.addEventListener('click', () => openCard(f, b));
   const extra = askClaudeSlot(f, 'row', { trigger: () => b });
   if (!extra) return b;
@@ -262,7 +286,7 @@ function openCard(f, trigger) {
     }));
   }
   if (card.can_ignore) {
-    body.append(h('p', 'muted dx-hint', 'Ignoring hides every message like this from the Logs page and the Overview count. You can bring it back in Settings.'));
+    body.append(h('p', 'muted dx-hint', 'Ignoring hides every message like this from this page and the Overview count. You can bring it back in Settings.'));
     const ign = button('Ignore this message', 'btn', async () => {
       ign.disabled = true;
       try {
@@ -286,7 +310,7 @@ function openCard(f, trigger) {
   close.focus(); // the safe choice has the focus
 }
 
-// ---- Hooks for the Logs page ----
+// ---- Hooks for the tab ----
 /**
  * `opts.range()` is the chosen period, `opts.showRaw(cursor, trigger)` opens the plain log at a line and
  * `opts.afterIgnore()` lets the page redraw. Runs a check right away.
@@ -308,9 +332,17 @@ export function refreshCheck() {
   run();
 }
 
+/** Another tab is open now: the card, a step's question and the question to Claude close as their own buttons close them. */
+export function closeCheck() {
+  closeFix();
+  st?.card?.close();
+  // Its close stops a waiting question and throws the reply away (logs-ask.js).
+  document.querySelector('dialog.ask-dialog')?.close();
+}
+
 export function unmountCheck() {
   stopAsk();
-  st?.card?.close?.();
+  closeCheck();
   if (st?.retry) clearTimeout(st.retry);
   st = null;
 }

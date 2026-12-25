@@ -71,6 +71,10 @@ pub struct FindingFacts {
     pub crashed: Vec<String>,
     /// Service names with whether each is the owner's own (user) service.
     pub units: Vec<(String, bool)>,
+    /// How often the service that failed most often failed; `None` when no line tells.
+    pub failures: Option<u64>,
+    /// The system stopped starting a service because it was started too often.
+    pub held_back: bool,
     /// Which graphics driver the line named (`amdgpu`, `i915`, `nouveau`, `nvidia`), when it could be told.
     pub gpu_driver: Option<String>,
     /// For a kernel report: the driver and the function its first line (or its `RIP:` line) names.
@@ -89,6 +93,8 @@ pub struct DamagedFile {
     pub other_names: usize,
     /// Whether a part of the drive that is mounted now holds it (a snapshot is not); `None` when that is not known.
     pub in_use: Option<bool>,
+    /// Another file is now at each of its names in a mounted part of the drive.
+    pub replaced: bool,
 }
 
 /// Where a kernel report says it happened: a driver (module) name and a function name, each a plain word.
@@ -175,6 +181,8 @@ pub struct FindingView {
     pub first_us: i64,
     pub last_us: i64,
     pub source: String,
+    /// The gravest of its lines, as the journal counts (0 to 7, 0 the worst).
+    pub priority: u8,
     pub sample: String,
     pub last_cursor: String,
     /// Every group key of this finding (for the ignore list).
@@ -190,6 +198,9 @@ pub struct CheckView {
     pub counts: Counts,
     pub ignored: usize,
     pub capped: bool,
+    /// When capped: everything from this time on was looked at, and from before it at most the newest serious lines.
+    pub since_us: Option<i64>,
+    pub left_out: Option<logs::LeftOut>,
     pub lines: usize,
     pub readable: bool,
     pub note: Option<String>,
@@ -215,14 +226,22 @@ fn unknown_title(groups: &[GroupDetail]) -> String {
     fold::excerpt(newest.and_then(|g| g.samples.first()).map_or("", String::as_str))
 }
 
+/// "The firewall blocked 4,262 connection attempts": the number is what this message has to say.
+fn firewall_title(n: u64) -> String {
+    let digits = n.to_string();
+    let spaced: String = digits.char_indices().flat_map(|(i, c)| (i > 0 && (digits.len() - i).is_multiple_of(3)).then_some(',').into_iter().chain([c])).collect();
+    format!("The firewall blocked {spaced} connection attempt{}", if n == 1 { "" } else { "s" })
+}
+
 /// Warnings and worse of `range`, sorted into piles: one finding per family (all its groups), one per group no
 /// family knows; facts are read only for what the found families need, and only once. Sorted by pile, then newest
-/// last seen first. Runs commands only through `runner` (give it a time limit) and holds no lock. Time: the journal
-/// read gets the runner's own limit; each fact command (crash list, failed system and user services) at most
-/// `FACT_LIMIT`, so with a 20 s runner the worst case is 20 + 3 * 5 = 35 s.
+/// last seen first. Runs commands only through `runner` (give it a time limit) and holds no lock. Time: the first part
+/// of the log gets the runner's own limit, further parts 2 s and one last of 5 s, the serious lines before a stop two of
+/// 5 s, and each fact command (crash list, failed system and user services) at most `FACT_LIMIT`, so with a 20 s runner
+/// the worst case is 20 + 7 + 10 + 3 * 5 = 52 s, and one more for a look at where damaged files were.
 pub fn check(runner: &dyn Runner, env: &CheckEnv, range: Range, ignored: &[String], now_s: i64, off: &dyn Fn(i64) -> i64) -> (CheckView, Vec<Finding>) {
     let read = logs::check_read_tagged(runner, range, ignored, &fold::tags);
-    let mut view = CheckView { check_id: 0, counts: Counts::default(), ignored: read.ignored_groups, capped: read.capped, lines: read.lines, readable: read.readable, note: read.note.clone(), findings: Vec::new() };
+    let mut view = CheckView { check_id: 0, counts: Counts::default(), ignored: read.ignored_groups, capped: read.capped, since_us: read.since_us, left_out: read.left_out.clone(), lines: read.lines, readable: read.readable, note: read.note.clone(), findings: Vec::new() };
     if !read.readable {
         return (view, Vec::new());
     }
@@ -294,23 +313,38 @@ pub fn check(runner: &dyn Runner, env: &CheckEnv, range: Range, ignored: &[Strin
             // conservative choice, which can only show a start-up message one step higher, never hide one.
             t.after_startup = env.boot_s <= 0 || range == Range::PreviousBoot || times.iter().any(|&x| x > startup_end_us);
         }
-        let facts = f.family.map(|fam| sources.facts_for(fam, &f.groups)).unwrap_or_default();
+        let mut facts = f.family.map(|fam| sources.facts_for(fam, &f.groups)).unwrap_or_default();
+        // A device name of an earlier start-up can have been another drive's.
+        if range != Range::ThisBoot && (range == Range::PreviousBoot || env.boot_s <= 0 || f.groups.iter().any(|g| !g.files.is_empty() && g.first_us < env.boot_s.saturating_mul(1_000_000))) {
+            facts.damaged.iter_mut().for_each(|d| d.replaced = false);
+        }
         f.verdict = f.family.map(|fam| settle(fam, &t, &facts));
         let mut card = build_card(f.family, &f.groups, &facts, f.verdict, timing_line(&t, now_s, off));
+        let count: u64 = counted.iter().map(|g| g.count).sum();
+        // Their lines are addresses and nothing else: left out here.
+        let firewall = f.id == "firewall_block" || f.id == "firewall_out";
         let (title, title_is_line) = match f.family {
+            Some(_) if f.id == "firewall_block" => (firewall_title(count), false),
             Some(fam) => (fam.title.to_string(), false),
             None if f.id == fold::PIECES => (fold::PIECES_TITLE.to_string(), false),
             None => (unknown_title(&f.groups), true),
         };
-        if f.family.is_none() {
+        if f.family.is_none() || firewall {
             card.title = title.clone();
+        }
+        if firewall {
+            card.samples.clear();
+            card.facts.push("There may have been more: many firewalls write down only a few in a minute.".to_string());
+            card.facts.push("The addresses in these lines are left out here. \"Show in the log\" opens the lines themselves.".to_string());
         }
         if f.id == fold::PIECES {
             card.what = fold::PIECES_WHAT.to_string();
             card.impact = fold::PIECES_IMPACT.to_string();
         }
         if folded > 0 {
-            card.facts.push(format!("The kernel's report around it ran to {} more {} (such as the list of programs and their memory, or the chain of function calls). They are part of this finding, not separate messages; \"Show in the log\" opens them.", folded, if folded == 1 { "line" } else { "lines" }));
+            let lines = if folded == 1 { "line" } else { "lines" };
+            let first = if fold::is_report(&f.id) { format!("The kernel's report around it ran to {folded} more {lines} (such as the list of programs and their memory, or the chain of function calls).") } else { format!("The log has {folded} more {lines} with details of it.") };
+            card.facts.push(format!("{first} They are part of this finding, not separate messages; \"Show in the log\" opens them."));
         }
         let pile = f.verdict.map_or(Pile::Unsure, Pile::from);
         let newest = counted.iter().copied().max_by_key(|g| g.last_us);
@@ -330,11 +364,12 @@ pub fn check(runner: &dyn Runner, env: &CheckEnv, range: Range, ignored: &[Strin
             title,
             title_is_line,
             reason: if pile == Pile::Harmless { f.family.and_then(|fam| fam.harmless_reason).map(str::to_string) } else { None },
-            count: counted.iter().map(|g| g.count).sum(),
+            count,
             first_us: counted.iter().map(|g| g.first_us).min().unwrap_or(0),
             last_us: counted.iter().map(|g| g.last_us).max().unwrap_or(0),
             source,
-            sample: newest.and_then(|g| g.samples.first()).map(|s| plain(s, 300)).unwrap_or_default(),
+            priority: counted.iter().map(|g| g.priority).min().unwrap_or(7),
+            sample: newest.filter(|_| !firewall).and_then(|g| g.samples.first()).map(|s| plain(s, 300)).unwrap_or_default(),
             last_cursor: newest.map(|g| g.last_cursor.clone()).unwrap_or_default(),
             keys,
             card,

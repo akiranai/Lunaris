@@ -24,6 +24,8 @@ export async function confirmEnd(prog, force, changed = false, prev = null) {
     p.textContent = w.parts;
     body.append(...(changed ? [p, line] : [line, p]));
   } else body.append(line);
+  // The games that would go with it come right after the program itself.
+  if (w.carried) line.after(h2(w.carried));
   if (w.helper) body.append(h2(w.helper));
   return confirm({ title: w.title, bodyHtml: body, actionLabel: w.action, danger: true });
 }

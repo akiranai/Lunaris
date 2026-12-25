@@ -1,0 +1,71 @@
+# Apps that the desktop starts as services of their own (KDE, autostart): every helper sits in the app's group. An editor
+# with its helpers, one of which left its side; a browser and a terminal job opened from it; a chat app behind a script.
+[8000] parent=1200 mem=200
+is=Kate
+comm=kate
+exe=/usr/bin/kate
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.kde.kate@1f2e3d.service
+env=SYSTEMD_EXEC_PID=8000
+[8001] parent=8000 mem=900
+is=Kate or Clangd
+comm=clangd
+exe=/usr/bin/clangd
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.kde.kate@1f2e3d.service
+env=SYSTEMD_EXEC_PID=8000
+[8002] parent=8000 mem=30
+is=Kate or Python script
+comm=python3
+exe=/usr/bin/python3.14
+args=python3 | /home/maren/Letter to Holt.py
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.kde.kate@1f2e3d.service
+env=SYSTEMD_EXEC_PID=8000
+[8003] parent=1200 mem=300
+is=Clangd
+comm=clangd
+exe=/usr/bin/clangd
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.kde.kate@1f2e3d.service
+env=SYSTEMD_EXEC_PID=8000
+[8004] parent=8000 mem=700
+is=Firefox
+comm=firefox
+exe=/usr/lib/firefox/firefox
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.kde.kate@1f2e3d.service
+env=SYSTEMD_EXEC_PID=8000
+[8005] parent=8004 mem=100
+is=Firefox
+comm=Web Content
+exe=/usr/lib/firefox/firefox
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.kde.kate@1f2e3d.service
+env=SYSTEMD_EXEC_PID=8000
+[8006] parent=8000 mem=4
+is=-
+comm=bash
+exe=/usr/bin/bash
+args=/bin/bash
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.kde.kate@1f2e3d.service
+env=SYSTEMD_EXEC_PID=8000
+[8007] parent=8006 mem=9
+is=Make or Kate
+comm=make
+exe=/usr/bin/make
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.kde.kate@1f2e3d.service
+env=SYSTEMD_EXEC_PID=8000
+[8100] parent=1200 mem=3
+is=Example Chat or Example-chat
+comm=example-chat
+exe=/usr/bin/bash
+args=/bin/sh | /usr/bin/example-chat
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-example\x2dchat@autostart.service
+env=SYSTEMD_EXEC_PID=8100
+[8101] parent=8100 mem=300
+is=Example Chat or Example-chat
+comm=example-chat
+exe=/opt/example-chat/example-chat
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-example\x2dchat@autostart.service
+env=SYSTEMD_EXEC_PID=8100
+[8102] parent=8101 mem=90
+is=Example Chat or Example-chat
+comm=example-chat
+exe=/opt/example-chat/example-chat
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-example\x2dchat@autostart.service
+env=SYSTEMD_EXEC_PID=8100

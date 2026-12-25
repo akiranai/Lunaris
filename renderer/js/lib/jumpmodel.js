@@ -3,24 +3,42 @@
 // a row either opens a page (a hash) or names one of the actions below, which the window wires to
 // the same functions their own buttons call.
 
+import { TABS, addressFor } from './route.js';
+
 /** The pages' everyday words, so "space", "boot" or "backup" find them. */
 const PAGE_WORDS = {
   overview: 'home dashboard now processor graphics card memory temperature dials',
   history: 'past graph chart week temperatures',
   network: 'internet wifi connections traffic',
   games: 'play steam fps frame rate sessions',
-  changes: 'what changed timeline recent',
-  logs: 'errors journal crashes messages',
-  advice: 'suggestions tips worth look',
+  problems: 'suggestions tips errors trouble wrong',
   storage: 'space folders disk usage drive full',
   drives: 'health smart ssd disk wear',
   cleanup: 'clean cache junk free space',
   snapshots: 'backup restore snapper rollback',
   apps: 'programs installed remove uninstall updates packages',
   startup: 'boot autostart services login',
+  tools: 'helpers unlock',
   settings: 'preferences options',
   busy: 'programs processes running close end stop quit task manager heavy hungry slow window',
 };
+
+/** Words for the tabs of Problems and History; the names these had as pages of their own still find them. */
+const TAB_WORDS = {
+  look: 'advice suggestions tips',
+  logs: 'errors journal crashes messages check everything',
+  raw: 'raw logs journal lines search',
+  graphs: 'charts temperatures normal batteries charge headsets mouse keyboard',
+  changes: 'timeline recent updates feels off',
+  messages: 'notifications alerts past held back missed',
+  letters: 'monthly letter month summary',
+};
+
+/** The helpers of Extra tools that are places; saving the report is an action (below). */
+const TOOLS = [
+  { title: 'Move a drive to a Linux format', arg: 'convert', words: 'convert conversion windows ntfs exfat reformat' },
+  { title: 'Unlock more sensors', arg: 'at=unlock', words: 'fans voltage power' },
+];
 
 /** The Storage page's tabs (`#storage?tab=<id>`). */
 export const STORAGE_TABS = [
@@ -35,11 +53,11 @@ const SECTION_WORDS = {
   motion: 'animation sky aurora stars nebula reduce theme look time of day background moving still',
   start: 'autostart boot login',
   mini: 'small window',
-  sensors: 'unlock fans voltage',
+  headsets: 'battery charge earphones headphones',
+  quit: 'close exit stop end',
   protected: 'folders keep safe',
   ignored: 'logs messages',
   hidden: 'suggestions advice',
-  report: 'health share',
   log: 'actions removed history',
 };
 
@@ -55,6 +73,7 @@ export const JUMP_ACTIONS = [
   { action: 'updates', label: 'Check for updates', words: 'upgrade packages pacman apps' },
   { action: 'mute', label: 'Mute alerts for 1 hour', words: 'quiet silence notifications pause' },
   { action: 'rescan', label: 'Scan again', where: 'Storage', words: 'rescan folders space storage refresh' },
+  { action: 'quit', label: 'Quit Lunaris', words: 'close exit stop end' },
 ];
 
 /** Everyday words and the plain names the app uses for them. */
@@ -101,7 +120,7 @@ export function normalise(text) {
 const wordsOf = (text) => (text ? normalise(text).split(' ').filter(Boolean) : []);
 
 /**
- * The whole list: pages (sidebar order), the actions, the Storage tabs, the Settings sections and,
+ * The whole list: pages (sidebar order), the actions, the tabs, the Extra tools, the Settings sections and,
  * only when given, app names. `pages` is [{ id, title }], `sections` [{ id, title }].
  */
 export function jumpItems({ pages = [], sections = [], apps = null, games = null }) {
@@ -109,9 +128,10 @@ export function jumpItems({ pages = [], sections = [], apps = null, games = null
   return [
     ...pages.map((p) => item('page', 'Page', p.title, { hash: `#${p.id}` }, PAGE_WORDS[p.id])),
     ...JUMP_ACTIONS.map((a) => item('action', 'Action', a.label, { action: a.action, ...(a.where ? { where: a.where } : {}) }, a.words)),
+    ...Object.entries(TABS).flatMap(([page, tabs]) => tabs.map((t) => item('section', 'Page', t.title, { hash: addressFor(page, `tab=${t.id}`), where: page === 'problems' ? 'Problems' : 'History' }, TAB_WORDS[t.id]))),
+    ...TOOLS.map((t) => item('section', 'Page', t.title, { hash: `#tools?${t.arg}`, where: 'Extra tools' }, `tools ${t.words}`)),
     ...STORAGE_TABS.map((t) => item('section', 'Page', t.title, { hash: `#storage?tab=${t.id}`, where: 'Storage' }, `storage ${t.words}`)),
     ...sections.map((s) => item('section', 'Page', s.title, { hash: `#settings?at=${s.id}`, where: 'Settings' }, `settings ${SECTION_WORDS[s.id] ?? ''}`)),
-    { ...item('section', 'Page', 'Letters', { hash: '#history', where: 'History' }, 'monthly letter month summary report') },
     ...(Array.isArray(games) ? games.map((g) => item('section', 'Game', g.name, { hash: `#games?game=${encodeURIComponent(g.key)}`, where: 'Games' }, 'game play')) : []),
     ...(Array.isArray(apps) ? apps.map((name) => item('app', 'App', String(name), { hash: `#apps?q=${encodeURIComponent(name)}` }, 'app')) : []),
   ];

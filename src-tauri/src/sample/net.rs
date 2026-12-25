@@ -51,6 +51,11 @@ fn default_routes(root: &Path) -> BTreeSet<String> {
     out
 }
 
+/// Whether anything leads out of this PC right now.
+pub fn has_default_route(root: &Path) -> bool {
+    !default_routes(root).is_empty()
+}
+
 /// The ppp interfaces that hold a default route and carry it over no real adapter, as a modem does. PPPoE runs over
 /// a card (the kernel lists it), and a VPN over ppp needs a card that still leads out through a gateway: both are
 /// counted there already.

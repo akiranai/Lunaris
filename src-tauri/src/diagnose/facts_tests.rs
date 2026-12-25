@@ -302,16 +302,16 @@ fn a_damaged_file_is_named_once_however_many_snapshots_hold_it() {
     assert_eq!(
         f,
         vec![
-            DamagedFile { name: "/var/lib/example/runtime/libexample.so".into(), other_names: 1, in_use: Some(true) },
-            DamagedFile { name: "~/Documents/tax.pdf".into(), other_names: 0, in_use: Some(true) },
+            DamagedFile { name: "/var/lib/example/runtime/libexample.so".into(), other_names: 1, in_use: Some(true), replaced: false },
+            DamagedFile { name: "~/Documents/tax.pdf".into(), other_names: 0, in_use: Some(true), replaced: false },
         ]
     );
     // Only in snapshots: the name as the log gives it, and that it is not in use.
     let f = damaged_files(&[scrub_group(&[scrub_line(1318, 9, "etc/example.conf"), scrub_line(1317, 9, "etc/example.conf")])], BTRFS_MOUNTS, home, block.path());
-    assert_eq!(f, vec![DamagedFile { name: "etc/example.conf".into(), other_names: 0, in_use: Some(false) }]);
+    assert_eq!(f, vec![DamagedFile { name: "etc/example.conf".into(), other_names: 0, in_use: Some(false), replaced: false }]);
     // Mounts that could not be read: nothing is claimed about where it is.
     let f = damaged_files(&[scrub_group(&[scrub_line(256, 9, "etc/example.conf")])], "", home, block.path());
-    assert_eq!(f, vec![DamagedFile { name: "etc/example.conf".into(), other_names: 0, in_use: None }]);
+    assert_eq!(f, vec![DamagedFile { name: "etc/example.conf".into(), other_names: 0, in_use: None, replaced: false }]);
     assert!(damaged_files(&[group("kernel", "x", &["BTRFS error (device dm-0): bad tree block start"], &[])], BTRFS_MOUNTS, home, block.path()).is_empty());
 }
 
@@ -655,4 +655,47 @@ fn a_service_not_on_the_failed_list_says_its_scope_is_unknown() {
     let facts = src.facts_for(fam("service_failed"), &[g]);
     assert_eq!(facts.units, vec![("example-sync.service".to_string(), false)]);
     assert!(facts.missing.iter().any(|m| m.contains("your own service or the system's")), "{:?}", facts.missing);
+}
+
+#[test]
+fn a_service_is_judged_by_how_often_it_failed_not_by_how_long_ago() {
+    let f = fam("service_failed");
+    let now = at(18, 0, 0);
+    let group = |norm: &str, count: u64| GroupDetail { count, ..group("systemd", norm, &[norm], &[]) };
+    let judge = |groups: &[GroupDetail], age_s: i64, lines: i64| {
+        let facts = FactSources { usb_root: "/nonexistent".into(), mountinfo: String::new(), drives: Vec::new(), crashes: Vec::new(), failed: Vec::new(), home: "/home/maren".into(), block_root: "/nonexistent".into() }.facts_for(f, groups);
+        let t = t_of(&(0..lines).map(|i| now - age_s - i).collect::<Vec<_>>(), now, 0);
+        (facts.failures, settle(f, &t, &facts))
+    };
+    // One failure writes several lines: worth a look a minute later, twenty minutes later and hours later.
+    let once = [group("example-sync.service: Main process exited, code=exited, status=<n>/FAILURE", 1), group("example-sync.service: Failed with result 'exit-code'.", 1), group("Failed to start example-sync.service - Example sync job.", 1)];
+    for age in [5, 60, 20 * 60, 5 * 3600] {
+        assert_eq!(judge(&once, age, 3), (Some(1), Verdict::Look), "{age} s ago");
+    }
+    // The second failure needs attention at once, and still does hours later.
+    let twice = [group("example-sync.service: Failed with result 'exit-code'.", 1), group("example-sync.service: Failed with result 'signal'.", 1)];
+    for age in [5, 20 * 60, 5 * 3600] {
+        assert_eq!(judge(&twice, age, 2), (Some(2), Verdict::Attention), "{age} s ago");
+    }
+    // Two services that failed once each did not fail again and again.
+    let two = [group("example-sync.service: Failed with result 'exit-code'.", 1), group("example-daemon.service: Failed with result 'timeout'.", 1)];
+    assert_eq!(judge(&two, 5, 2), (Some(1), Verdict::Look));
+    // Each other way a repeated failure is told.
+    for (norm, count) in [("Failed to start example-sync.service - Example sync job.", 2), ("example-sync.service: Scheduled restart job, restart counter is at <n>.", 3), ("example-sync.service: start operation timed out. Terminating.", 2)] {
+        assert_eq!(judge(&[group(norm, count)], 5 * 3600, 1).1, Verdict::Attention, "{norm}");
+    }
+    // Held back by the system's own limit: how often it failed before that is not known, so no number is given.
+    for norm in ["example-sync.service: Start request repeated too quickly.", "example-sync.path: Failed with result 'unit-start-limit-hit'."] {
+        let (failures, verdict) = judge(&[group(norm, 1)], 5 * 3600, 1);
+        assert!(verdict == Verdict::Attention && failures.is_none_or(|n| n < 2), "{norm}: {failures:?} {verdict:?}");
+    }
+    let held = FindingFacts { failures: Some(1), held_back: true, ..Default::default() };
+    let card = build_card(Some(f), &[], &held, Some(Verdict::Attention), String::new());
+    assert!(card.facts.iter().any(|l| l.contains("too often in a short time")) && !card.facts.iter().any(|l| l.contains("failed 1")), "{:?}", card.facts);
+    // The card says how often.
+    let facts = FindingFacts { failures: Some(3), units: vec![("example-sync.service".into(), true)], ..Default::default() };
+    let card = build_card(Some(f), &[], &facts, Some(Verdict::Attention), String::new());
+    assert!(card.facts.iter().any(|l| l == "It failed 3 times."), "{:?}", card.facts);
+    // Nothing countable: judged like any other message.
+    assert_eq!(settle(f, &t_of(&[now - 5 * 3600], now, 0), &FindingFacts::default()), Verdict::Look);
 }

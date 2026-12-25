@@ -30,8 +30,9 @@ fn the_section_3_lines_land_where_the_spec_says() {
         assert_eq!(verdict_of(source, line), Some(Harmless));
     }
     let limit = "Snapshot limit mismatch: 12 Snapper snapshots exceed configured MAX_SNAPSHOT_ENTRIES=8";
-    assert_eq!(id_of("limine-snapper-sync", limit), Some("snapshot_notice"));
-    assert_eq!(verdict_of("limine-snapper-sync", limit), Some(Look));
+    // The setting limits what the start-up menu lists; it says nothing about the drive.
+    assert_eq!(id_of("limine-snapper-sync", limit), Some("snapshot_menu"));
+    assert_eq!(verdict_of("limine-snapper-sync", limit), Some(Harmless));
     let dep = "DEPRECATED: COMMANDS_BEFORE_SAVE and COMMANDS_AFTER_SAVE are deprecated. Use pre/post hook scripts in /etc/boot/hooks/{pre.d,post.d}/ instead.";
     assert_eq!(id_of("limine-snapper-sync", dep), Some("deprecated_setting"));
     assert_eq!(verdict_of("limine-snapper-sync", dep), Some(Harmless));
@@ -81,7 +82,14 @@ const REAL: &[(&str, &str, &str)] = &[
     ("thermal_critical", "kernel", "acpi LNXTHERM:00: critical temperature reached"),
     ("gpu_reset", "kernel", "amdgpu 0000:03:00.0: amdgpu: ring gfx_0.0.0 timeout, signaled seq=1 emitted seq=2"),
     ("gpu_reset", "kernel", "amdgpu 0000:03:00.0: amdgpu: GPU reset begin!"),
-    ("gpu_reset", "kernel", "NVRM: Xid (PCI:0000:01:00): 79, pid=1234, name=example-app, GPU has fallen off the bus."),
+    ("gpu_lost", "kernel", "NVRM: Xid (PCI:0000:01:00): 79, pid=1234, name=example-app, GPU has fallen off the bus."),
+    ("gpu_lost", "kernel", "NVRM: GPU 0000:01:00.0: GPU has fallen off the bus."),
+    ("gpu_lost", "kernel", "amdgpu 0000:03:00.0: amdgpu: device lost from bus!"),
+    ("gpu_reset", "kernel", "NVRM: Xid (PCI:0000:01:00): 109, pid=1234, name=example-app, Ch 0000001e, errorString CTX SWITCH TIMEOUT"),
+    ("gpu_reset", "kernel", "amdgpu 0000:03:00.0: [drm] *ERROR* ring gfx_0.0.0 timeout, signaled seq=1, emitted seq=2"),
+    ("gpu_reset", "kernel", "amdgpu 0000:03:00.0: amdgpu: [gfxhub] page fault (src_id:0 ring:24 vmid:4 pasid:32778)"),
+    ("gpu_reset", "kernel", "amdgpu 0000:03:00.0: [mmhub0] retry page fault (src_id:0 ring:0 vmid:3 pasid:32771)"),
+    ("gpu_reset", "kernel", "amdgpu 0000:03:00.0: amdgpu: GPU Recovery Failed: -22"),
     ("gpu_reset", "kernel", "i915 0000:00:02.0: [drm] GPU HANG: ecode 9:1:85dffffb, in example-app [4242]"),
     ("gpu_reset", "kernel", "nouveau 0000:01:00.0: fifo: fault 00 [READ] at 0000000000001000 engine 00 [GR] client 05"),
     ("oom", "kernel", "Out of memory: Killed process 4242 (example-app) total-vm:8123456kB, anon-rss:4123456kB, file-rss:0kB"),
@@ -112,7 +120,8 @@ const REAL: &[(&str, &str, &str)] = &[
     ("service_failed", "systemd", "example-sync.service: Main process exited, code=exited, status=1/FAILURE"),
     ("service_failed", "systemd", "example-sync.service: Start request repeated too quickly."),
     ("service_failed", "systemd", "example-sync.service: Scheduled restart job, restart counter is at 5."),
-    ("snapshot_notice", "limine-snapper-sync", "Snapshot limit mismatch: 12 Snapper snapshots exceed configured MAX_SNAPSHOT_ENTRIES=8"),
+    ("snapshot_menu", "limine-snapper-sync", "Snapshot limit mismatch: 12 Snapper snapshots exceed configured MAX_SNAPSHOT_ENTRIES=8"),
+    ("snapshot_menu", "limine-snapper-sync", "Snapshot limit reached: Auto pruning older snapshot entries..."),
     ("snapshot_notice", "snap-pac", "Error: could not create the pre snapshot"),
     ("snapshot_notice", "snapperd", "creating snapshot failed"),
     ("net_flap", "kernel", "e1000e 0000:00:1f.6 eno1: NIC Link is Down"),
@@ -127,7 +136,16 @@ const REAL: &[(&str, &str, &str)] = &[
     ("boot_firmware", "kernel", "[Firmware Bug]: TSC ADJUST: CPU0: -1234 force to 0"),
     ("boot_firmware", "kernel", "pci 0000:00:00.2: [Firmware Warn]: example window conflict"),
     ("firewall_block", "kernel", "[UFW BLOCK] IN=eno1 OUT= MAC= SRC=192.168.1.20 DST=224.0.0.251 LEN=72 PROTO=UDP"),
-    ("firewall_block", "kernel", "[UFW AUDIT] IN=eno1 OUT= MAC= SRC=192.168.1.20 DST=224.0.0.251 LEN=72 PROTO=UDP"),
+    ("firewall_noted", "kernel", "[UFW AUDIT] IN=eno1 OUT= MAC= SRC=192.168.1.20 DST=224.0.0.251 LEN=72 PROTO=UDP"),
+    ("firewall_noted", "kernel", "[UFW AUDIT INVALID] IN=eno1 OUT= MAC= SRC=192.168.1.20 DST=192.168.1.5 LEN=60 PROTO=TCP"),
+    // Something is on its way out: this computer (or a virtual machine on it) is held back, not a visitor.
+    ("firewall_out", "kernel", "[UFW BLOCK] IN= OUT=eno1 SRC=192.168.1.5 DST=192.0.2.7 LEN=60 TOS=0x00 PREC=0x00 TTL=64 ID=1 DF PROTO=TCP SPT=40000 DPT=443 WINDOW=64240 RES=0x00 SYN URGP=0"),
+    ("firewall_out", "kernel", "filter_OUT_example_REJECT: IN= OUT=wlan0 SRC=192.168.1.5 DST=192.0.2.7 PROTO=UDP"),
+    ("firewall_out", "kernel", "[UFW DOCKER BLOCK] IN=eno1 OUT=docker0 MAC= SRC=192.168.1.20 DST=172.17.0.2 LEN=60 PROTO=TCP"),
+    ("firewall_block", "kernel", "rpfilter_DROP: IN=eno1 OUT= MAC= SRC=192.168.1.20 DST=192.168.1.5 PROTO=TCP"),
+    ("firewall_block", "kernel", "STATE_INVALID_DROP: IN=eno1 OUT= MAC= SRC=192.168.1.20 DST=192.168.1.5 PROTO=TCP"),
+    ("firewall_block", "kernel", "nft denied: IN=eno1 OUT= MACSRC=02:11:22:33:44:55 MACDST=02:11:22:33:44:66 MACPROTO=0800 SRC=192.168.1.20 DST=192.168.1.5"),
+    ("firewall_block", "kernel", "iptables: dropped IN=eno1 OUT= MAC= SRC=192.168.1.20 DST=192.168.1.5 PROTO=TCP"),
     ("firewall_block", "kernel", "[UFW LIMIT BLOCK] IN=eno1 OUT= MAC= SRC=192.168.1.20 DST=192.168.1.5 LEN=60 PROTO=TCP"),
     ("firewall_block", "kernel", "filter_IN_public_REJECT: IN=eno1 OUT= MAC= SRC=192.168.1.20 DST=192.168.1.5 PROTO=TCP"),
     ("firewall_block", "kernel", "FINAL_REJECT: IN=eno1 OUT= MAC= SRC=192.168.1.20 DST=192.168.1.5 PROTO=TCP"),
@@ -287,13 +305,239 @@ const REAL: &[(&str, &str, &str)] = &[
     ("not_safely_removed", "kernel", "ntfs3: Volume is dirty and \"force\" flag is not set!"),
     ("not_safely_removed", "kernel", "ntfs: (device sdb1): load_system_files(): Volume is dirty and read-only.  Run chkdsk and mount in Windows."),
     ("not_safely_removed", "kernel", "EXT4-fs (sdb1): warning: mounting unchecked fs, running e2fsck is recommended"),
+    ("not_safely_removed", "kernel", "hfsplus: Filesystem was not cleanly unmounted, running fsck.hfsplus is recommended.  leaving read-only."),
+    ("not_safely_removed", "ntfs-3g", "Metadata kept in Windows cache, refused to mount."),
+    // The rest was checked against each program's own source, unless the line says otherwise.
+    ("fs_error", "kernel", "FAT-fs (sdb1): error, fat_get_cluster: invalid cluster chain (i_pos 0)"),
+    ("fs_error", "kernel", "exFAT-fs (sdb1): Filesystem has been set read-only"),
+    ("hw_error_uncorrected", "kernel", "mce: [Hardware Error]: CPU 3: Machine Check: 0 Bank 5: bea0000000000108"),
+    ("hw_error_uncorrected", "kernel", "mce: [Hardware Error]: CPU 3: Machine Check Exception: 5 Bank 1: f200000000070005"),
+    ("hw_error_uncorrected", "kernel", "[Hardware Error]: Uncorrected, software restartable error."),
+    ("hw_error_uncorrected", "kernel", "[Hardware Error]: System Fatal error."),
+    ("hw_error_uncorrected", "kernel", "[Hardware Error]: Deferred error, no action required."),
+    ("hw_error_uncorrected", "kernel", "[Hardware Error]: CPU:2 (17:71:0) MC27_STATUS[-|UE|MiscV|AddrV|-|-|SyndV|-|-|-]: 0xbaa000000002010b"),
+    ("hw_error_uncorrected", "kernel", "{1}[Hardware Error]: event severity: fatal"),
+    ("hw_error_uncorrected", "kernel", "{12}[Hardware Error]: event severity: recoverable"),
+    ("hw_error_uncorrected", "kernel", "Memory failure: 0x12f4a3: recovery action for dirty LRU page: Recovered"),
+    ("hw_error_uncorrected", "kernel", "Memory failure: 0x12f4a3: Sending SIGBUS to example-app:4242 due to hardware memory corruption"),
+    ("hw_error_corrected", "kernel", "mce: [Hardware Error]: CPU 3: Machine Check: 0 Bank 5: 9c2040000000011b"),
+    ("hw_error_corrected", "kernel", "[Hardware Error]: Corrected error, no action required."),
+    ("hw_error_corrected", "kernel", "{1}[Hardware Error]: event severity: corrected"),
+    ("thermal_throttle", "kernel", "CPU3: Core temperature is above threshold, cpu clock is throttled (total events = 12)"),
+    ("usb_unstable", "kernel", "usb usb1-port3: unable to enumerate USB device"),
+    ("usb_unstable", "kernel", "usb 1-2-port4: Cannot enable. Maybe the USB cable is bad?"),
+    ("usb_unstable", "kernel", "usb 1-2: can't read configurations, error -71"),
+    ("net_firmware", "kernel", "iwlwifi 0000:03:00.0: no suitable firmware found!"),
+    ("service_failed", "systemd", "example-sync.service: start operation timed out. Terminating."),
+    ("service_failed", "systemd", "example-sync.service: Watchdog timeout (limit 3min)!"),
+    ("service_failed", "systemd", "Timed out starting example-sync.service - Example sync job."),
+    ("snapshot_notice", "limine-snapper-sync", "ERROR: could not read the list of snapshots"),
+    ("sched_attrs", "rtkit-daemon", "Warning: Reached maximum concurrent threads limit for user '1000', denying request."),
+    ("display_late", "kernel", "[drm:nv_drm_atomic_commit [nvidia_drm]] *ERROR* [nvidia-drm] [GPU ID 0x00000100] Flip event timeout on head 0"),
+    ("display_late", "kernel", "amdgpu 0000:03:00.0: [drm] *ERROR* [CRTC:81:crtc-0] flip_done timed out"),
+    ("display_late", "kernel", "i915 0000:00:02.0: [drm] *ERROR* CPU pipe A FIFO underrun"),
+    ("gpu_memory", "kernel", "[drm:nv_drm_gem_alloc_nvkms_memory_ioctl [nvidia_drm]] *ERROR* [nvidia-drm] [GPU ID 0x00000100] Failed to allocate NVKMS memory for GEM object"),
+    ("gpu_memory", "kernel", "amdgpu 0000:03:00.0: [drm] *ERROR* Not enough memory for command submission!"),
+    ("page_alloc", "kernel", "example-app: page allocation failure: order:5, mode:0x40dc0(GFP_KERNEL|__GFP_COMP|__GFP_ZERO), nodemask=(null),cpuset=/,mems_allowed=0"),
+    ("page_alloc", "kernel", "kworker/u64:3: page allocation failure: order:0, mode:0x820(GFP_ATOMIC), nodemask=(null),cpuset=/,mems_allowed=0"),
+    ("sleep_failed", "kernel", "Freezing user space processes failed after 20.004 seconds (1 tasks refusing to freeze, wq_busy=0):"),
+    ("sleep_failed", "kernel", "Freezing remaining freezable tasks aborted after 0.012 seconds (0 tasks refusing to freeze, wq_busy=1):"),
+    ("sleep_failed", "kernel", "PM: Some devices failed to suspend, or early wake event detected"),
+    ("sleep_failed", "kernel", "xhci_hcd 0000:00:14.0: PM: failed to suspend async: error -16"),
+    ("sleep_failed", "systemd-sleep", "Failed to put system to sleep. System resumed again: Device or resource busy"),
+    ("wake_failed", "kernel", "usb 1-2: PM: failed to resume async: error -110"),
+    ("wake_failed", "kernel", "PM: Device 0000:04:00.0 failed to resume async: error -5"),
+    ("drive_wake_failed", "kernel", "nvme 0000:04:00.0: PM: failed to restore: error -5"),
+    ("drive_wake_failed", "kernel", "sd 0:0:0:0: PM: failed to resume async: error -5"),
+    ("drive_wake_failed", "kernel", "ahci 0000:00:17.0: PM: failed to resume async: error -16"),
+    ("drive_wake_failed", "kernel", "mmcblk mmc0:0001: PM: failed to resume: error -110"),
+    ("drive_wake_failed", "kernel", "sdhci-pci 0000:02:00.0: PM: failed to resume: error -110"),
+    ("stop_timeout", "systemd", "example-sync.service: State 'stop-sigterm' timed out. Killing."),
+    ("stop_timeout", "systemd", "session-2.scope: Stopping timed out. Killing."),
+    ("stop_timeout", "systemd", "user@1000.service: State 'final-sigterm' timed out. Killing."),
+    ("mount_failed", "systemd", "Failed to mount mnt-backup.mount - /mnt/backup."),
+    ("mount_failed", "systemd", "Timed out waiting for device dev-sdb1.device - /dev/sdb1."),
+    ("mount_failed", "systemd", "mnt-backup.mount: Failed with result 'exit-code'."),
+    ("unmount_failed", "systemd", "Failed unmounting mnt-backup.mount - /mnt/backup."),
+    ("unmount_failed", "systemd", "mnt-backup.mount: Unmounting timed out. Terminating."),
+    ("dependency_failed", "systemd", "Dependency failed for mnt-backup.mount - /mnt/backup."),
+    ("dependency_failed", "systemd", "Dependency failed for local-fs.target - Local File Systems."),
+    ("driver_missing", "systemd-modules-load", "Failed to find module 'example_mod'"),
+    ("driver_missing", "systemd-modules-load", "Failed to insert module 'example_mod': Key was rejected by service"),
+    ("firmware_missing", "kernel", "example_drv 0000:05:00.0: Direct firmware load for example/fw-3.bin failed with error -2"),
+    ("firmware_missing", "kernel", "Bluetooth: hci0: Direct firmware load for example/bt.sfi failed with error -2"),
+    ("log_not_closed", "systemd-journald", "File /var/log/journal/0123456789abcdef0123456789abcdef/system.journal corrupted or uncleanly shut down, renaming and replacing."),
+    ("log_not_closed", "systemd-journald", "File /run/log/journal/0123456789abcdef0123456789abcdef/user-1000.journal corrupted or uncleanly shut down, renaming and replacing."),
+    ("partition_list", "kernel", "GPT:Primary header thinks Alt. header is not at the end of the disk."),
+    ("partition_list", "kernel", "GPT: Use GNU Parted to correct GPT errors."),
+    ("partition_list", "kernel", "Primary GPT is invalid, using alternate GPT."),
+    ("policy_denied", "setroubleshoot", "SELinux is preventing example-app from read access on the file example.conf."),
+    ("policy_denied", "dbus-broker", "A security policy denied :1.42 to send method call /org/example:org.example.Set to org.example."),
+    ("rights_refused", "sudo", "maren : user NOT in sudoers ; TTY=pts/0 ; PWD=/home/maren ; USER=root ; COMMAND=/usr/bin/true"),
+    ("rights_refused", "sudo", "maren : command not allowed ; TTY=pts/0 ; PWD=/home/maren ; USER=root ; COMMAND=/usr/bin/true"),
+    ("password_refused", "sudo", "maren : 3 incorrect password attempts ; TTY=pts/0 ; PWD=/home/maren ; USER=root ; COMMAND=/usr/bin/true"),
+    ("password_refused", "sudo", "maren : a password is required ; PWD=/home/maren ; USER=root ; COMMAND=/usr/bin/true"),
+    ("password_refused", "sudo", "pam_unix(sudo:auth): conversation failed"),
+    ("password_refused", "sudo", "pam_unix(sudo:auth): auth could not identify password for [maren]"),
+    ("remote_refused", "sshd-session", "error: maximum authentication attempts exceeded for invalid user admin from 192.0.2.7 port 40022 ssh2 [preauth]"),
+    ("remote_refused", "sshd", "error: PAM: Authentication failure for maren from 192.0.2.7"),
+    ("remote_refused", "sshd-session", "pam_unix(sshd:auth): conversation failed"),
+    ("disk_password", "systemd-cryptsetup", "Failed to activate with specified passphrase. (Passphrase incorrect?)"),
+    ("disk_password", "systemd-cryptsetup", "Too many attempts to activate; giving up."),
+    ("split_lock", "kernel", "x86/split lock detection: #AC: example-game/4242 took a split_lock trap at address: 0x7f3c5a1b2c3d"),
+    ("split_lock", "kernel", "x86/split lock detection: #AC: CJobMgr::m_Work/4243 took a split_lock trap at address: 0x4012ab"),
+    ("cpu_weakness", "kernel", "MDS CPU bug present and SMT on, data leak possible. See https://www.kernel.org/doc/html/latest/admin-guide/hw-vuln/mds.html for more details."),
+    ("cpu_weakness", "kernel", "VMSCAPE: SMT on, STIBP is required for full protection. See https://www.kernel.org/doc/html/latest/admin-guide/hw-vuln/vmscape.html for more details."),
+    ("cpu_weakness", "kernel", "Spectre V2 : WARNING: Unprivileged eBPF is enabled with eIBRS on, data leaks possible via Spectre v2 BHB attacks!"),
+    ("old_microcode", "kernel", "x86/CPU: Running old microcode"),
+    ("old_microcode", "kernel", "x86/CPU: Running old microcode. Update it."),
+    ("clock_unsteady", "kernel", "clocksource: timekeeping watchdog on CPU3: Marking clocksource 'tsc' as unstable because the skew is too large:"),
+    ("clock_unsteady", "kernel", "clocksource: Marking clocksource 'tsc' as unstable because the skew is too large:"),
+    ("driver_unknown", "kernel", "example_mod: loading out-of-tree module taints kernel."),
+    ("driver_unknown", "kernel", "example_mod: module license 'Proprietary' taints kernel."),
+    ("driver_unknown", "kernel", "example_mod: module uses symbols nvidia_register_module from proprietary module nvidia, inheriting taint."),
+    ("bus_lock", "kernel", "x86/split lock detection: #DB: example-game/4242 took a bus_lock trap at address: 0x7f3c5a1b2c3d"),
+    ("bus_lock", "kernel", "x86/split lock detection: #DB: CJobMgr::m_Work/4243 took a bus_lock trap at address: 0x4012ab"),
+    ("driver_outside", "kernel", "nvidia: loading out-of-tree module taints kernel."),
+    ("driver_outside", "kernel", "nvidia: module license 'NVIDIA' taints kernel."),
+    ("driver_outside", "kernel", "nvidia_uvm: module uses symbols nvidia_register_module from proprietary module nvidia, inheriting taint."),
+    ("driver_outside", "kernel", "NVRM: loading NVIDIA UNIX x86_64 Kernel Module 570.86.16"),
+    ("driver_outside", "kernel", "NVRM: loading NVIDIA UNIX Open Kernel Module for x86_64  570.86.16  Release Build"),
+    ("driver_outside", "kernel", "v4l2loopback: module verification failed: signature and/or required key missing - tainting kernel"),
+    ("driver_outside", "kernel", "8821cu: loading out-of-tree module taints kernel."),
+    ("cpu_feature_off", "kernel", "virt/tdx: TDX not supported by the host platform"),
+    ("cpu_feature_off", "kernel", "x86/cpu: SGX disabled or unsupported by BIOS."),
+    ("cpu_feature_off", "kernel", "kvm_intel: VMX not supported by CPU 3"),
+    ("drive_habits", "kernel", "ata3.00: supports DRM functions and may not be fully accessible"),
+    ("drive_habits", "kernel", "nvme nvme0: missing or invalid SUBNQN field."),
+    ("drive_habits", "kernel", "sd 6:0:0:0: [sdb] No Caching mode page found"),
+    ("drive_habits", "kernel", "sd 6:0:0:0: [sdb] Assuming drive cache: write through"),
+    ("sound_habits", "kernel", "usb 1-3: 1:1: cannot get freq at ep 0x82"),
+    ("sound_habits", "kernel", "usb 1-3: Warning! Unlikely big volume step count (=4096), linear volume or wrong cval->res?"),
+    ("usb_note", "kernel", "usb: port power management may be unreliable"),
+    ("usb_note", "kernel", "hub 4-0:1.0: config failed, hub doesn't have any ports! (err -19)"),
+    ("wifi_file_search", "kernel", "iwlwifi 0000:03:00.0: Direct firmware load for iwlwifi-ty-a0-gf-a0-90.ucode failed with error -2"),
+    ("wifi_file_search", "kernel", "iwlwifi 0000:03:00.0: Direct firmware load for iwlwifi-cc-a0-77.ucode failed with error -2"),
+    ("wifi_country", "(udev-worker)", "cfg80211: Process '/usr/bin/set-wireless-regdom' failed with exit code 1."),
+    ("wifi_country", "systemd-udevd", "cfg80211: Process '/usr/bin/set-wireless-regdom' failed with exit code 1."),
+    ("bluetooth_note", "kernel", "Bluetooth: hci0: ACL packet for unknown connection handle 3585"),
+    ("bluetooth_note", "kernel", "Bluetooth: hci0: unexpected event for opcode 0xfc2f"),
+    ("driver_slow", "kernel", "workqueue: example_work [example_mod] hogged CPU for >10000us 4 times, consider switching to WQ_UNBOUND"),
+    ("driver_slow", "kernel", "workqueue: delayed_work_x hogged CPU for >20000us 128 times, consider switching to WQ_UNBOUND"),
+    ("repeats_left_out", "kernel", "net_ratelimit: 12 callbacks suppressed"),
+    ("repeats_left_out", "kernel", "kauditd_printk_skb: 48 callbacks suppressed"),
+    ("device_rule", "(udev-worker)", "/usr/lib/udev/rules.d/99-example.rules:3 Failed to resolve group 'plugdev', ignoring: Unknown group"),
+    ("device_rule", "systemd-udevd", "/etc/udev/rules.d/60-example.rules:12 Failed to resolve user 'example', ignoring: Unknown user"),
+    ("folder_rights", "(uetoothd)", "bluetooth.service: ConfigurationDirectory 'bluetooth' already exists but the mode is different. (File system: 755 ConfigurationDirectoryMode: 555)"),
+    ("folder_rights", "systemd", "bluetooth.service: ConfigurationDirectory 'bluetooth' already exists but the mode is different. (File system: 700 ConfigurationDirectoryMode: 555)"),
+    ("service_file_note", "systemd", "/usr/lib/systemd/system/example.service:12: Unknown key 'ExampleKey' in section [Service], ignoring."),
+    ("service_file_note", "systemd", "/usr/lib/systemd/system/example.service:9: Unknown key name 'ExampleKey' in section 'Unit', ignoring."),
+    ("service_section", "systemd", "/usr/lib/systemd/user/example.service:3: Unknown section 'Example'. Ignoring."),
+    ("service_section", "systemd", "/etc/systemd/system/example.service:7: Unknown section 'Sevice'. Ignoring."),
+    ("firewall_failed", "systemd", "ufw.service: Failed with result 'exit-code'."),
+    ("firewall_failed", "systemd", "firewalld.service: Main process exited, code=exited, status=1/FAILURE"),
+    ("firewall_failed", "systemd", "nftables.service: Start request repeated too quickly."),
+    ("firewall_failed", "systemd", "ip6tables.service: Failed with result 'exit-code'."),
+    ("firewall_failed", "systemd", "iptables.service: start operation timed out. Terminating."),
+    ("firewall_failed", "systemd", "Failed to start CLI Netfilter Manager."),
+    ("firewall_failed", "systemd", "Failed to start Uncomplicated firewall."),
+    ("firewall_failed", "systemd", "Failed to start firewalld - dynamic firewall daemon."),
+    ("firewall_failed", "systemd", "Failed to start nftables.service - Netfilter Tables."),
+    ("firewall_failed", "systemd", "Failed to start IPv4 Packet Filtering Framework."),
+    ("firewall_failed", "systemd", "Dependency failed for Netfilter Tables."),
+    ("service_failed", "systemd", "ufw-notify.service: Failed with result 'exit-code'."),
+    ("switching_off", "systemd", "dev-example.device: Failed to enqueue SYSTEMD_WANTS job, ignoring: Transaction for example.service/start is destructive (poweroff.target has 'start' job queued, but 'stop' is included in transaction)."),
+    ("switching_off", "systemd", "sys-devices-example.device: Failed to enqueue SYSTEMD_USER_WANTS job, ignoring: Transaction for example.target/start is destructive (exit.target has 'start' job queued, but 'stop' is included in transaction)."),
+    ("request_unanswered", "dbus-broker-launch", "Service file '/usr/share/dbus-1/services/example.service' is not named after the D-Bus name 'org.example.One'."),
+    ("request_unanswered", "dbus-broker-launch", "Activation request for 'org.example.Two' failed: The systemd unit 'example-two.service' could not be found."),
+    ("request_unanswered", "avahi-daemon", "Missed message org.freedesktop.DBus.Properties::GetAll()"),
+    ("network_names", "avahi-daemon", "*** WARNING: Detected another IPv4 mDNS stack running on this host. This makes mDNS unreliable and is thus not recommended. ***"),
+    ("network_names", "systemd-resolved", "mDNS-IPv4: There appears to be another mDNS responder running, or previously systemd-resolved crashed with some outstanding transfers."),
+    ("name_taken", "avahi-daemon", "Host name conflict, retrying with lumen-desk-2"),
+    ("name_taken", "avahi-daemon", "Host name conflict, retrying with lumen-desk-3"),
+    ("battery_plan", "upowerd", "Critical action HybridSleep is unavailable, falling back to Hibernate"),
+    ("battery_plan", "upowerd", "Critical action Hibernate is unavailable, falling back to PowerOff"),
+    ("sound_gone", "pipewire", "spa.alsa: hdmi:1p: snd_pcm_avail after recover: No such device"),
+    ("sound_gone", "pipewire", "spa.alsa: 'front:3': playback open failed: No such device"),
+    ("sound_late", "pipewire-pulse", "mod.protocol-pulse: 0x5581e2a0: [Example game] underrun read:1024 avail:0 max:2048"),
+    ("sound_late", "pipewire", "mod.protocol-pulse: 0x5581e2a0: [example-app] underrun read:4096 avail:512 max:8192"),
+    ("keyring_late", "sddm-helper", "gkr-pam: unable to locate daemon control file"),
+    ("keyring_late", "login", "gkr-pam: unable to locate daemon control file"),
+    // As sddm passes Xorg's lines on: in quotes, with the ends of lines written out.
+    ("login_screen", "sddm-helper-start-x11user", r#""(II) event3  - Example Keyboard: is tagged by udev as: Keyboard\n""#),
+    ("login_screen", "sddm-helper-start-x11user", r#""(**) Option \"fd\" \"31\"\n(II) event3  - Example Keyboard: device removed\n""#),
+    ("login_screen", "sddm-helper-start-x11user", r#"" UnloadModule: \"libinput\"\n(II) systemd-logind: releasing fd for 13:67\n""#),
+    ("login_screen", "sddm-helper-start-x11user", r#"" \"/dev/input/event3\"\n""#),
+    ("login_screen", "sddm-helper-start-x11user", r#"" Server terminated successfully (0). Closing log file.\n""#),
+    ("login_screen", "gdm-x-session", "(==) Matched modesetting as autoconfigured driver 1"),
+    // Cut in the middle of a note: what is missing still belongs to that note.
+    ("login_screen", "sddm-helper-start-x11user", r#""(II) event3 - Example Keyboard: device removed\n(**) Option \"fd\"""#),
+    ("login_screen", "sddm-helper-start-x11user", r#""(II) Module example: vendor=\"Example\"\n\tcompiled for 1.21.1, module version = 1.0.0\n""#),
+    ("login_second_way", "sddm", "Failed to launch the display server, falling back to DisplayServer=x11-user"),
+    ("login_second_way", "sddm-helper-start-x11user", r#"Failed to start "xsetroot -cursor_name left_ptr": Child process set up failed: execve: No such file or directory"#),
+    ("login_number", "systemd-logind", "Existing logind session ID 3 used by new audit session, ignoring."),
+    ("login_number", "systemd-logind", "Existing logind session ID c2 used by new audit session, ignoring."),
+    ("empty_line", "example-app", ""),
+    ("empty_line", "kernel", "   "),
+    ("old_way", "kernel", "warning: `example-app' uses wireless extensions which will stop working for Wi-Fi 7 hardware; use nl80211"),
+    ("old_way", "systemd", "/usr/lib/systemd/system/example.service:9: Support for KillMode=none is deprecated. Please update your service to use a safer KillMode=."),
+    ("old_way", "sddm-greeter-qt6", "qrc:/example/Main.qml:12:5: QML Connections: Injection of parameters into signal handlers is deprecated."),
 ];
+
+/// A text that can carry a harmless and a serious case, both ways round: the serious one never ends as harmless.
+#[test]
+fn where_one_text_can_carry_both_the_serious_case_wins() {
+    use Verdict::*;
+    let worst = |source: &str, line: &str| verdict_of(source, line);
+    // (source, a quiet line, the serious line that looks like it, the least the serious one may be; None: not sure)
+    let pairs: &[(&str, &str, &str, Option<Verdict>)] = &[
+        ("kernel", "mce: [Hardware Error]: CPU 3: Machine Check: 0 Bank 5: 9c2040000000011b", "mce: [Hardware Error]: CPU 3: Machine Check: 0 Bank 5: bc2040000000011b", Some(Attention)),
+        ("kernel", "[Hardware Error]: Corrected error, no action required.", "[Hardware Error]: Deferred error, no action required.", Some(Attention)),
+        ("kernel", "{1}[Hardware Error]: event severity: info", "{1}[Hardware Error]: event severity: recoverable", Some(Attention)),
+        ("kernel", "amdgpu 0000:03:00.0: amdgpu: GPU reset begin!", "amdgpu 0000:03:00.0: amdgpu: device lost from bus!", Some(Attention)),
+        ("kernel", "NVRM: loading NVIDIA UNIX x86_64 Kernel Module 570.86.16", "NVRM: GPU 0000:01:00.0: GPU has fallen off the bus.", Some(Attention)),
+        ("kernel", "ata3.00: supports DRM functions and may not be fully accessible", "ata3.00: failed command: WRITE FPDMA QUEUED", Some(Attention)),
+        ("kernel", "sd 6:0:0:0: [sdb] Assuming drive cache: write through", "sd 6:0:0:0: [sdb] tag#0 Sense Key : Medium Error [current]", Some(Attention)),
+        ("kernel", "nvidia: loading out-of-tree module taints kernel.", "nvidia_example: loading out-of-tree module taints kernel.", Some(Look)),
+        ("kernel", "nvidia: loading out-of-tree module taints kernel.", "example: loading out-of-tree module taints kernel.", Some(Look)),
+        ("kernel", "x86/split lock detection: #DB: example-game/4242 took a bus_lock trap at address: 0x1", "x86/split lock detection: #AC: example-game/4242 fatal split_lock trap at address: 0x1", None),
+        ("kernel", "net_ratelimit: 12 callbacks suppressed", "_btrfs_printk: 12 callbacks suppressed", None),
+        ("kernel", "usb: port power management may be unreliable", "usb usb1-port3: unable to enumerate USB device", Some(Look)),
+        ("kernel", "iwlwifi 0000:03:00.0: Direct firmware load for iwlwifi-cc-a0-77.ucode failed with error -2", "iwlwifi 0000:03:00.0: no suitable firmware found!", Some(Look)),
+        ("kernel", "[UFW AUDIT] IN=eno1 OUT= MAC= SRC=192.168.1.20", "[UFW ALLOW] IN=eno1 OUT= MAC= SRC=192.168.1.20", None),
+        ("(udev-worker)", "/etc/udev/rules.d/60-x.rules:1 Failed to resolve group 'plugdev', ignoring: Unknown group", "sda1: Process '/usr/bin/example' failed with exit code 1.", None),
+        ("systemd", "dev-x.device: Failed to enqueue SYSTEMD_WANTS job, ignoring: Transaction for x.service/start is destructive (poweroff.target has 'start' job queued, but 'stop' is included in transaction).", "dev-x.device: Failed to enqueue SYSTEMD_WANTS job, ignoring: Unit x.service not found.", None),
+        ("sddm-helper-start-x11user", r#""(II) Module fb: vendor=\"X.Org Foundation\"\n""#, r#""(II) Module fb: vendor=\"X.Org Foundation\"\n(EE) no screens found(EE) \n""#, None),
+        ("sddm-helper-start-x11user", r#""(**) Option \"fd\" \"31\"\n""#, r#""(**) Option \"fd\" \"31\"\n(WW) example warning\n""#, None),
+        ("sddm-helper-start-x11user", r#""(II) event3  - Example Keyboard: device removed\n""#, r#""(II) AIGLX: Suspending\n Fatal server error:\n""#, None),
+        ("systemd-cryptsetup", "Failed to activate with specified passphrase. (Passphrase incorrect?)", "Failed to activate with specified passphrase: Input/output error", None),
+        ("sudo", "maren : a password is required ; PWD=/home/maren", "maren : problem with defaults entries ; PWD=/home/maren", None),
+        ("dbus-broker-launch", "Activation request for 'org.example.Two' failed: The systemd unit 'x.service' could not be found.", "Activation request for 'org.example.Two' failed.", None),
+        ("limine-snapper-sync", "Snapshot limit mismatch: 12 Snapper snapshots exceed configured MAX_SNAPSHOT_ENTRIES=8", "ERROR: Snapshot limit mismatch: the boot partition is full", Some(Look)),
+        ("pipewire", "spa.alsa: 'front:3': playback open failed: No such device", "spa.alsa: 'front:3': playback open failed: Device or resource busy", None),
+    ];
+    let mut wrong = Vec::new();
+    for (source, quiet, serious, least) in pairs {
+        assert!(worst(source, quiet).is_some(), "the quiet one is known: {quiet}");
+        let got = worst(source, serious);
+        if if least.is_none() { got.is_some() } else { got < *least } {
+            wrong.push((*serious, got));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // What is only written down as harmless never holds a word of failure it did not mean to hold.
+    for (id, source, line) in REAL {
+        let f = family_of(source, &normalize_for(source, line)).unwrap();
+        if f.floor == Harmless && f.ceiling == Harmless {
+            assert!(!f.data_loss && f.verdict == Harmless, "{id}");
+        }
+    }
+}
 
 #[test]
 fn every_family_matches_its_real_shaped_lines() {
-    for (want, source, line) in REAL {
-        assert_eq!(id_of(source, line), Some(*want), "{source}: {line}");
-    }
+    let wrong: Vec<_> = REAL.iter().map(|(want, source, line)| (*want, id_of(source, line), *source, *line)).filter(|(want, got, _, _)| *got != Some(*want)).collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
     for f in FAMILIES {
         assert!(REAL.iter().filter(|(id, _, _)| *id == f.id).count() >= 2, "{} has fewer than two lines", f.id);
     }
@@ -350,7 +594,6 @@ fn near_misses_stay_not_sure() {
         ("kernel", "EXT4-fs (sda1): mounted filesystem with ordered data mode"),
         ("kernel", "ata3: SATA link up 6.0 Gbps (SStatus 133 SControl 300)"),
         ("kernel", "pcieport 0000:00:1c.0: AER: enabled with IRQ 122"),
-        ("kernel", "NVRM: loading NVIDIA UNIX x86_64 Kernel Module 570.86.16"),
         ("kernel", "CPU0: Core temperature/speed normal"),
         ("example-app", "example-app: BLOCK size 512 too small"),
         ("kernel", "[UFW ALLOW] IN=eno1 OUT= MAC= SRC=192.168.1.20"),
@@ -424,6 +667,28 @@ fn near_misses_stay_not_sure() {
         ("kernel", "EXT4-fs (sda1): warning: maximal mount count reached, running e2fsck is recommended"),
         ("example-app", "critical medium error, dev sda, sector 123456"),
         ("example-app", "Volume was not properly unmounted"),
+        // The new families, one step beside: another program, or only part of the words.
+        ("example-app", "nvidia: loading out-of-tree module taints kernel."),
+        ("example-app", "(II) event3 - Example Keyboard: device removed"),
+        ("example-app", "gkr-pam: could not unlock the login keyring"),
+        ("example-app", "example.service: State 'stop-sigterm' timed out. Killing."),
+        ("example-app", "Failed to mount /mnt/backup"),
+        ("example-app", "maren : 3 incorrect password attempts ; TTY=pts/0"),
+        ("sddm", "Auth: sddm-helper exited with 9"),
+        ("kernel", "amdgpu 0000:03:00.0: amdgpu: SMU is initialized successfully!"),
+        ("kernel", "PM: suspend entry (deep)"),
+        ("kernel", "GPT: example note of another kind"),
+        ("sshd", "error: kex_exchange_identification: Connection closed by remote host"),
+        ("kernel", "example_mod: IN= OUT= SRC= and nothing about a firewall"),
+        ("kernel", "[Example] ACCEPT IN=eno1 OUT= MAC= SRC=192.168.1.20 DST=192.168.1.5"),
+        ("kernel", "example: IN=eno1 OUT= MAC= SRC=192.168.1.20 DST=192.168.1.5"),
+        ("systemd", "example.service: Consumed 1min CPU time."),
+        ("systemd", "ufw.service: Main process exited, code=exited, status=0/SUCCESS"),
+        ("kernel", "[UFW ALLOW] IN= OUT=eno1 SRC=192.168.1.5 DST=192.0.2.7 PROTO=TCP"),
+        // Cut inside the mark that says how serious the next line is, or followed by a line without one.
+        ("sddm-helper-start-x11user", r#""(II) event3 - Example Keyboard: device removed\n(E""#),
+        ("sddm-helper-start-x11user", r#""(II) event3 - Example Keyboard: device removed\nexample words""#),
+        ("sddm-helper-start-x11user", r#"" UnloadModule: \"libinput\"\n(E""#),
     ];
     for (source, line) in cases {
         assert_eq!(id_of(source, line), None, "{source}: {line}");
@@ -447,11 +712,45 @@ fn no_data_loss_family_can_end_harmless() {
     }
     // The families that can still be called harmless: none can mean data loss or rise to "needs attention".
     let can_be_harmless: Vec<&str> = FAMILIES.iter().filter(|f| f.floor == Verdict::Harmless).map(|f| f.id).collect();
-    assert_eq!(can_be_harmless, ["kernel_warning", "net_flap", "boot_firmware", "firewall_block", "sched_attrs", "inhibit_unsupported", "deprecated_setting"]);
+    assert_eq!(can_be_harmless, [
+        "kernel_warning", "net_flap", "boot_firmware", "firewall_block", "sched_attrs", "firewall_noted", "snapshot_menu", "bus_lock", "driver_outside", "cpu_feature_off", "drive_habits", "sound_habits", "usb_note",
+        "wifi_file_search", "wifi_country", "bluetooth_note", "driver_slow", "repeats_left_out", "device_rule", "folder_rights", "service_file_note", "switching_off", "request_unanswered", "network_names", "name_taken",
+        "battery_plan", "sound_gone", "sound_late", "keyring_late", "login_screen", "login_second_way", "login_number", "empty_line", "old_way", "inhibit_unsupported", "deprecated_setting",
+    ]);
     let last_loss = FAMILIES.iter().rposition(|f| f.data_loss).unwrap();
     let first_soft = FAMILIES.iter().position(|f| f.floor < Verdict::Attention).unwrap();
     assert!(last_loss < first_soft, "a data-loss family must come before every family with a lower floor");
-    assert_eq!(FAMILIES.iter().filter(|f| f.data_loss).count(), 6);
+    assert_eq!(FAMILIES.iter().filter(|f| f.data_loss).count(), 7);
+}
+
+#[test]
+fn a_line_that_was_cut_off_is_never_called_harmless() {
+    // The log reader keeps the start of a very long line; what came after it is not known.
+    let long = format!(r#""(II) event3 - Example Keyboard: device removed\n{}(EE) no screens found\n""#, r"(II) event3 - Example Keyboard: device removed\n".repeat(100));
+    let d = serde_json::json!({"__CURSOR": "a", "__REALTIME_TIMESTAMP": "5", "PRIORITY": "4", "SYSLOG_IDENTIFIER": "sddm-helper-start-x11user", "MESSAGE": long}).to_string();
+    let e = crate::logs::parse_journal(d.as_bytes(), 4096).remove(0);
+    assert!(!e.message.contains("(EE)"));
+    assert_eq!(id_of(&e.source, &e.message), None);
+    for (id, source, line) in REAL {
+        let of = family_of(source, &normalize_for(source, &format!("{line}… (cut off)")));
+        assert!(of.is_none_or(|f| f.verdict > Verdict::Harmless), "{id}: {line}");
+    }
+    // What a cut line does say still counts.
+    assert_eq!(id_of("example-app", "could not save: No space left on device, and then … (cut off)"), Some("disk_full"));
+}
+
+#[test]
+fn what_the_review_called_too_low_is_not() {
+    let of = |id: &str| FAMILIES.iter().find(|f| f.id == id).unwrap_or_else(|| panic!("{id}"));
+    for (id, floor, ceiling) in [("firewall_out", Verdict::Look, Verdict::Look), ("service_section", Verdict::Look, Verdict::Look), ("firewall_failed", Verdict::Attention, Verdict::Attention), ("drive_wake_failed", Verdict::Attention, Verdict::Attention), ("driver_unknown", Verdict::Look, Verdict::Look)] {
+        assert_eq!((of(id).floor, of(id).ceiling), (floor, ceiling), "{id}");
+    }
+    // Once, long ago, in a session that is over: a firewall that failed still needs attention.
+    let t = crate::diagnose::timing::timing(&[1_000_000], 400_000, 0);
+    for id in ["firewall_failed", "drive_wake_failed"] {
+        assert_eq!(crate::diagnose::card::settle(of(id), &t, &FindingFacts { failures: Some(1), ..Default::default() }), Verdict::Attention, "{id}");
+    }
+    assert!(of("service_section").what.contains("skips") && !of("service_section").impact.contains("one line"));
 }
 
 #[test]
@@ -517,12 +816,12 @@ fn every_rule_is_anchored_and_specific() {
         assert!(!f.rules.is_empty(), "{}", f.id);
         for r in f.rules {
             assert!(r.pattern.starts_with('^'), "{}: {}", f.id, r.pattern);
-            assert!(literal_chars(r.pattern) >= 12, "{} is too loose: {}", f.id, r.pattern);
+            assert!(literal_chars(r.pattern) >= 12 || r.pattern == "^$", "{} is too loose: {}", f.id, r.pattern);
             regex::Regex::new(r.pattern).unwrap_or_else(|e| panic!("{}: {e}", f.id));
         }
         for (name, text) in [("title", f.title), ("what", f.what), ("impact", f.impact)] {
             assert!(!text.is_empty() && text.chars().count() <= 300, "{} {name}", f.id);
-            assert!(!text.contains('!'), "{} {name}: no exclamation marks", f.id);
+            assert!(!text.contains('!') && !text.contains('\u{2014}'), "{} {name}: no exclamation marks, no long dashes", f.id);
             assert!(text.chars().next().unwrap().is_uppercase(), "{} {name}: sentence case", f.id);
         }
         if f.ceiling == Verdict::Harmless || f.verdict == Verdict::Harmless {
@@ -574,7 +873,7 @@ fn steps_use_only_existing_step_kinds_and_valid_words() {
                 if let Step::DoAction { action, .. } = &step {
                     match action {
                         Action::SwitchServiceOff { unit } => {
-                            assert_eq!(f.id, "service_failed");
+                            assert!(matches!(f.id, "service_failed" | "firewall_failed"), "{}", f.id);
                             assert_eq!(unit, "example-sync.service");
                             assert!(std::ptr::eq(facts, &good));
                         }
@@ -655,4 +954,32 @@ fn kernel_report_steps_only_read_or_copy() {
     assert_eq!((fault.floor, fault.ceiling), (Verdict::Look, Verdict::Attention));
     let warn = FAMILIES.iter().find(|f| f.id == "kernel_warning").unwrap();
     assert_eq!((warn.verdict, warn.floor, warn.ceiling), (Verdict::Look, Verdict::Harmless, Verdict::Look));
+}
+
+#[test]
+fn the_sentences_that_were_not_true_are_gone() {
+    let fam = |id: &str| FAMILIES.iter().find(|f| f.id == id).unwrap();
+    // The start-up menu's own limit says nothing about a drive that fills up.
+    let menu = fam("snapshot_menu");
+    let words = format!("{} {} {} {}", menu.title, menu.what, menu.impact, menu.harmless_reason.unwrap());
+    assert!(words.contains("menu") && !words.contains("fill") && !words.contains("drive"), "{words}");
+    assert!(!fam("snapshot_notice").impact.contains("fill"));
+    // A service that took too long at shut-down did its work; nothing waits "until it is fixed".
+    let sf = fam("service_failed");
+    assert!(!sf.impact.contains("until it is fixed") && sf.what.contains("too long"), "{}", sf.impact);
+    // A card that is gone needs attention, whenever it was.
+    let lost = fam("gpu_lost");
+    assert_eq!((lost.floor, lost.verdict, lost.ceiling), (Verdict::Attention, Verdict::Attention, Verdict::Attention));
+    assert_eq!((fam("stop_timeout").verdict, fam("stop_timeout").ceiling), (Verdict::Look, Verdict::Look));
+}
+
+#[test]
+fn a_wrong_password_blames_nobody_and_says_what_to_do() {
+    for id in ["password_refused", "rights_refused", "remote_refused", "disk_password"] {
+        let f = FAMILIES.iter().find(|f| f.id == id).unwrap();
+        assert_eq!((f.floor, f.verdict, f.ceiling), (Verdict::Look, Verdict::Look, Verdict::Look), "{id}: a break-in is never harmless");
+        let words = format!("{} {} {}", f.title, f.what, f.impact);
+        assert!(!words.contains("You typed") && !words.contains("you typed") && !words.contains("your mistake"), "{id}: {words}");
+    }
+    assert!(FAMILIES.iter().find(|f| f.id == "password_refused").unwrap().impact.contains("change your password"));
 }

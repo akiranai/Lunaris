@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { shortUpdateText, NEVER_INSTALLS, lastUpdateText, summaryLine, tileText, checkedText, kindText, commandNote, versionText, sharedText, checkTitle, errorLine } from '../js/lib/updatesmodel.js';
+import { shortUpdateText, NEVER_INSTALLS, lastUpdateText, summaryLine, tileText, checkedText, kindText, commandNote, versionText, sharedText, checkTitle, errorLine, leftSummary, firmwareSummary, dayMonth, needsRefresh, diffWords, commandWords } from '../js/lib/updatesmodel.js';
 
 const view = (o) => ({ checked_at: 1000, updates: [], error: null, community_at: null, community_note: null, days_since: 10, last_update_s: 1, command: 'sudo pacman -Syu', paru: false, helper: null, shared_parts: 0, kinds: [{ kind: 'repo', at: o.checked_at === null ? null : 1000, state: o.checked_at === null ? 'never' : 'fresh' }], ...o });
 const kind = (k, state, at = 1000) => ({ kind: k, state, at: state === 'never' ? null : at });
@@ -93,4 +93,46 @@ test('held-back packages are never counted as up to date without saying so', () 
   assert.equal(summaryLine(view({ held: ['mesa'] })), "Everything else is up to date. Held back in pacman's settings, so not checked: mesa.");
   assert.deepEqual(tileText(view({ held: ['mesa'] })), { big: 'Rest up to date', extra: 'Held back: mesa' });
   assert.match(summaryLine(view({ updates: up(2), held: ['a', 'b', 'c', 'd', 'e', 'f'] })), /^2 updates are waiting\. Held back .*: a, b, c, d, e and 1 more\.$/);
+});
+
+// ---- Version 12: settings files left by updates, firmware ----
+
+test('the settings files line is one calm line, and says when folders were left out', () => {
+  assert.equal(leftSummary({ files: [], unread: false }), 'No settings files are waiting.');
+  assert.equal(leftSummary({ files: [{}], unread: false }), '1 settings file is waiting.');
+  assert.equal(leftSummary({ files: [], unread: true }), 'No settings files are waiting. Folders only the administrator can read were not looked into.');
+});
+
+test('the firmware line never claims nothing waits without a list', () => {
+  const at = new Date(2026, 11, 20, 12).getTime() / 1000;
+  const now = new Date(2026, 11, 25).getTime();
+  assert.equal(firmwareSummary({ state: 'ok', items: [], list_at: at }, now), 'No firmware updates, list from 20 December.');
+  assert.equal(firmwareSummary({ state: 'ok', items: [{}, {}], list_at: at }, now), '2 firmware updates are waiting, list from 20 December.');
+  assert.equal(firmwareSummary({ state: 'ok', items: [{}], list_at: null }, now), '1 firmware update is waiting.');
+  assert.equal(firmwareSummary({ state: 'no_list', items: [], list_at: null }, now), 'No firmware list has been downloaded yet, so it is not known whether updates are waiting.');
+  assert.equal(firmwareSummary({ state: 'not_known', items: [], list_at: at }, now), 'Not known whether firmware updates are waiting.');
+  assert.equal(dayMonth(new Date(2025, 0, 3).getTime() / 1000, now), '3 January 2025');
+});
+
+test('the command that downloads the list shows when the list is missing or old', () => {
+  assert.equal(needsRefresh({ state: 'no_list', old: false }), true);
+  assert.equal(needsRefresh({ state: 'ok', old: true }), true);
+  assert.equal(needsRefresh({ state: 'ok', old: false }), false);
+});
+
+test('the comparison says which sign is whose, as the terminal shows it', () => {
+  assert.equal(diffWords('new'), 'Lines marked + are only in yours. Lines marked - are only in the new version.');
+  assert.equal(diffWords('saved'), 'Lines marked + are only in the file in use. Lines marked - are only in the one set aside.');
+});
+
+test('the words beside the command name what each key does, and what it does without asking', () => {
+  const w = commandWords([{ path: '/etc/a.pacnew', kind: 'new' }]);
+  // What happens as soon as it runs stands above the command.
+  for (const part of ['Lunaris changes none of them', 'asks for your password', 'removes a file that is the same as yours without asking']) assert.ok(w.before.includes(part), part);
+  const keys = Object.fromEntries(w.keys);
+  assert.deepEqual(w.keys.map(([k]) => k), ['V', 'S', 'O', 'R', 'M', 'Q']);
+  for (const [k, part] of [['V', 'the same way as here'], ['S', 'leaves both'], ['O', 'replaces yours'], ['O', '.bak'], ['R', 'removes the waiting file'], ['M', 'Better not'], ['M', 'no copy'], ['M', 'conflict marks'], ['Q', 'stops']]) assert.ok(keys[k].toLowerCase().includes(part.toLowerCase()), `${k}: ${part}`);
+  assert.deepEqual(w.after, []);
+  const saved = commandWords([{ path: '/etc/a.pacsave', kind: 'saved' }, { path: '/etc/b.pacsave.1', kind: 'saved' }]).after.join(' ');
+  assert.ok(saved.includes('only asks whether to delete it') && saved.includes('ends in a number'));
 });

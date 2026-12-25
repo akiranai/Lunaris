@@ -21,13 +21,15 @@ const MAX_PENDING: usize = 8;
 pub const TAKES_EFFECT: &str = "This takes effect the next time you log in. It does not stop it now.";
 pub const NO_SETTING: &str = "This service has no start-up setting, so switching it on would do nothing.";
 pub const STAYS_LISTED: &str = "It stays in this list as switched off, so you can switch it back on here.";
-const NO_SWITCH_BACK: &str = "This one may not switch back on from here.";
 
-/// Lunaris's own memory of the numbered copies it switched off (they leave no link behind,
-/// so without this they would vanish from the list). Names are checked on the way in and out.
+/// Lunaris's own memory of the units it switched off (one that came with a package, or a numbered
+/// copy, leaves no link behind, so without this it would vanish from the list). Names are checked on the way in and out.
 pub trait Memory {
     fn instances(&self) -> Vec<String>;
     fn set_instances(&self, names: Vec<String>);
+    /// Whether the action log was already looked through for what an older version switched off.
+    fn log_read(&self) -> bool;
+    fn set_log_read(&self);
 }
 
 /// For callers (and tests) that remember nothing.
@@ -37,6 +39,10 @@ impl Memory for NoMemory {
         vec![]
     }
     fn set_instances(&self, _: Vec<String>) {}
+    fn log_read(&self) -> bool {
+        true
+    }
+    fn set_log_read(&self) {}
 }
 
 /// What the checks and the switch need from the machine.
@@ -47,23 +53,44 @@ pub struct Env<'a> {
     pub memory: &'a dyn Memory,
 }
 
-/// The rows as the service manager and the remembered copies show them now.
+/// The rows as the service manager and Lunaris's memory show them now.
 fn rows_now(env: &Env) -> Vec<UserUnit> {
-    units::user_units(&env.paths.home, env.runner, &env.memory.instances())
+    units::user_units(env.paths, env.runner, &env.memory.instances())
 }
 
-/// Keeps the remembered list true after a read-back: a copy that is off is remembered,
+/// Keeps the remembered list true after a read-back: a unit that is off is remembered,
 /// one that is on is forgotten.
 fn remember(env: &Env, switched: &[String], now_on: bool) {
     let mut list = units::remembered_instances(&env.memory.instances());
     list.retain(|n| !switched.contains(n));
     if !now_on {
-        list.extend(switched.iter().filter(|u| units::is_instance_name(u)).cloned());
+        list.extend(switched.iter().cloned());
     }
     env.memory.set_instances(units::remembered_instances(&list));
 }
 
-/// Forgets remembered copies that are enabled again (switched on outside Lunaris).
+/// Up to 0.1 only numbered copies were remembered, so any other service that came with a package was missing from the
+/// list once it was switched off. The action log knows them: this is done once, and again only when it cannot be read.
+pub fn remember_from_log(env: &Env) {
+    if env.memory.log_read() {
+        return;
+    }
+    let Some(log) = crate::changes::timeline::read_actions_checked(env.paths) else { return };
+    let mut off: Vec<String> = vec![];
+    for a in log.iter().filter(|a| a.ok && matches!(a.action.as_str(), "startup-switch" | "startup-undo")) {
+        off.retain(|n| !a.target.split(' ').any(|t| t == n));
+        if a.message.to_lowercase().contains("switched off") {
+            off.extend(a.target.split(' ').map(String::from));
+        }
+    }
+    let known = env.memory.instances();
+    off.retain(|n| !known.contains(n));
+    off.extend(known);
+    env.memory.set_instances(units::remembered_instances(&off));
+    env.memory.set_log_read();
+}
+
+/// Forgets remembered units that are enabled again (switched on outside Lunaris).
 pub fn forget_enabled(env: &Env, rows: &[UserUnit]) {
     let list = units::remembered_instances(&env.memory.instances());
     let kept: Vec<String> = list.iter().filter(|n| !rows.iter().any(|r| r.enabled && r.units.contains(n))).cloned().collect();
@@ -101,8 +128,6 @@ pub struct SwitchPreview {
     /// The exact command (or file change), for the confirm dialog.
     pub command: String,
     pub effect: String,
-    /// Something the owner should know before agreeing (a service that may not switch back on).
-    pub warning: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -194,30 +219,6 @@ fn linked_now(row_id: &str, env: &Env) -> String {
     format!("It is linked from {} now.", parts.join(", "))
 }
 
-/// Where the system's own unit files live (the owner's folder first).
-fn unit_file_dirs(home: &Path) -> [PathBuf; 3] {
-    [home.join(".config/systemd/user"), PathBuf::from("/etc/systemd/user"), PathBuf::from("/usr/lib/systemd/user")]
-}
-
-/// A readable unit file (the template for a numbered copy) without an install section
-/// cannot be switched back on by `enable`.
-fn lacks_install_section(home: &Path, unit: &str) -> bool {
-    let name = match unit.rsplit_once('.') {
-        Some((stem, kind)) => match stem.split_once('@') {
-            Some((tmpl, _)) => format!("{tmpl}@.{kind}"),
-            None => unit.to_string(),
-        },
-        None => return false,
-    };
-    for d in unit_file_dirs(home) {
-        let p = d.join(&name);
-        if std::fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() <= 256 * 1024) {
-            return std::fs::read_to_string(&p).is_ok_and(|t| units::install_state(&t) != units::Install::Ready);
-        }
-    }
-    false
-}
-
 /// Every reason to say no, against the machine as it is now.
 fn check(row_id: &str, on: bool, env: &Env) -> Result<Checked, String> {
     if let Some(file) = row_id.strip_prefix("autostart:") {
@@ -246,6 +247,9 @@ fn check(row_id: &str, on: bool, env: &Env) -> Result<Checked, String> {
     }
     if row.no_setting {
         return Err(NO_SETTING.into());
+    }
+    if let Some(why) = row.no_switch {
+        return Err(why);
     }
     if row.enabled == on {
         return Err(format!("It is already {}.", word(on)));
@@ -298,13 +302,11 @@ impl Switcher {
             Plan::Units { units, .. } => units.clone(),
             Plan::Autostart { file, .. } => vec![file.clone()],
         };
-        let warning = match &plan {
-            Plan::Units { on: false, units, .. } if units.iter().any(|u| lacks_install_section(&env.paths.home, u)) => Some(NO_SWITCH_BACK.to_string()),
-            _ => None,
-        };
         let command = describe(&plan);
         let mut effect = TAKES_EFFECT.to_string();
-        if matches!(&plan, Plan::Units { on: false, units, .. } if units.iter().any(|u| units::is_instance_name(u))) {
+        // Said where one may doubt it: the file is not one of the owner's own.
+        let own = env.paths.home.join(".config/systemd/user");
+        if matches!(&plan, Plan::Units { on: false, units, .. } if units.iter().any(|u| !own.join(u).is_file())) {
             effect.push(' ');
             effect.push_str(STAYS_LISTED);
         }
@@ -315,7 +317,7 @@ impl Switcher {
             return Err("Too many pending requests. Try again in a moment.".into());
         }
         g.insert(t.clone(), Pending { plan, label: label.clone(), at: Instant::now() });
-        Ok(SwitchPreview { token: t, label, on, units, command, effect, warning })
+        Ok(SwitchPreview { token: t, label, on, units, command, effect })
     }
 
     /// Takes the token (good once, even if this then fails), looks again, switches,
@@ -351,11 +353,11 @@ impl Switcher {
             Plan::Units { row_id, units, .. } => {
                 let o = match env.runner.run(&systemctl_argv(on, units)) {
                     Ok(o) => o,
-                    Err(_) => return refused("Lunaris could not run the service manager's command.".into()),
+                    Err(_) => return refused("Lunaris could not start the program that makes the change.".into()),
                 };
                 if o.status != 0 {
                     let why = String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("").chars().take(160).collect::<String>();
-                    return refused(format!("The service manager did not make the change. {why}").trim().to_string());
+                    return refused(format!("The system did not make the change. {why}").trim().to_string());
                 }
                 Last::Units { row_id: row_id.clone(), label: p.label.clone(), units: units.clone(), was_on: !on, links: fresh.links }
             }
@@ -417,7 +419,7 @@ impl Switcher {
                                 Ok(())
                             }
                         }
-                        _ => Err("The service manager did not make the change.".to_string()),
+                        _ => Err("The system did not make the change.".to_string()),
                     }
                 }
             }
@@ -546,6 +548,12 @@ mod tests {
             self.calls.lock().unwrap().push(argv.to_vec());
             let a: Vec<&str> = argv.iter().map(String::as_str).collect();
             match a.as_slice() {
+                // Which of these names have a unit file, own or from a package.
+                ["systemctl", "--user", "list-unit-files", "--no-legend", "--", names @ ..] => {
+                    let there = |n: &&&str| self.home.join(".config/systemd/user").join(n).exists() || self.home.join("usr/lib/systemd/user").join(n).exists();
+                    let text: String = names.iter().filter(there).map(|n| format!("{n} disabled enabled\n")).collect();
+                    Ok(Output { status: i32::from(text.is_empty()), stdout: text.into_bytes(), stderr: vec![] })
+                }
                 ["systemctl", "--user", "list-unit-files", ..] => {
                     let off = self.off.lock().unwrap();
                     let kept: String = UNITFILES.lines().filter(|l| !off.contains(l.split_whitespace().next().unwrap_or(""))).map(|l| format!("{l}\n")).collect();
@@ -748,17 +756,18 @@ mod tests {
         let w = world();
         let r = Toggle::new(&w, Mode::Works);
         let st = crate::config::State {
-            startup_off_instances: vec!["example-runner@a2.service".into(), "-x@1.service".into(), "a b@1.service".into(), "plain.service".into(), "x@.service".into()],
+            startup_off_instances: vec!["example-runner@a2.service".into(), "-x@1.service".into(), "a b@1.service".into(), "removed.service".into(), "x@.service".into()],
             ..Default::default()
         };
         crate::config::save_state(&w.paths, &st).unwrap();
         let mem = restart(&w);
-        assert_eq!(mem.instances(), vec!["example-runner@a2.service"]);
+        assert_eq!(mem.instances(), vec!["example-runner@a2.service", "removed.service"]);
         // a2 is enabled (its link exists), so the page forgets it.
         let info = crate::startup::info(&w.paths, &r, &w.sys, &mem, None);
         assert!(info.services.iter().find(|x| x.id == "unit:example-runner@a2").unwrap().enabled);
-        assert!(mem.instances().is_empty());
-        assert!(crate::config::load_state(&w.paths).startup_off_instances.is_empty());
+        assert_eq!(mem.instances(), vec!["removed.service"]);
+        assert_eq!(crate::config::load_state(&w.paths).startup_off_instances, vec!["removed.service"]);
+        assert!(!info.services.iter().any(|x| x.id == "unit:removed"), "its package is gone, so there is nothing to switch on");
     }
 
     #[test]
@@ -866,7 +875,6 @@ mod tests {
         let sw = Switcher::default();
         let p = sw.preview("unit:example-off", true, &env).unwrap();
         assert_eq!(p.command, "systemctl --user enable -- example-off.service");
-        assert_eq!(p.warning, None);
         sw.confirm(&p.token, &env, 1).unwrap();
         assert_eq!(sw.undo_label().as_deref(), Some("switched on example-off"));
         let u = sw.undo(&env, 2).unwrap();
@@ -964,20 +972,140 @@ mod tests {
         assert!(r.verb_calls("enable").is_empty());
     }
 
+    /// A service that a package brought and the owner switched on: only its link is in the owner's folder.
+    fn package_service(w: &World, unit: &str, text: &str, link: &str) -> PathBuf {
+        let file = w.paths.system_units[0].join(unit);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, text).unwrap();
+        let l = w.paths.home.join(".config/systemd/user").join(link).join(unit);
+        std::fs::create_dir_all(l.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&file, &l).unwrap();
+        l
+    }
+
     #[test]
-    fn a_template_without_an_install_section_is_warned_about_before_the_switch() {
+    fn a_package_service_stays_listed_when_off_and_switches_back_on_after_a_restart() {
         let w = world();
+        let link = package_service(&w, "example-sync.service", "[Install]\nWantedBy=default.target\n", "default.target.wants");
+        let before = std::fs::read_link(&link).unwrap();
         let r = Toggle::new(&w, Mode::Works);
         let env = Env { paths: &w.paths, system_autostart: &w.sys, runner: &r, memory: &w.mem };
         let sw = Switcher::default();
-        assert_eq!(sw.preview("unit:example-runner@a1", false, &env).unwrap().warning, None, "the fixture template has [Install]");
-        std::fs::write(w.paths.home.join(".config/systemd/user/example-runner@.service"), "[Service]\nExecStart=/bin/true\n").unwrap();
-        let p = sw.preview("unit:example-runner@a2", false, &env).unwrap();
-        assert_eq!(p.warning.as_deref(), Some("This one may not switch back on from here."));
-        // an unreadable template says nothing; switching on never warns
-        std::fs::remove_file(w.paths.home.join(".config/systemd/user/example-runner@.service")).unwrap();
-        assert_eq!(sw.preview("unit:example-runner@a2", false, &env).unwrap().warning, None);
-        assert_eq!(sw.preview("unit:example-off", true, &env).unwrap().warning, None);
+        let off = sw.preview("unit:example-sync", false, &env).unwrap();
+        assert!(off.effect.contains(STAYS_LISTED), "{}", off.effect);
+        sw.confirm(&off.token, &env, 1).unwrap();
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        // Undo puts it back.
+        sw.undo(&env, 2).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), before);
+        assert!(w.mem.instances().is_empty());
+        // Off again, a restart, and back on without an Undo.
+        let off = sw.preview("unit:example-sync", false, &env).unwrap();
+        sw.confirm(&off.token, &env, 3).unwrap();
+        let mem2 = restart(&w);
+        let env2 = Env { memory: &mem2, ..env };
+        let info = crate::startup::info(&w.paths, &r, &w.sys, &mem2, None);
+        let row = info.services.iter().find(|x| x.id == "unit:example-sync").expect("still listed");
+        assert!(!row.enabled && row.no_switch.is_none());
+        let sw2 = Switcher::default();
+        let on = sw2.preview("unit:example-sync", true, &env2).unwrap();
+        assert_eq!(on.command, "systemctl --user enable -- example-sync.service");
+        sw2.confirm(&on.token, &env2, 4).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), before);
+    }
+
+    #[test]
+    fn what_an_older_version_switched_off_comes_back_into_the_list_once() {
+        let w = world();
+        for u in ["example-sync.service", "example-mail.service", "example-back.service", "example-again.service"] {
+            std::fs::remove_file(package_service(&w, u, "[Install]\nWantedBy=default.target\n", "default.target.wants")).unwrap();
+        }
+        // Of these the first version kept only the numbered copy in its memory; the log has them all.
+        let lines = [
+            ("startup-switch", "example-sync.service", true, "Switched off for the next login"),
+            ("startup-switch", "example-mail.service", true, "Switched off for the next login"),
+            ("startup-switch", "example-mail.service", false, "The service manager did not make the change."),
+            ("startup-switch", "example-back.service", true, "Switched off for the next login"),
+            ("startup-undo", "example-back.service", true, "Put back: switched on again for the next login"),
+            ("startup-switch", "example-again.service", true, "Switched on for the next login"),
+            ("startup-undo", "example-again.service", true, "Put back: switched off again for the next login"),
+            ("startup-switch", "Example Chat.desktop", true, "Switched off for the next login"),
+            ("startup-switch", "-x.service", true, "Switched off for the next login"),
+            ("startup-switch", "example-gone.service", true, "Switched off for the next login"),
+            ("trash", "example-hand.service", true, "Switched off for the next login"),
+        ];
+        for (i, (action, target, ok, message)) in lines.iter().enumerate() {
+            actionlog::append(&w.paths, &ActionEntry { time: i as i64, action: action.to_string(), target: target.to_string(), freed_bytes: 0, ok: *ok, message: message.to_string() }).unwrap();
+        }
+        w.mem.set_instances(vec!["example-runner@a9.service".into()]);
+        let r = Toggle::new(&w, Mode::Works);
+        let info = crate::startup::info(&w.paths, &r, &w.sys, &w.mem, None);
+        let off: Vec<&str> = info.services.iter().filter(|x| !x.enabled).map(|x| x.label.as_str()).collect();
+        for u in ["example-sync", "example-mail", "example-again"] {
+            assert!(off.contains(&u), "{u}: {off:?}");
+        }
+        assert!(!off.iter().any(|u| ["example-back", "example-gone", "example-hand"].contains(u)), "{off:?}");
+        assert_eq!(w.mem.instances(), ["example-sync.service", "example-mail.service", "example-again.service", "example-gone.service", "example-runner@a9.service"]);
+        // Once: what is forgotten later stays forgotten, also after a restart.
+        let mem2 = restart(&w);
+        mem2.set_instances(vec![]);
+        crate::startup::info(&w.paths, &r, &w.sys, &mem2, None);
+        assert!(mem2.instances().is_empty());
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_read_is_tried_again_and_a_service_that_is_on_is_left_out() {
+        let w = world();
+        let r = Toggle::new(&w, Mode::Works);
+        let log = actionlog::log_path(&w.paths);
+        std::fs::create_dir_all(&log).unwrap(); // a folder where the file should be
+        crate::startup::info(&w.paths, &r, &w.sys, &w.mem, None);
+        std::fs::remove_dir(&log).unwrap();
+        // Switched off with Lunaris, and on again without it.
+        actionlog::append(&w.paths, &ActionEntry { time: 1, action: "startup-switch".into(), target: "example-fixer.timer example-off.service".into(), freed_bytes: 0, ok: true, message: "Switched off for the next login".into() }).unwrap();
+        crate::startup::info(&w.paths, &r, &w.sys, &w.mem, None);
+        assert_eq!(w.mem.instances(), ["example-off.service"]);
+    }
+
+    #[test]
+    fn only_what_was_switched_off_is_switched_back_on() {
+        // The timer is on; its service could start at login too, but the owner has that off.
+        let w = world();
+        std::fs::write(w.paths.home.join(".config/systemd/user/example-fixer.service"), "[Service]\nExecStart=/bin/true\n[Install]\nWantedBy=default.target\n").unwrap();
+        let r = Toggle::new(&w, Mode::Works);
+        let env = Env { paths: &w.paths, system_autostart: &w.sys, runner: &r, memory: &w.mem };
+        let sw = Switcher::default();
+        let off = sw.preview("unit:example-fixer", false, &env).unwrap();
+        sw.confirm(&off.token, &env, 1).unwrap();
+        let on = Switcher::default().preview("unit:example-fixer", true, &env).unwrap();
+        assert_eq!(on.units, off.units);
+        assert_eq!(on.units, ["example-fixer.timer", "example-fixer.path"]);
+    }
+
+    #[test]
+    fn a_service_that_could_not_be_put_back_or_is_also_started_for_everyone_gets_no_switch() {
+        let w = world();
+        package_service(&w, "example-hand.service", "[Service]\nExecStart=/bin/true\n", "default.target.wants");
+        package_service(&w, "example-both.service", "[Install]\nWantedBy=default.target\n", "default.target.wants");
+        // The package itself starts this one for everyone, and the socket that triggers another one.
+        let all = w.paths.system_units[0].join("default.target.wants");
+        std::fs::create_dir_all(&all).unwrap();
+        std::os::unix::fs::symlink("../example-both.service", all.join("example-both.service")).unwrap();
+        std::os::unix::fs::symlink("../example-fixer.socket", all.join("example-fixer.socket")).unwrap();
+        // The owner's own copy of a file, off, but started by the system's link all the same.
+        std::os::unix::fs::symlink("../example-off.service", all.join("example-off.service")).unwrap();
+        let r = Toggle::new(&w, Mode::Works);
+        let env = Env { paths: &w.paths, system_autostart: &w.sys, runner: &r, memory: &w.mem };
+        let sw = Switcher::default();
+        assert!(sw.preview("unit:example-hand", false, &env).unwrap_err().contains("could not put back"));
+        for id in ["unit:example-both", "unit:example-fixer"] {
+            assert!(sw.preview(id, false, &env).unwrap_err().contains("for everyone"), "{id}");
+        }
+        assert!(sw.preview("unit:example-off", true, &env).unwrap_err().contains("for everyone"));
+        assert!(r.verb_calls("disable").is_empty() && r.verb_calls("enable").is_empty());
+        // The list "What changed" is made from stays as it was: no line about something that did not change.
+        let quiet = units::user_units_checked(&w.paths, &r, &[]).unwrap();
+        assert!(!quiet.iter().find(|x| x.id == "unit:example-off").unwrap().enabled);
     }
 
     #[test]

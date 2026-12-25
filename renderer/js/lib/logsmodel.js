@@ -33,7 +33,15 @@ export function servicesNote(range, s) {
   return ['This is how things are now, whatever time is chosen above.', halfUnread(s)].filter(Boolean).join(' ');
 }
 
-const HOW = { start: 'did not start', error: 'stopped with an error', slow: 'took too long and was ended' };
+const HOW = {
+  start: 'did not start',
+  error: 'stopped with an error',
+  slow: 'took too long and was ended',
+  limit: 'was started too often in a short time and was held back',
+  memory: 'was ended because it ran out of memory',
+  hung: 'stopped answering and was ended',
+  resources: 'could not get what it needed to run',
+};
 
 /** "example.service · system service", and for an earlier session what happened to it. */
 export function serviceLine(f) {

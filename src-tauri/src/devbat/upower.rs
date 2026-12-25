@@ -105,6 +105,7 @@ fn battery(path: &str, props: &Value) -> Option<Battery> {
         model,
         maker,
         usb: None,
+        own: None,
     })
 }
 

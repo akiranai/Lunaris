@@ -65,6 +65,11 @@ impl Store {
         }
     }
 
+    /// Every learned program and the key of its game.
+    pub fn programs(&self) -> Vec<(String, String)> {
+        self.list.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|e| !e.odd).map(|e| (e.key.clone(), e.stem.clone())).collect()
+    }
+
     /// The settings-file name, when there is one Lunaris may write.
     pub fn get(&self, key: &str) -> Option<String> {
         match self.learned(key) {

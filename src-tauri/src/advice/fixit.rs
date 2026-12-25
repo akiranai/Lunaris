@@ -14,37 +14,35 @@ use serde::Serialize;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Overview,
+    Problems,
     History,
     Games,
-    Changes,
-    Logs,
-    Advice,
     Storage,
     Drives,
     Cleanup,
     Snapshots,
     Apps,
     Startup,
+    Tools,
     Settings,
 }
 
 impl Page {
-    pub const ALL: [Page; 13] = [Page::Overview, Page::History, Page::Games, Page::Changes, Page::Logs, Page::Advice, Page::Storage, Page::Drives, Page::Cleanup, Page::Snapshots, Page::Apps, Page::Startup, Page::Settings];
+    pub const ALL: [Page; 12] = [Page::Overview, Page::Problems, Page::History, Page::Games, Page::Storage, Page::Drives, Page::Cleanup, Page::Snapshots, Page::Apps, Page::Startup, Page::Tools, Page::Settings];
 
     pub fn id(self) -> &'static str {
         match self {
             Page::Overview => "overview",
             Page::History => "history",
             Page::Games => "games",
-            Page::Changes => "changes",
-            Page::Logs => "logs",
-            Page::Advice => "advice",
+            Page::Problems => "problems",
             Page::Storage => "storage",
             Page::Drives => "drives",
             Page::Cleanup => "cleanup",
             Page::Snapshots => "snapshots",
             Page::Apps => "apps",
             Page::Startup => "startup",
+            Page::Tools => "tools",
             Page::Settings => "settings",
         }
     }
@@ -148,6 +146,10 @@ pub fn valid_word(s: &str) -> bool {
     !s.is_empty() && s.len() <= 60 && !s.starts_with(['-', '.']) && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
 }
 
+/// Tabs of a page, as the argument that opens them.
+const LOGS: Option<&str> = Some("tab=logs");
+const CHANGES: Option<&str> = Some("tab=changes");
+
 pub(crate) fn page(page: Page, arg: Option<&str>, label: &str) -> Step {
     Step::OpenPage { page, arg: arg.map(str::to_string), label: label.to_string() }
 }
@@ -188,7 +190,7 @@ fn service_failed(f: &Facts, _now: i64) -> Option<Guide> {
     let card = rules::service_failed(f)?;
     let units: Vec<&String> = f.failed_owner?.iter().filter(|u| valid_unit(u)).collect();
     let unit = units.first()?;
-    let mut steps = vec![page(Page::Logs, None, "Read why it stopped in Logs")];
+    let mut steps = vec![page(Page::Problems, LOGS, "Read why it stopped in the logs")];
     steps.extend(service_steps(unit, true));
     steps.push(page(Page::Startup, None, "Open Startup"));
     Some(guide("service_failed", "A background service failed", "A service you switched on tried to run and stopped with an error, so whatever it was meant to do is not happening. Read why it stopped first. If you do not need it, switching it off stops it from failing at every login; you can switch it back on.", vec![card.text], steps))
@@ -197,18 +199,18 @@ fn service_failed(f: &Facts, _now: i64) -> Option<Guide> {
 fn log_errors(f: &Facts, _now: i64) -> Option<Guide> {
     let card = rules::log_errors(f)?;
     let steps = vec![
-        page(Page::Logs, None, "Open Logs"),
+        page(Page::Problems, LOGS, "Look in the logs"),
         copy("systemctl --failed --no-pager", "List what failed"),
         copy("journalctl -b -p err -n 50 --no-pager", "Read the last 50 errors of this start-up"),
     ];
-    Some(guide("log_errors", "Repeating errors or a failed service", "Something wrote the same error many times, or a service stopped with an error. The Logs page groups the lines; the commands show the same thing in a terminal.", vec![card.text], steps))
+    Some(guide("log_errors", "Repeating errors or a failed service", "Something wrote the same error many times, or a service stopped with an error. \"From the logs\" on the Problems page groups the lines; the commands show the same thing in a terminal.", vec![card.text], steps))
 }
 
 fn crash_loop(f: &Facts, _now: i64) -> Option<Guide> {
     let card = rules::crash_loop(f)?;
     let program = card.text.split(" has crashed ").next().filter(|p| valid_word(p))?.to_string();
     let steps = vec![
-        page(Page::Logs, None, "See each crash in Logs"),
+        page(Page::Problems, LOGS, "See each crash in the logs"),
         copy(format!("coredumpctl list --no-pager {program}"), "List its crashes"),
         copy(format!("coredumpctl info {program}"), "Read the details of the newest one"),
         page(Page::Apps, Some(&format!("q={program}")), "Find it in Apps (to update or remove it)"),
@@ -244,13 +246,13 @@ fn updates_waiting(f: &Facts, now: i64) -> Option<Guide> {
 
 fn hot_hour(f: &Facts, now: i64) -> Option<Guide> {
     let card = rules::hot_hour(f, now)?;
-    let steps = vec![page(Page::History, card.page_arg.as_deref(), "See when it was hot in History"), page(Page::Overview, None, "Check the fans and temperatures now"), page(Page::Changes, None, "See what changed around then")];
-    Some(guide("hot_hour", "A part ran hot", "Long spells above the level you set wear parts and slow the computer. History shows when it happened; the Overview shows what the fans do now. Dust and a blocked vent are the usual cause; Lunaris cannot tell which from here.", vec![card.text], steps))
+    let steps = vec![page(Page::History, card.page_arg.as_deref(), "See when it was hot in History"), page(Page::Overview, None, "Check the fans and temperatures now"), page(Page::History, CHANGES, "See what changed around then")];
+    Some(guide("hot_hour", "A part ran hot", "A part slows itself down when it gets too hot. History shows when it happened; the Overview shows what the fans do now. Dust and a blocked vent are the usual cause; Lunaris cannot tell which from here.", vec![card.text], steps))
 }
 
 fn temp_trend(f: &Facts, _now: i64) -> Option<Guide> {
     let card = rules::temp_trend(f)?;
-    let steps = vec![page(Page::History, card.page_arg.as_deref(), "See the trend in History"), page(Page::Overview, None, "Check the fans and temperatures now"), page(Page::Changes, None, "See what changed in the last weeks")];
+    let steps = vec![page(Page::History, card.page_arg.as_deref(), "See the trend in History"), page(Page::Overview, None, "Check the fans and temperatures now"), page(Page::History, CHANGES, "See what changed in the last weeks")];
     Some(guide("temp_trend", "A part runs warmer than before", "This is compared with the computer's own earlier days, so it is a real change. Dust in the fans and vents, a fan that turns slower, or a warmer room are the usual causes. Lunaris cannot tell which.", vec![card.text], steps))
 }
 
@@ -270,8 +272,8 @@ fn game_hotter(f: &Facts, _now: i64) -> Option<Guide> {
 
 fn game_slower(f: &Facts, _now: i64) -> Option<Guide> {
     let card = rules::game_slower(f)?;
-    let steps = vec![page(Page::Games, card.page_arg.as_deref(), "See its sessions in Games"), page(Page::Changes, None, "See what changed since it ran well"), page(Page::History, Some("metric=gpu_temp"), "See whether the graphics card ran hot")];
-    Some(guide("game_slower", "A game runs slower than it did", "Compared with this game's own earlier sessions with the same overlay setting. A game or driver update, heat, a program running in the background or different settings can all do this; What changed? shows package updates since.", vec![card.text], steps))
+    let steps = vec![page(Page::Games, card.page_arg.as_deref(), "See its sessions in Games"), page(Page::History, CHANGES, "See what changed since it ran well"), page(Page::History, Some("metric=gpu_temp"), "See whether the graphics card ran hot")];
+    Some(guide("game_slower", "A game runs slower than it did", "Compared with this game's own earlier sessions with the same overlay setting. A game or driver update, heat, a program running in the background or different settings can all do this; History shows, under What changed, the package updates since.", vec![card.text], steps))
 }
 
 fn battery_evening(f: &Facts, _now: i64) -> Option<Guide> {
@@ -282,7 +284,7 @@ fn battery_evening(f: &Facts, _now: i64) -> Option<Guide> {
 
 fn start_line(f: &Facts, _now: i64) -> Option<Guide> {
     let card = rules::start_line(f)?;
-    let mut steps = vec![page(Page::Settings, Some("start"), "Open the Start with the PC settings")];
+    let mut steps = vec![page(Page::Settings, Some("at=start"), "Open the Start with the PC settings")];
     if let Some(line) = card.copy.clone() {
         steps.push(copy(line, "Add this line to your desktop's config yourself"));
     }

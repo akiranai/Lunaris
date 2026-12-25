@@ -1,0 +1,59 @@
+# A terminal that was added to Steam as a shortcut: its shell, an editor and a build in it, a tmux server that left the
+# terminal and hangs below Steam's wrapper now, and a job that outlived the window it was started in.
+[5010] parent=1300 mem=300
+is=Steam
+comm=steam
+exe=/home/maren/.local/share/Steam/ubuntu12_32/steam
+[5021] parent=5010 mem=1
+is=-
+comm=reaper
+exe=/home/maren/.local/share/Steam/ubuntu12_32/reaper
+args=/home/maren/.local/share/Steam/ubuntu12_32/reaper | SteamLaunch | AppId=3000000003 | -- | /usr/bin/kitty
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-steam-app3000000003-5010.scope
+[5022] parent=5021 mem=100
+is=Kitty
+comm=kitty
+exe=/usr/bin/kitty
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-steam-app3000000003-5010.scope
+[5023] parent=5022 mem=5
+is=Zsh
+comm=zsh
+exe=/usr/bin/zsh
+args=/usr/bin/zsh
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-steam-app3000000003-5010.scope
+[5024] parent=5023 mem=60
+is=Nvim
+comm=nvim
+exe=/usr/bin/nvim
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-steam-app3000000003-5010.scope
+[5025] parent=5023 mem=60
+is=Cargo
+comm=cargo
+exe=/usr/bin/cargo
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-steam-app3000000003-5010.scope
+[5026] parent=5025 mem=500
+is=Cargo or Rustc
+comm=rustc
+exe=/usr/bin/rustc
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-steam-app3000000003-5010.scope
+[5030] parent=5021 mem=9
+is=Tmux
+comm=tmux: server
+exe=/usr/bin/tmux
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-steam-app3000000003-5010.scope
+[5031] parent=5030 mem=5
+is=Fish
+comm=fish
+exe=/usr/bin/fish
+args=-fish
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-steam-app3000000003-5010.scope
+[5032] parent=5031 mem=40
+is=Btop
+comm=btop
+exe=/usr/bin/btop
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-steam-app3000000003-5010.scope
+[5040] parent=5021 mem=900
+is=Example-render
+comm=example-render
+exe=/home/maren/bin/example-render
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-steam-app3000000003-5010.scope

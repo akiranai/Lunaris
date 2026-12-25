@@ -95,8 +95,9 @@ pub enum RemoveOutcome {
 
 enum Target {
     System { names: Vec<String> },
-    /// `reference` is what `flatpak uninstall` gets: the id, or `id/arch/branch` when the list said so.
-    Flatpak { id: String, install: String, reference: String },
+    /// `reference` is what `flatpak uninstall` gets: the id, or `id/arch/branch` when the list said so. `name` is only for
+    /// the action log, where the id alone would say little.
+    Flatpak { name: String, id: String, install: String, reference: String },
     Personal { file: String },
 }
 
@@ -305,7 +306,7 @@ impl Remover {
     fn shown(&self, token: &str) -> Option<String> {
         lock(&self.pending).as_ref().filter(|(t, _)| t == token).map(|(_, s)| match &s.target {
             Target::System { names } => names.join(" "),
-            Target::Flatpak { reference, .. } => reference.clone(),
+            Target::Flatpak { name, reference, .. } => format!("{name} ({reference})"),
             Target::Personal { file } => file.clone(),
         })
     }
@@ -381,7 +382,7 @@ impl Remover {
         };
         let (shown, outcome) = match &plan.target {
             Target::System { names } => (names.join(" "), run_system(&plan, names, cx)),
-            Target::Flatpak { id, install, reference } => (id.clone(), run_flatpak(&plan, id, install, reference, cx)),
+            Target::Flatpak { name, id, install, reference } => (format!("{name} ({id})"), run_flatpak(&plan, id, install, reference, cx)),
             Target::Personal { file } => (file.clone(), run_personal(&plan, file, cx)),
         };
         let (ok, message) = match &outcome {
@@ -483,7 +484,7 @@ fn preview_flatpak(app: &App, cx: &Ctx) -> Result<(RemovePlan, Stored), String> 
         command_words: argv.join(" "),
         asks_password: false,
     };
-    Ok((plan, Stored { at: Instant::now(), app_id: app.id.clone(), leftover_names: vec![id.clone()], target: Target::Flatpak { id, install, reference } }))
+    Ok((plan, Stored { at: Instant::now(), app_id: app.id.clone(), leftover_names: vec![id.clone()], target: Target::Flatpak { name: app.name.clone(), id, install, reference } }))
 }
 
 /// The launcher file name of a personal row: plain, ends in `.desktop`, no folder parts.
@@ -607,8 +608,7 @@ fn run_system(plan: &Stored, names: &[String], cx: &Ctx) -> RemoveOutcome {
             if plan_no_longer_holds(&text_of(&o)) {
                 return Changed;
             }
-            let cleaned = super::clean_text(&err, 300);
-            Refused(if cleaned.is_empty() { format!("The package manager stopped with an error (code {code}).") } else { cleaned })
+            Refused(format!("The package manager stopped with an error (code {code}). {}", super::clean_text(&err, 240)).trim_end().to_string())
         }
     }
 }
@@ -638,8 +638,7 @@ fn run_flatpak(plan: &Stored, id: &str, install: &str, reference: &str, cx: &Ctx
         if text_of(&o).to_lowercase().contains("not installed") {
             return Changed;
         }
-        let cleaned = super::clean_text(&text_of(&o), 300);
-        return Refused(if cleaned.is_empty() { format!("Flatpak stopped with an error (code {}).", o.status) } else { cleaned });
+        return Refused(format!("Flatpak stopped with an error (code {}). {}", o.status, super::clean_text(&text_of(&o), 240)).trim_end().to_string());
     }
     match super::flatpak::list(cx.runner) {
         super::flatpak::Listing::Apps(list) if list.iter().any(|f| f.id == id) => Refused("Flatpak finished, but the app is still installed.".into()),

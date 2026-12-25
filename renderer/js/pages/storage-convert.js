@@ -1,4 +1,4 @@
-// Storage > Drive conversion: a guided flow that moves a Windows-format drive's files to a holding folder,
+// Extra tools > Drive conversion: a guided flow that moves a Windows-format drive's files to a holding folder,
 // checks the copy, SHOWS the commands for making the drive a Linux format (Lunaris never runs them), moves
 // the files back and checks again. One step is shown at a time. Everything from the backend (labels, names,
 // messages) goes in with textContent only. The page only asks; the backend decides what is allowed.
@@ -27,8 +27,8 @@ const say = (e) => String(e?.message ?? e);
 /** Fills `box`. `stop()` ends the timers (leaving the page). */
 export function mountConvert(box) {
   const me = { alive: true, view: null, cand: null, sig: '', busy: false, msg: '' };
-  const back = h('a', 'cv-back', '← Back to Storage');
-  back.href = '#storage';
+  const back = h('a', 'cv-back', '← Back to Extra tools');
+  back.href = '#tools';
   const head = h('h2', 'cv-title', 'Drive conversion');
   const stepsEl = h('ol', 'cv-steps');
   stepsEl.setAttribute('aria-label', 'Steps');

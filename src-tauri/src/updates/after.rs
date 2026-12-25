@@ -5,7 +5,7 @@
 //! one Advice card for three days; a quiet notice is raised only when a new failed service appeared.
 //!
 //! The logic is pure (`Memory`); `AfterUpdate` feeds it from the package log and the same readers the
-//! Logs page uses (no password), on the shared worker pattern.
+//! log summary uses (no password), on the shared worker pattern.
 
 use super::pacmanlog;
 use crate::crashes::Crash;
@@ -199,7 +199,7 @@ pub fn notice_text(new_failed: &[String]) -> (String, String) {
         [one] => format!("Worth a look after the update: {one} failed"),
         many => format!("Worth a look after the update: {} services failed", many.len()),
     };
-    (title, "It was not failing before the update. The Advice page has the details.".to_string())
+    (title, "It was not failing before the update. The Problems page has the details.".to_string())
 }
 
 type NoticeFn = Arc<dyn Fn(&str, &str, i64) + Send + Sync>;

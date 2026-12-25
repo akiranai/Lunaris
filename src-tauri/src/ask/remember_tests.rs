@@ -283,7 +283,7 @@ fn run_check() -> (crate::diagnose::CheckView, tempfile::TempDir) {
 fn a_remembered_answer_places_only_unknown_groups() {
     let (mut view, _d) = run_check();
     let before = view.counts;
-    assert_eq!(before, Counts { attention: 0, look: 2, harmless: 4, unsure: 2 });
+    assert_eq!(before, Counts { attention: 0, look: 1, harmless: 5, unsure: 2 });
     let py = view.findings.iter().find(|f| f.source == "python").unwrap();
     let usb = view.findings.iter().find(|f| f.card.facts.iter().any(|l| l.contains("Example"))).or_else(|| view.findings.iter().find(|f| f.keys.iter().any(|k| k.contains("over-current")))).unwrap();
     assert_eq!((py.pile, py.by), (Pile::Unsure, "none"));
@@ -304,7 +304,7 @@ fn a_remembered_answer_places_only_unknown_groups() {
     assert_eq!((usb.pile, usb.by), (Pile::Look, "lunaris"), "a built-in verdict is never replaced");
     assert_eq!(usb.opinions.len(), 1);
     assert_eq!(usb.opinions[0].verdict, "attention");
-    assert_eq!(view.counts, Counts { attention: 0, look: 2, harmless: 5, unsure: 1 });
+    assert_eq!(view.counts, Counts { attention: 0, look: 1, harmless: 6, unsure: 1 });
     assert_eq!(view.ignored, 1, "the ignore list is not touched");
     // Still sorted by pile.
     let rank = |p: Pile| crate::diagnose::pile_rank(p);

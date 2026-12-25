@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { EXPLAIN_INTRO, stepAction, stepButton, findServiceRow, newChecklist, progressText } from '../js/lib/fixmodel.js';
 
 test('each kind of step does exactly one thing', () => {
-  assert.deepEqual(stepAction({ kind: 'open_page', page: 'history', arg: 'metric=cpu_temp' }), { type: 'hash', hash: '#history?metric=cpu_temp' });
-  assert.deepEqual(stepAction({ kind: 'open_page', page: 'logs', arg: null }), { type: 'hash', hash: '#logs' });
+  assert.deepEqual(stepAction({ kind: 'open_page', page: 'history', arg: 'metric=cpu_temp' }), { type: 'hash', hash: '#history?tab=graphs&metric=cpu_temp' });
+  assert.deepEqual(stepAction({ kind: 'open_page', page: 'logs', arg: null }), { type: 'hash', hash: '#problems?tab=logs' });
   assert.deepEqual(stepAction({ kind: 'copy_command', text: 'free -h' }), { type: 'copy', text: 'free -h' });
   assert.deepEqual(stepAction({ kind: 'do_action', action: 'switch_service_off', unit: 'a.service' }), { type: 'switch', unit: 'a.service' });
   assert.deepEqual(stepAction({ kind: 'do_action', action: 'open_cleaner' }), { type: 'hash', hash: '#cleanup' });
@@ -28,10 +28,12 @@ test('the Startup row of a service is found by its unit, and only a switchable o
     { id: 'unit:a', units: ['a.timer', 'a.service'], enabled: true, locked: false },
     { id: 'unit:b', units: ['b.service'], enabled: false, locked: false },
     { id: 'unit:c', units: ['c.service'], enabled: true, locked: true },
+    { id: 'unit:d', units: ['d.service'], enabled: true, locked: false, no_switch: 'It has no switch here.' },
   ] };
   assert.equal(findServiceRow(info, 'a.service').row.id, 'unit:a');
   assert.match(findServiceRow(info, 'b.service').problem, /already switched off/);
   assert.match(findServiceRow(info, 'c.service').problem, /part of the desktop/);
+  assert.equal(findServiceRow(info, 'd.service').problem, 'It has no switch here.');
   assert.match(findServiceRow(info, 'z.service').problem, /not in the Startup list/);
   assert.match(findServiceRow(null, 'a.service').problem, /not in the Startup list/);
 });

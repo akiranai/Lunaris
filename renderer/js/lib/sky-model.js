@@ -2,7 +2,7 @@
 // a seeded star field, the frame pacing, the moon's crescent and its place, the aurora
 // ribbons' slow paths, the mood (calm, warm, alert) and the odd shooting star.
 import { logoState } from './motion.js';
-import { tempChip } from './overviewmodel.js';
+import { isHot } from './heatlevels.js';
 
 /** A small seeded random generator (mulberry32): the same seed gives the same sky every launch. */
 export function seeded(seed) {
@@ -306,14 +306,14 @@ export function worthLevel(items) {
 
 /**
  * From the processor's and the main graphics card's chips on the Overview: 0.5 (warm) when one says
- * Hot (80 °C and up), else 0. A chip that merely says Warm leaves the sky calm (a busy processor idles
+ * Hot (its alert holds, `heat` from `heat_levels`), else 0. A chip that merely says Warm leaves the sky calm (a busy processor idles
  * there), and heat alone never makes the sky alert: only an active alert does.
  */
-export function heatLevel(sample) {
+export function heatLevel(sample, heat = null) {
   if (!sample) return 0;
   const gpus = Array.isArray(sample.gpus) ? sample.gpus : [];
   const gpu = gpus.find((g) => g?.kind === 'discrete') ?? gpus[0] ?? null;
-  return [sample.cpu?.temp_c, gpu?.temp_c].some((c) => tempChip(c ?? NaN)?.tone === 'alarm') ? 0.5 : 0;
+  return [['cpu', sample.cpu?.temp_c], ['gpu', gpu?.temp_c]].some(([which, c]) => Number.isFinite(c) && isHot(which, c, heat)) ? 0.5 : 0;
 }
 
 /** How long a new temperature level must hold before the sky follows: warming, cooling. */

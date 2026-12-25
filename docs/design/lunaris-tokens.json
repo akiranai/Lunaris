@@ -36,7 +36,7 @@
   "--font-mono": "ui-monospace, \"DM Mono\", monospace",
   "--serif-weight": "600",
   "--fs": "1",
-  "--page-max": "2400px",
+  "--page-max": "3600px",
   "--pad": "clamp(18px, 2.8vw, 40px)",
   "--warn": "#f2a65a",
   "--alarm": "#f2646a",

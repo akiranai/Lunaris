@@ -14,6 +14,13 @@ pub fn games_list(games: State<'_, Arc<crate::games::Games>>) -> Vec<crate::game
     crate::games::summary::list_games(&games.summaries(), now_s())
 }
 
+/// Whether a fullscreen game can be seen on this desktop; `None` when that is not known yet.
+#[tauri::command]
+pub async fn games_can_see(games: State<'_, Arc<crate::games::Games>>) -> Result<Option<bool>, String> {
+    let g = games.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || g.can_see(now_s())).await.map_err(|e| format!("Could not look: {e}"))
+}
+
 /// One game's sessions, newest first (at most 400). `key` is only compared with the keys already kept.
 #[tauri::command]
 pub fn game_sessions_of(key: String, games: State<'_, Arc<crate::games::Games>>) -> Vec<crate::games::summary::Line> {

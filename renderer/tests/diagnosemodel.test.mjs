@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { PILES, pileTitle, markFor, resultLine, startsOpen, byPile, quietLine, pileRows, PILE_ROWS, rowTitle } from '../js/lib/diagnosemodel.js';
+import { PILES, pileTitle, markFor, resultLine, startsOpen, byPile, quietLine, pileRows, PILE_ROWS, rowTitle, programRows, sinceNote, leftOutNote, showsCount } from '../js/lib/diagnosemodel.js';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,11 +21,68 @@ test("harmless messages only Claude called harmless are counted apart", () => {
 
 test('ignored and capped are appended in that order', () => {
   assert.equal(resultLine({ ...base, ignored: 3 }), '2 need attention · 1 worth a look · 9 harmless · 3 not sure · 3 ignored');
-  assert.equal(resultLine({ ...base, capped: true }), '2 need attention · 1 worth a look · 9 harmless · 3 not sure. Showing the newest 5,000; older lines not checked.');
-  assert.ok(resultLine({ ...base, ignored: 1, capped: true }).includes('1 ignored. Showing'));
-  // Cut short by size before 5,000 lines: the note gives the number actually checked.
-  assert.ok(resultLine({ ...base, capped: true, lines: 4210 }).endsWith('. Showing the newest 4,210; older lines not checked.'));
-  assert.ok(resultLine({ ...base, capped: true, lines: 5000 }).endsWith('. Showing the newest 5,000; older lines not checked.'));
+  const at = (us) => `day ${us}`;
+  const since = 'There were more messages than are read at once. Of those from before day 77, at most the most serious ones are included.';
+  assert.equal(resultLine({ ...base, capped: true, since_us: 77 }, at), `2 need attention · 1 worth a look · 9 harmless · 3 not sure. ${since}`);
+  assert.ok(resultLine({ ...base, ignored: 1, capped: true, since_us: 77 }, at).endsWith(`1 ignored. ${since}`));
+  // A time that is not known is not made up, and a whole read says nothing.
+  assert.equal(sinceNote({ since_us: null }, at), 'There were more messages than are read at once; only the newest are included.');
+  assert.ok(!resultLine({ ...base, since_us: 77 }, at).includes('day'));
+});
+
+test('lines that are not listed are counted, with the program that wrote them', () => {
+  const left = (lines, programs, program = 'example-app') => leftOutNote({ left_out: { lines, programs, program } });
+  assert.equal(left(4500, 1), '4,500 more lines of example-app are not listed, because it wrote so many different ones.');
+  assert.equal(left(1, 1), '1 more line of example-app is not listed, because it wrote so many different ones.');
+  assert.equal(left(9000, 3), '9,000 more lines of 3 programs are not listed, because they wrote so many different ones.');
+  assert.equal(leftOutNote({ left_out: null }), '');
+  assert.equal(leftOutNote(null), '');
+  assert.ok(resultLine({ ...base, left_out: { lines: 4500, programs: 1, program: 'example-app' } }).endsWith('3 not sure. 4,500 more lines of example-app are not listed, because it wrote so many different ones.'));
+});
+
+const unsure = (source, id, count = 1, last_us = 1, priority = 4) => ({ id, source, count, last_us, priority, pile: 'unsure', by: 'none' });
+
+test('many different messages of one program share a row, and nothing is lost', () => {
+  const list = [unsure('steam', 'a', 1, 90), unsure('sddm', 'b', 2, 80), unsure('sddm', 'c', 1, 85), unsure('python', 'd'), unsure('sddm', 'e', 1, 20), unsure('sddm', 'f', 40, 10)];
+  const { rows, more } = programRows(list);
+  assert.equal(more, '');
+  assert.deepEqual(rows.map((r) => r.id ?? r.program), ['a', 'sddm', 'd'], 'the shared row stands where its newest message was');
+  const sddm = rows[1];
+  assert.deepEqual(sddm.findings.map((f) => f.id), ['b', 'c', 'e', 'f']);
+  assert.equal(sddm.title, '4 different messages from sddm');
+  assert.equal(sddm.count, 44, 'every line is counted');
+  assert.equal(sddm.last_us, 85);
+  // A few of one program stay rows of their own, and so do messages without a name.
+  assert.deepEqual(programRows(list.slice(0, 5)).rows.map((r) => r.id), ['a', 'b', 'c', 'd', 'e']);
+  assert.equal(programRows([1, 2, 3, 4, 5].map((n) => unsure('', `n${n}`))).rows.length, 5);
+  assert.deepEqual(programRows(null), { rows: [], more: '' });
+});
+
+test("the kernel's messages and the gravest ones of a program keep a row of their own", () => {
+  const kernel = [1, 2, 3, 4, 5].map((n) => unsure('kernel', `k${n}`));
+  assert.deepEqual(programRows(kernel).rows, kernel);
+  const mixed = [unsure('sddm', 'a'), unsure('sddm', 'b', 1, 1, 2), unsure('sddm', 'c'), unsure('sddm', 'd'), unsure('sddm', 'e', 1, 1, 3), unsure('sddm', 'f', 1, 1, 0)];
+  const { rows } = programRows(mixed);
+  assert.deepEqual(rows.map((r) => r.id ?? r.findings.map((f) => f.id)), [['a', 'c', 'd', 'e'], 'b', 'f']);
+  // Too many rows for the page: the grave ones are not among those left out, and the order stays.
+  const many = [...Array.from({ length: PILE_ROWS + 5 }, (_, i) => unsure(`app-${i}`, `s${i}`)), unsure('kernel', 'old', 1, 1, 2)];
+  const cut = programRows(many);
+  assert.equal(cut.rows.length, PILE_ROWS);
+  assert.equal(cut.rows.at(-1).id, 'old');
+  assert.equal(cut.more, 'and 6 more');
+});
+
+test('a pile of rows left out counts the messages, not the rows', () => {
+  const single = Array.from({ length: PILE_ROWS }, (_, i) => unsure(`app-${i}`, `s${i}`));
+  const { rows, more } = programRows([...single, ...[1, 2, 3, 4, 5].map((n) => unsure('sddm', `m${n}`)), unsure('last', 'z')]);
+  assert.equal(rows.length, PILE_ROWS);
+  assert.equal(more, 'and 6 more');
+});
+
+test('a count that the title already says is not said twice', () => {
+  assert.equal(showsCount({ by: 'lunaris', title: 'The firewall blocked 4,262 connection attempts', count: 4262 }), false);
+  assert.equal(showsCount({ by: 'lunaris', title: 'The computer ran out of memory', count: 2 }), true);
+  assert.equal(showsCount({ by: 'none', title: 'example 1 failed', count: 1 }), true, 'a number in a log line is something else');
 });
 
 test('each pile has a title, a word and its own shape', () => {

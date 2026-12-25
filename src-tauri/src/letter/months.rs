@@ -38,7 +38,7 @@ pub fn previous_month((y, m): (i32, u32)) -> (i32, u32) {
     if m == 1 { (y - 1, 12) } else { (y, m - 1) }
 }
 
-fn next_month((y, m): (i32, u32)) -> (i32, u32) {
+pub fn next_month((y, m): (i32, u32)) -> (i32, u32) {
     if m == 12 { (y + 1, 1) } else { (y, m + 1) }
 }
 

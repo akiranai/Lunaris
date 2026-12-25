@@ -8,6 +8,7 @@
 //! Nothing here names a remote address or a host name: titles are built from program, package, unit and
 //! drive-free-space facts only.
 
+pub mod actions;
 pub mod gather;
 pub mod timeline;
 
@@ -220,13 +221,31 @@ pub fn diff_startup(old: &BTreeMap<String, (String, bool)>, new: &BTreeMap<Strin
     out
 }
 
-/// Services that are failing now and were not at the last look.
-pub fn diff_failed(old: &[String], new: &[String], t: i64) -> Vec<Note> {
-    let fresh: Vec<String> = new.iter().filter(|n| !old.contains(n)).map(|n| cut(n, 80)).collect();
+/// What systemd's unit files end with, and what they leave in a name that had another sign there.
+const UNIT_KINDS: [&str; 11] = [".service", ".socket", ".timer", ".path", ".mount", ".automount", ".swap", ".target", ".scope", ".slice", ".device"];
+
+/// "example-sync" for `example-sync.service`.
+pub(crate) fn unit_label(name: &str) -> String {
+    UNIT_KINDS.iter().find_map(|k| name.strip_suffix(k)).unwrap_or(name).replace("\\x2d", "-")
+}
+
+/// A service by its own description when it has one, else by its name.
+fn service_name(unit: &str, described: &BTreeMap<String, String>) -> String {
+    let d = described.get(unit).map_or("", |d| d.trim().trim_end_matches('.'));
+    cut(&unit_label(if d.is_empty() { unit } else { d }), 80)
+}
+
+/// The page saved with these lines stays "logs", its name up to version 11: an older version put back still knows it,
+/// and the window leads it to the page of today (the table in renderer/js/lib/route.js).
+const LOGS_PAGE: &str = "logs";
+
+/// Services that are failing now and were not at the last look (unit names; `described` has their descriptions).
+pub fn diff_failed(old: &[String], new: &[String], described: &BTreeMap<String, String>, t: i64) -> Vec<Note> {
+    let fresh: Vec<String> = new.iter().filter(|n| !old.contains(n)).map(|n| service_name(n, described)).collect();
     if fresh.len() >= GROUP_FROM {
-        return vec![note(t, K_SERVICES, format!("{} services started failing", fresh.len()), names_text(&fresh), "logs", String::new())];
+        return vec![note(t, K_SERVICES, format!("{} services started failing", fresh.len()), names_text(&fresh), LOGS_PAGE, String::new())];
     }
-    fresh.into_iter().map(|n| note(t, K_SERVICES, format!("{n} started failing"), "Lunaris noticed it at its next look; it may have failed a little earlier.".into(), "logs", String::new())).collect()
+    fresh.into_iter().map(|n| note(t, K_SERVICES, format!("{n} started failing"), "Lunaris noticed it at its next look; it may have failed a little earlier.".into(), LOGS_PAGE, String::new())).collect()
 }
 
 /// Stretches without a reading: `(last reading before, first reading after)`.
@@ -288,6 +307,31 @@ fn reword_off_notes(d: &mut Data, off: &dyn Fn(i64) -> i64) {
     }
 }
 
+/// Notes kept by a version that wrote a signal's code ("It stopped with SIGSEGV.") and unit names say it in words now.
+fn reword_codes(d: &mut Data) {
+    let units = |text: &str| -> String {
+        let word = |w: &str| match w.strip_suffix(',') {
+            Some(w) => format!("{},", unit_label(w)),
+            None => unit_label(w),
+        };
+        text.split(' ').map(word).collect::<Vec<_>>().join(" ")
+    };
+    for ev in d.notes.iter_mut().map(|n| &mut n.ev) {
+        match ev.kind.as_str() {
+            K_CRASHES => {
+                if let Some(signal) = ev.detail.strip_prefix("It stopped with ") {
+                    ev.detail = crate::crashes::signal_sentence(signal.trim_end_matches('.'));
+                }
+            }
+            K_SERVICES => {
+                ev.title = units(&ev.title);
+                ev.detail = units(&ev.detail);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Per local day, how much the main drive's used space changed (read from the readings, hour by hour); a day
 /// that moved by at least 5 GB gets a note at the hour of its biggest move.
 pub fn drive_notes(points: &[Point], total_bytes: Option<u64>, off: &dyn Fn(i64) -> i64) -> Vec<Note> {
@@ -328,7 +372,7 @@ pub fn drive_notes(points: &[Point], total_bytes: Option<u64>, off: &dyn Fn(i64)
 pub fn crash_notes(crashes: &[crate::crashes::Crash]) -> Vec<Note> {
     crashes
         .iter()
-        .map(|c| note(c.time_s, K_CRASHES, format!("{} crashed", cut(c.program(), 60)), if c.signal.is_empty() { String::new() } else { format!("It stopped with {}.", c.signal) }, "logs", format!("crash:{}", cut(&c.id, 60))))
+        .map(|c| note(c.time_s, K_CRASHES, format!("{} crashed", cut(c.program(), 60)), crate::crashes::signal_sentence(&c.signal), LOGS_PAGE, format!("crash:{}", cut(&c.id, 60))))
         .collect()
 }
 
@@ -338,7 +382,9 @@ pub fn crash_notes(crashes: &[crate::crashes::Crash]) -> Vec<Note> {
 pub struct Observed {
     pub apps: Option<BTreeMap<String, String>>,
     pub startup: Option<BTreeMap<String, (String, bool)>>,
+    /// The names of the units that are failing, and what each says it is.
     pub failed: Option<Vec<String>>,
+    pub described: BTreeMap<String, String>,
     /// The installed packages, from the same read as `apps`.
     pub installed: Option<BTreeSet<String>>,
     /// Ids (or their beginnings) that cannot be listed just now.
@@ -387,6 +433,7 @@ impl ChangeLog {
         let readable = AtomicBool::new(loaded.is_some());
         if let Some(d) = &mut loaded {
             reword_off_notes(d, &crate::timeutil::local_offset_s);
+            reword_codes(d);
         }
         ChangeLog { path, data: Mutex::new(loaded.unwrap_or_default()), pace: Mutex::new(None), flight: Arc::new(AtomicBool::new(false)), readable }
     }
@@ -450,7 +497,7 @@ impl ChangeLog {
         }
         if let Some(new) = o.failed {
             if let Some(old) = g.snap.failed.take() {
-                for n in diff_failed(&old, &new, now_s) {
+                for n in diff_failed(&old, &new, &o.described, now_s) {
                     g.put(n);
                 }
             }

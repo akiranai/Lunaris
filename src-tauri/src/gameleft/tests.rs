@@ -399,3 +399,27 @@ fn a_linked_steamapps_makes_the_library_listed_only() {
     let f = find(std::slice::from_ref(&s.root), &no_proc());
     assert!(row(&f, "40", Kind::Shader).linked);
 }
+
+#[test]
+fn a_games_folder_in_use_is_told_with_the_games_name() {
+    let t = crate::procs::trees::Tree::load("wine-outside-steam");
+    let folder = Path::new("/home/maren/Games/tactics");
+    assert_eq!(in_use(folder, t.path(), Duration::from_secs(5)), InUse::Yes("Example Tactics".into()));
+}
+
+#[test]
+fn one_games_name_comes_from_its_library_and_a_shortcuts_from_the_owners_list() {
+    let home = tempfile::tempdir().unwrap();
+    let steam = home.path().join(".local/share/Steam");
+    fs::create_dir_all(steam.join("steamapps")).unwrap();
+    fs::write(steam.join("steamapps/appmanifest_1000001.acf"), "\"AppState\" { \"appid\" \"1000001\" \"name\" \"Example Racer\" }").unwrap();
+    fs::create_dir_all(steam.join("userdata/7/config")).unwrap();
+    let mut b = b"\x00shortcuts\x00\x000\x00\x02appid\x00".to_vec();
+    b.extend_from_slice(&3_000_000_001u32.to_le_bytes());
+    b.extend_from_slice(b"\x01AppName\x00Example Launcher\x00\x08\x08");
+    fs::write(steam.join("userdata/7/config/shortcuts.vdf"), b).unwrap();
+    assert_eq!(library_name(home.path(), "1000001").as_deref(), Some("Example Racer"));
+    assert_eq!(library_name(home.path(), "3000000001").as_deref(), Some("Example Launcher"));
+    assert_eq!(library_name(home.path(), "1000002"), None);
+    assert_eq!(library_name(home.path(), "0"), None);
+}

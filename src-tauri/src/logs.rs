@@ -7,8 +7,20 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-/// Most entries read for "What went wrong".
+/// Most different messages listed (the kernel's and everybody else's, errors and warnings, each for themselves), and the
+/// most lines asked of `journalctl` at a time.
 pub const SUMMARY_LIMIT: usize = 5000;
+/// Most different messages listed of one program, its errors and its warnings each for themselves; further ones are only
+/// counted (`LeftOut`), except those the check can explain. So a program with a new text in every line hides nothing else.
+const PER_SOURCE: usize = 500;
+/// Lines of one message kept whole; the rest of them are only counted.
+const PER_MESSAGE: usize = 500;
+/// Most lines looked at, whatever is in them.
+const READ_LIMIT: usize = 100_000;
+/// After this long no further part of the log is asked for, except for the serious lines before that place.
+const READ_MORE_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+/// Longest any part after the first may take.
+const LATER_PART_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Entries per page of the raw log.
 pub const PAGE: usize = 200;
 const MAX_MESSAGE: usize = 4096;
@@ -78,10 +90,10 @@ pub fn parse_journal(json_lines: &[u8], max_message: usize) -> Vec<LogEntry> {
             let d: serde_json::Value = serde_json::from_slice(line).ok()?;
             let time_us = text_field(&d, "__REALTIME_TIMESTAMP")?.parse().ok()?;
             let priority = text_field(&d, "PRIORITY").and_then(|p| p.parse().ok()).unwrap_or(6);
-            let source = text_field(&d, "SYSLOG_IDENTIFIER")
-                .or_else(|| text_field(&d, "_COMM"))
-                .or_else(|| (text_field(&d, "_TRANSPORT").as_deref() == Some("kernel")).then(|| "kernel".to_string()))
-                .unwrap_or_else(|| "unknown".to_string());
+            // Any program can call itself "kernel"; only the kernel's own lines come in this way.
+            let kernel = text_field(&d, "_TRANSPORT").as_deref() == Some("kernel");
+            let name = |k: &str| text_field(&d, k).filter(|n| kernel || n != "kernel");
+            let source = name("SYSLOG_IDENTIFIER").or_else(|| name("_COMM")).unwrap_or_else(|| if kernel { "kernel" } else { "unknown" }.to_string());
             Some(LogEntry {
                 cursor: text_field(&d, "__CURSOR").unwrap_or_default(),
                 time_us,
@@ -128,8 +140,8 @@ pub fn normalize(msg: &str) -> String {
 
 /// `normalize` for a message from `source`: what every group key is made of. A kernel warning keeps its source place
 /// (`file.c:123`), so two warnings in one function at different lines are different messages; no other source's
-/// message changes. Two more numbers stay because they change what the line means: error 28 (no room left), and that a
-/// request to a drive carried no data.
+/// message changes. Three more numbers stay because they change what the line means: error 28 (no room left), that a
+/// request to a drive carried no data, and that the processor could not repair an error (bit 61 of a bank's status).
 pub fn normalize_for(source: &str, msg: &str) -> String {
     if source != "kernel" {
         return normalize_plain(msg);
@@ -148,6 +160,12 @@ pub fn normalize_for(source: &str, msg: &str) -> String {
     }
     if msg.contains("critical target error, ") && msg.contains(" phys_seg 0 ") {
         return norm.replace(" phys_seg <n> ", " phys_seg 0 ");
+    }
+    if msg.starts_with("mce: [Hardware Error]: CPU ") {
+        let status = msg.rsplit(' ').next().and_then(|s| u64::from_str_radix(s, 16).ok()).unwrap_or(0);
+        if let (true, Some((head, _))) = (status & 1 << 61 != 0, norm.rsplit_once(' ')) {
+            return format!("{head} <uncorrected>");
+        }
     }
     norm
 }
@@ -184,9 +202,14 @@ pub struct Group {
 
 /// Collapse entries that differ only in numbers etc.; newest group first.
 pub fn group(entries: &[LogEntry], ignored: &[String]) -> Vec<Group> {
+    let norms: Vec<String> = entries.iter().map(|e| normalize_for(&e.source, &e.message)).collect();
+    group_normed(entries, &norms, ignored)
+}
+
+fn group_normed(entries: &[LogEntry], norms: &[String], ignored: &[String]) -> Vec<Group> {
     let mut by_key: HashMap<String, Group> = HashMap::new();
-    for e in entries {
-        let key = format!("{}\u{1f}{}", e.source, normalize_for(&e.source, &e.message));
+    for (e, norm) in entries.iter().zip(norms) {
+        let key = format!("{}\u{1f}{norm}", e.source);
         if ignored.contains(&key) {
             continue;
         }
@@ -271,10 +294,12 @@ pub enum Tag {
     Skip,
 }
 
-fn variant_patterns() -> &'static [Regex; 3] {
-    static P: OnceLock<[Regex; 3]> = OnceLock::new();
+fn variant_patterns() -> &'static [Regex; 5] {
+    static P: OnceLock<[Regex; 5]> = OnceLock::new();
     P.get_or_init(|| {
         [
+            Regex::new(r"^(\S+\.[a-z]+): (?:Failed with result|Main process exited|Start request repeated|Scheduled restart job|[\w-]+ operation timed out|Watchdog timeout)").expect("fixed pattern"),
+            Regex::new(r"^(?:Failed to start|Timed out starting) (\S.*?)\.?$").expect("fixed pattern"),
             Regex::new(r"\busb (usb\d+-port\d+|\d+-\d+(?:\.\d+)*(?:-port\d+)?)\b").expect("fixed pattern"),
             Regex::new(r"\b(ata\d+(?:\.\d+)?)\b").expect("fixed pattern"),
             Regex::new(r"\b(nvme\d+n\d+(?:p\d+)?|mmcblk\d+(?:p\d+)?|(?:sd|vd)[a-z]{1,2}\d*|dm-\d+|md\d+)\b").expect("fixed pattern"),
@@ -283,7 +308,8 @@ fn variant_patterns() -> &'static [Regex; 3] {
 }
 
 /// The subject token normalize blanks out: USB port/device (`6-4-port2`, `3-1.2`), block device (`sda1`,
-/// `nvme0n1p2`, `mmcblk0p1`, `dm-0`), ATA link (`ata3`, `ata3.00`).
+/// `nvme0n1p2`, `mmcblk0p1`, `dm-0`), ATA link (`ata3`, `ata3.00`), or the service that failed (`backup@1.service`, or the
+/// words it is called with).
 pub fn variant_of(message: &str) -> Option<String> {
     variant_patterns().iter().find_map(|re| re.captures(message).map(|c| c[1].to_string()))
 }
@@ -394,8 +420,20 @@ pub struct CheckRead {
     pub ignored_groups: usize,
     pub lines: usize,
     pub capped: bool,
+    /// When capped: everything from this time on was looked at (`None` when that is not known).
+    pub since_us: Option<i64>,
+    pub left_out: Option<LeftOut>,
     pub readable: bool,
     pub note: Option<String>,
+}
+
+/// Lines that are counted but not listed: their programs wrote too many different ones.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LeftOut {
+    pub lines: u64,
+    /// How many programs, and the one with the most of them.
+    pub programs: usize,
+    pub program: String,
 }
 
 /// The only fields the check reads (see `parse_journal`). `journalctl` always adds `__CURSOR`,
@@ -414,6 +452,221 @@ const PAGE_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 fn read_journal(runner: &dyn Runner, argv: &[String], timeout: std::time::Duration, max_output: u64) -> std::io::Result<(crate::runner::Output, bool)> {
     let opts = crate::runner::RunOpts { stdin: &[], cwd: None, env: &[("LC_ALL", "C")], clear_env: false, timeout, cancel: None, max_output };
     runner.run_with(argv, &opts).map(|o| (o, false)).or_else(|e| crate::runner::capped_output(e).map(|o| (o, true)))
+}
+
+/// Whether this is a line the kernel's firewall wrote about one packet: `<any prefix>IN=eth0 OUT= MAC=… SRC=…`
+/// (`nf_log_syslog.c`), whichever program set the firewall up.
+pub fn packet_line(source: &str, message: &str) -> bool {
+    static R: OnceLock<Regex> = OnceLock::new();
+    source == "kernel" && message.contains(" OUT=") && R.get_or_init(|| Regex::new(r"IN=\S* OUT=\S* (?:PHYSIN=|PHYSOUT=|MAC|SRC=|ARP )").expect("fixed pattern")).is_match(message)
+}
+
+/// The further lines of a message that came more than `PER_MESSAGE` times: when, how serious, and about what.
+#[derive(Default)]
+struct More {
+    times_us: Vec<i64>,
+    priority: u8,
+    variants: HashMap<String, u64>,
+}
+
+/// What a read of the log gave, newest first: the lines kept whole with their normalised messages, and by group key what
+/// was only counted (a key in `more` always has lines in `entries` too).
+#[derive(Default)]
+struct LogRead {
+    entries: Vec<LogEntry>,
+    norms: Vec<String>,
+    more: HashMap<String, More>,
+    lines: usize,
+    /// Older lines were left unread, and the time from which on all were looked at.
+    cut: bool,
+    since_us: Option<i64>,
+    /// Lines whose message is not listed (see `PER_SOURCE`), by program.
+    left_out: HashMap<String, u64>,
+    /// How often each listed message came.
+    seen: HashMap<String, usize>,
+    /// The different messages listed, by program (`""`: all but the kernel's) and whether they are errors.
+    listed: HashMap<(String, bool), usize>,
+    packets: usize,
+}
+
+impl LogRead {
+    fn take(&mut self, e: LogEntry) {
+        self.lines += 1;
+        let norm = normalize_for(&e.source, &e.message);
+        let key = format!("{}\u{1f}{norm}", e.source);
+        let kernel = e.source == "kernel";
+        if !self.seen.contains_key(&key) {
+            let error = e.priority <= 3;
+            let listed = |who: &str| self.listed.get(&(who.to_string(), error)).copied().unwrap_or(0);
+            let full = if kernel { listed("kernel") >= SUMMARY_LIMIT } else { listed(&e.source) >= PER_SOURCE || listed("") >= SUMMARY_LIMIT };
+            // What the check can explain is never left out.
+            if full && crate::diagnose::catalogue::family_of(&e.source, &norm).is_none() {
+                *self.left_out.entry(e.source).or_insert(0) += 1;
+                return;
+            }
+            for who in [Some(e.source.as_str()), (!kernel).then_some("")].into_iter().flatten() {
+                *self.listed.entry((who.to_string(), error)).or_insert(0) += 1;
+            }
+        }
+        let n = self.seen.entry(key.clone()).or_insert(0);
+        *n += 1;
+        let packet = packet_line(&e.source, &e.message);
+        self.packets += usize::from(packet);
+        // The kernel's own lines are all kept: a report has many, and they mean nothing without its first one.
+        if (kernel && !packet) || *n <= CHECK_SAMPLES || (if packet { self.packets } else { *n }) <= PER_MESSAGE {
+            self.norms.push(norm);
+            self.entries.push(e);
+            return;
+        }
+        let m = self.more.entry(key).or_insert_with(|| More { priority: u8::MAX, ..Default::default() });
+        m.times_us.push(e.time_us);
+        m.priority = m.priority.min(e.priority);
+        if let Some(v) = variant_of(&e.message) {
+            *m.variants.entry(v).or_insert(0) += 1;
+        }
+    }
+
+    fn left_out(&self) -> Option<LeftOut> {
+        let (program, _) = self.left_out.iter().max_by_key(|(name, n)| (**n, std::cmp::Reverse(name.as_str())))?;
+        Some(LeftOut { lines: self.left_out.values().sum(), programs: self.left_out.len(), program: program.clone() })
+    }
+}
+
+enum NoRead {
+    Permission,
+    /// The command ended with an error; what it wrote.
+    Failed(Vec<u8>),
+    NotRun,
+}
+
+/// When `range` starts, for the reads that go on from a place in the log: `journalctl` takes a time or a place, not both.
+fn period_start_us(range: Range) -> Option<i64> {
+    let now = crate::now_s();
+    match range {
+        Range::LastHour => Some((now - 3600) * 1_000_000),
+        Range::Today => Some(local_midnight_s(now) * 1_000_000),
+        Range::ThisBoot | Range::PreviousBoot => None,
+    }
+}
+
+/// `argv` starting at the line `cursor` instead (itself included). A period's start is left to the caller.
+fn from_cursor(argv: &[String], cursor: &str) -> Vec<String> {
+    let mut a = argv.to_vec();
+    if let Some(i) = a.iter().position(|x| x == "--since") {
+        a.drain(i..i + 2);
+    }
+    a.splice(1..1, ["--cursor".to_string(), cursor.to_string()]);
+    a
+}
+
+/// From `cursor` on back: the lines of `argv` that are more serious than its least serious ones, and of those the kernel's
+/// (not the firewall's, which can be thousands).
+fn serious_argvs(argv: &[String], cursor: &str) -> Vec<Vec<String>> {
+    let a = from_cursor(argv, cursor);
+    let Some((i, p)) = a.iter().position(|x| x == "-p").and_then(|i| Some((i, a.get(i + 1)?.parse::<u8>().ok().filter(|p| *p > 0)?))) else { return Vec::new() };
+    let (mut worse, mut kernel) = (a.clone(), a);
+    worse[i + 1] = (p - 1).to_string();
+    kernel.drain(i..i + 2);
+    kernel.extend(["--grep".to_string(), "^(?!.* OUT=)".to_string(), "_TRANSPORT=kernel".to_string(), format!("PRIORITY={p}")]);
+    vec![worse, kernel]
+}
+
+/// `argv` without its `--grep`; `None` when it has none.
+fn without_grep(argv: &[String]) -> Option<Vec<String>> {
+    let i = argv.iter().position(|x| x == "--grep")?;
+    let mut a = argv.to_vec();
+    a.drain(i..i + 2);
+    Some(a)
+}
+
+/// Reads the log for `argv` (newest first, `SUMMARY_LIMIT` lines at a time) back to its end, or to `start_us`. Nothing
+/// that floods it hides the rest: a message keeps `PER_MESSAGE` lines whole, all of the firewall's together the same, a
+/// program lists `PER_SOURCE` different ones. It stops after `READ_LIMIT` lines or `READ_MORE_FOR` and then says so, and
+/// looks at the newest serious lines before that place (`serious_argvs`).
+fn read_lines(runner: &dyn Runner, argv: &[String], range: Range, timeout: std::time::Duration, max_output: u64) -> Result<LogRead, NoRead> {
+    read_lines_for(runner, argv, period_start_us(range), timeout, max_output, READ_MORE_FOR)
+}
+
+fn read_lines_for(runner: &dyn Runner, argv: &[String], start_us: Option<i64>, timeout: std::time::Duration, max_output: u64, more_for: std::time::Duration) -> Result<LogRead, NoRead> {
+    let started = std::time::Instant::now();
+    let mut r = LogRead::default();
+    let mut from: Option<String> = None;
+    loop {
+        let read = match &from {
+            None => read_journal(runner, argv, timeout, max_output),
+            Some(c) => read_journal(runner, &from_cursor(argv, c), timeout.min(LATER_PART_LIMIT), max_output),
+        };
+        let (out, cut) = match read {
+            Ok((out, _)) if from.is_none() && is_permission_problem(&out.stderr) => return Err(NoRead::Permission),
+            Ok((out, cut)) if out.status == 0 || cut => (out, cut),
+            // What was read before stays, and says how far back it goes.
+            _ if from.is_some() => {
+                r.cut = true;
+                return Ok(r);
+            }
+            Ok((out, _)) => return Err(NoRead::Failed(out.stderr)),
+            Err(_) => return Err(NoRead::NotRun),
+        };
+        let page = parse_journal(&out.stdout, MAX_MESSAGE);
+        let full = cut || page.len() >= SUMMARY_LIMIT;
+        let next = page.last().map(|e| e.cursor.clone()).filter(|c| cursor_ok(c) && from.as_ref() != Some(c));
+        for e in page {
+            if from.as_ref() == Some(&e.cursor) {
+                continue;
+            }
+            if from.is_some() && start_us.is_some_and(|s| e.time_us < s) {
+                r.since_us = None;
+                return Ok(r);
+            }
+            r.since_us = Some(e.time_us);
+            r.take(e);
+        }
+        if !full {
+            r.since_us = None;
+            return Ok(r);
+        }
+        if cut || next.is_none() || r.lines + SUMMARY_LIMIT > READ_LIMIT || started.elapsed() >= more_for {
+            r.cut = true;
+            for argv in next.iter().flat_map(|c| serious_argvs(argv, c)) {
+                let read = |argv: &[String]| read_journal(runner, argv, timeout.min(LATER_PART_LIMIT), max_output).ok().map(|(out, _)| out);
+                let Some(mut out) = read(&argv) else { continue };
+                // A `journalctl` built without patterns: better with the firewall's lines than not at all.
+                if let Some(plain) = without_grep(&argv).filter(|_| out.status != 0 && String::from_utf8_lossy(&out.stderr).contains("pattern matching")) {
+                    let Some(again) = read(&plain) else { continue };
+                    out = again;
+                }
+                for e in parse_journal(&out.stdout, MAX_MESSAGE).into_iter().filter(|e| next.as_ref() != Some(&e.cursor) && start_us.is_none_or(|s| e.time_us >= s)) {
+                    r.take(e);
+                }
+            }
+            let mut both: Vec<(LogEntry, String)> = r.entries.into_iter().zip(r.norms).collect();
+            both.sort_by_key(|(e, _)| std::cmp::Reverse(e.time_us));
+            (r.entries, r.norms) = both.into_iter().unzip();
+            return Ok(r);
+        }
+        from = next;
+    }
+}
+
+/// Adds what was only counted to the groups made of the kept lines. A message left out of them (ignored) stays left out.
+fn add_more(groups: &mut [GroupDetail], more: HashMap<String, More>) {
+    for (key, m) in more {
+        // A line of a kernel report can be in two groups (its own, and a report's): the larger one takes the rest.
+        let Some(g) = groups.iter_mut().filter(|g| g.key == key).max_by_key(|g| g.count) else { continue };
+        g.count += m.times_us.len() as u64;
+        g.priority = g.priority.min(m.priority);
+        g.times_us.extend(m.times_us);
+        g.times_us.sort_unstable();
+        (g.first_us, g.last_us) = (g.times_us[0], g.times_us[g.times_us.len() - 1]);
+        for (v, n) in m.variants {
+            match g.variants.iter_mut().find(|(name, _)| *name == v) {
+                Some(have) => have.1 += n,
+                None => g.variants.push((v, n)),
+            }
+        }
+        g.variants.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+        g.variants.truncate(MAX_VARIANTS);
+    }
 }
 
 /// The check's `journalctl` line: the log page's warnings query, asking only for `CHECK_FIELDS`.
@@ -445,22 +698,19 @@ pub(crate) fn check_read_with(runner: &dyn Runner, argv: Vec<String>, range: Ran
 
 fn check_read_inner(runner: &dyn Runner, argv: Vec<String>, range: Range, ignored: &[String], max_output: u64, tagger: Tagger) -> CheckRead {
     let mut c = CheckRead { readable: true, ..Default::default() };
-    match read_journal(runner, &argv, CHECK_READ_LIMIT, max_output) {
-        Ok((out, _)) if is_permission_problem(&out.stderr) => c.readable = false,
-        Ok((out, cut)) if out.status != 0 && !cut => {
-            c.note = Some(trouble(range, &out.stderr));
+    match read_lines(runner, &argv, range, CHECK_READ_LIMIT, max_output) {
+        Ok(read) => {
+            c.lines = read.lines;
+            c.since_us = read.since_us;
+            c.capped = read.cut;
+            c.left_out = read.left_out();
+            let tags = tagger(&read.entries, &read.norms, ignored);
+            (c.groups, c.ignored_groups) = group_detail_tagged(&read.entries, &read.norms, &tags, ignored);
+            add_more(&mut c.groups, read.more);
         }
-        Ok((out, cut)) => {
-            let entries = parse_journal(&out.stdout, MAX_MESSAGE);
-            c.lines = entries.len();
-            c.capped = cut || c.lines >= SUMMARY_LIMIT;
-            let norms: Vec<String> = entries.iter().map(|e| normalize_for(&e.source, &e.message)).collect();
-            let tags = tagger(&entries, &norms, ignored);
-            let (groups, n) = group_detail_tagged(&entries, &norms, &tags, ignored);
-            c.groups = groups;
-            c.ignored_groups = n;
-        }
-        Err(_) => c.note = Some("The log could not be read just now.".into()),
+        Err(NoRead::Permission) => c.readable = false,
+        Err(NoRead::Failed(stderr)) => c.note = Some(trouble(range, &stderr)),
+        Err(NoRead::NotRun) => c.note = Some("The log could not be read just now.".into()),
     }
     c
 }
@@ -477,7 +727,9 @@ pub struct FailedUnit {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 pub struct PastFail {
-    /// "start": it did not start. "slow": it took too long and was ended. "error": it stopped with an error.
+    /// "start": it did not start. "slow": it took too long and was ended. "limit": it was started too often.
+    /// "memory": it ran out of memory. "hung": it stopped answering. "resources": the system could not give it what it
+    /// needs. "error": it stopped with an error.
     pub how: &'static str,
     /// The last time, and how many times in all.
     pub last_us: i64,
@@ -504,7 +756,7 @@ pub fn failed_units(runner: &dyn Runner) -> Vec<FailedUnit> {
     all
 }
 
-fn failed_scope(runner: &dyn Runner, scope: &str) -> Option<Vec<FailedUnit>> {
+pub(crate) fn failed_scope(runner: &dyn Runner, scope: &str) -> Option<Vec<FailedUnit>> {
     let mut argv = vec!["systemctl".to_string()];
     if scope == "user" {
         argv.push("--user".into());
@@ -594,6 +846,10 @@ fn past_session(runner: &dyn Runner, uid: u32, limit: usize) -> Option<Past> {
             (true, "failed" | "timeout" | "assert", _) => "start",
             (true, ..) => return,
             (false, _, "timeout") => "slow",
+            (false, _, "start-limit-hit" | "unit-start-limit-hit" | "trigger-limit-hit") => "limit",
+            (false, _, "oom-kill") => "memory",
+            (false, _, "watchdog") => "hung",
+            (false, _, "resources") => "resources",
             _ => "error",
         };
         let Some((scope, name)) = unit_of(e, uid).filter(|(_, n)| !n.ends_with(".device")) else { return };
@@ -660,15 +916,17 @@ fn cursor_ok(c: &str) -> bool {
 
 /// The `journalctl` command line for a query. Every value is its own entry;
 /// nothing goes through a shell. `before_cursor` starts at that entry (itself
-/// included) and walks toward older ones, so callers drop the first row.
+/// included) and walks toward older ones, so callers drop the first row; the last hour and today then need their start
+/// watched by the caller, because `journalctl` takes a time or a place to start from, not both.
 pub fn journal_argv(range: Range, min: MinLevel, source: Option<&str>, search: Option<&str>, limit: usize, before_cursor: Option<&str>) -> Vec<String> {
     let mut a: Vec<String> = vec!["journalctl".into()];
     let push = |a: &mut Vec<String>, items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
     match range {
         Range::ThisBoot => push(&mut a, &["-b", "0"]),
+        Range::PreviousBoot => push(&mut a, &["-b", "-1"]),
+        Range::LastHour | Range::Today if before_cursor.is_some() => {}
         Range::LastHour => push(&mut a, &["--since", "-1h"]),
         Range::Today => push(&mut a, &["--since", "today"]),
-        Range::PreviousBoot => push(&mut a, &["-b", "-1"]),
     }
     match min {
         MinLevel::Errors => push(&mut a, &["-p", "3"]),
@@ -676,8 +934,9 @@ pub fn journal_argv(range: Range, min: MinLevel, source: Option<&str>, search: O
         MinLevel::Everything => {}
     }
     if let Some(src) = source.filter(|s| !s.is_empty() && !s.starts_with('-')) {
+        // Not `-k`, which leaves out what the kernel wrote before the last restart.
         if src == "kernel" {
-            a.push("-k".into());
+            a.push("_TRANSPORT=kernel".into());
         } else {
             push(&mut a, &["-t", src]);
         }
@@ -720,11 +979,14 @@ pub struct Summary {
     /// Different messages left out because the owner chose to ignore them.
     pub ignored: usize,
     pub truncated: bool,
+    /// When truncated: everything from this time on was looked at.
+    pub since_us: Option<i64>,
+    pub left_out: Option<LeftOut>,
     pub readable: bool,
     pub note: Option<String>,
 }
 
-fn is_permission_problem(stderr: &[u8]) -> bool {
+pub(crate) fn is_permission_problem(stderr: &[u8]) -> bool {
     let t = String::from_utf8_lossy(stderr).to_lowercase();
     t.contains("permission") || t.contains("not seeing messages") || t.contains("access denied")
 }
@@ -764,7 +1026,7 @@ pub fn summary(runner: &dyn Runner, range: Range, ignored: &[String], now_s: i64
 
 /// `summary` with local midnight given (so it can be tested in any time zone).
 pub fn summary_at(runner: &dyn Runner, range: Range, ignored: &[String], now_s: i64, boot_s: i64, midnight_s: i64) -> Summary {
-    let mut s = Summary { crashes: Vec::new(), crashes_known: true, failed: Vec::new(), failed_unread: Vec::new(), past_cut: false, groups: Vec::new(), ignored: 0, truncated: false, readable: true, note: None };
+    let mut s = Summary { crashes: Vec::new(), crashes_known: true, failed: Vec::new(), failed_unread: Vec::new(), past_cut: false, groups: Vec::new(), ignored: 0, truncated: false, since_us: None, left_out: None, readable: true, note: None };
     if range == Range::PreviousBoot {
         // SAFETY: `getuid` only returns a number.
         match past_session(runner, unsafe { libc::getuid() }, PAST_LIMIT) {
@@ -784,20 +1046,26 @@ pub fn summary_at(runner: &dyn Runner, range: Range, ignored: &[String], now_s: 
     }
     s.crashes.sort_by_key(|c| std::cmp::Reverse(c.time_s));
     let argv = journal_argv(range, MinLevel::Errors, None, None, SUMMARY_LIMIT, None);
-    match read_journal(runner, &argv, PAGE_READ_LIMIT, CHECK_MAX_OUTPUT) {
-        Ok((out, _)) if is_permission_problem(&out.stderr) => s.readable = false,
-        Ok((out, cut)) if out.status != 0 && !cut => {
-            s.note = Some(trouble(range, &out.stderr));
-        }
-        Ok((out, cut)) => {
-            let entries = parse_journal(&out.stdout, MAX_MESSAGE);
-            s.truncated = cut || entries.len() >= SUMMARY_LIMIT;
-            s.groups = group(&entries, ignored);
+    match read_lines(runner, &argv, range, PAGE_READ_LIMIT, CHECK_MAX_OUTPUT) {
+        Ok(read) => {
+            s.since_us = read.since_us;
+            s.truncated = read.cut;
+            s.left_out = read.left_out();
+            s.groups = group_normed(&read.entries, &read.norms, ignored);
+            for g in &mut s.groups {
+                if let Some(m) = read.more.get(&g.key) {
+                    g.count += m.times_us.len() as u64;
+                    g.priority = g.priority.min(m.priority);
+                    g.first_us = m.times_us.iter().copied().fold(g.first_us, i64::min);
+                }
+            }
             if !ignored.is_empty() {
-                s.ignored = group(&entries, &[]).len() - s.groups.len();
+                s.ignored = group_normed(&read.entries, &read.norms, &[]).len() - s.groups.len();
             }
         }
-        Err(_) => s.note = Some("The log could not be read just now.".into()),
+        Err(NoRead::Permission) => s.readable = false,
+        Err(NoRead::Failed(stderr)) => s.note = Some(trouble(range, &stderr)),
+        Err(NoRead::NotRun) => s.note = Some("The log could not be read just now.".into()),
     }
     if !s.readable {
         s.crashes.clear();
@@ -838,6 +1106,9 @@ pub fn raw(runner: &dyn Runner, range: Range, min: MinLevel, source: Option<&str
     let mut entries = parse_journal(&out.stdout, MAX_MESSAGE);
     if before_cursor.is_some() && !entries.is_empty() {
         entries.remove(0);
+        if let Some(start) = period_start_us(range) {
+            entries.truncate(entries.iter().position(|e| e.time_us < start).unwrap_or(entries.len()));
+        }
     }
     let more = entries.len() > PAGE;
     entries.truncate(PAGE);
@@ -990,6 +1261,11 @@ mod tests {
         assert_eq!(v("device-mapper: error on dm-0").as_deref(), Some("dm-0"));
         assert_eq!(v("Buffer I/O error on dev vda1, logical block 1234").as_deref(), Some("vda1"));
         assert_eq!(v("I/O error, dev md127, sector 8").as_deref(), Some("md127"));
+        // A service by its own name: the pattern makes `backup@1` and `backup@2` one message.
+        assert_eq!(v("backup@1.service: Failed with result 'exit-code'.").as_deref(), Some("backup@1.service"));
+        assert_eq!(v("dev-sda1.swap: Failed with result 'timeout'.").as_deref(), Some("dev-sda1.swap"));
+        assert_eq!(v("Failed to start Example job 2.").as_deref(), Some("Example job 2"));
+        assert_eq!(v("example: Failed with nothing"), None);
         assert_eq!(v("checking the md5sum of example.bin"), None);
         assert_eq!(v("Failed to apply scheduling attributes to thread 4242: Operation not permitted"), None);
     }
@@ -1045,6 +1321,344 @@ mod tests {
         assert_eq!(c.note, summary(&r, Range::ThisBoot, &[], 0, 0).note);
         let r = FakeRunner::new().reply(&["journalctl"], 1, b"", b"No journal boot entry");
         assert_eq!(check_read(&r, Range::PreviousBoot, &[]).note, summary(&r, Range::PreviousBoot, &[], 0, 0).note);
+    }
+
+    /// One journal line as `journalctl -o json` writes it.
+    fn json(cursor: &str, t: i64, source: &str, msg: &str) -> String {
+        let by = if source == "kernel" { "kernel" } else { "journal" };
+        format!("{}\n", serde_json::json!({"__CURSOR": cursor, "__REALTIME_TIMESTAMP": t.to_string(), "PRIORITY": "4", "SYSLOG_IDENTIFIER": source, "_TRANSPORT": by, "MESSAGE": msg}))
+    }
+
+    fn blocked(i: usize) -> String {
+        let proto = if i.is_multiple_of(3) { "UDP" } else { "TCP" };
+        json(&format!("f{i}"), 1_000_000 - i as i64, "kernel", &format!("[UFW BLOCK] IN=eth0 OUT= MAC=00:11:22:33:44:55 SRC=192.0.2.{} DST=192.0.2.1 LEN=40 TTL=50 PROTO={proto} SPT={i} DPT=443", i % 250))
+    }
+
+    #[test]
+    fn a_busy_firewall_neither_uses_up_the_limit_nor_vanishes() {
+        // The newest 5,000 lines are all the firewall's; what else happened is older.
+        let first: String = (0..5000).map(blocked).collect();
+        let second: String = (4999..5100).map(blocked).collect::<String>() + &json("x1", 500, "example-sync", "the copy failed");
+        let r = FakeRunner::new().reply(&["journalctl"], 0, first.as_bytes(), b"").reply(&["journalctl", "--cursor", "f4999"], 0, second.as_bytes(), b"");
+        let c = check_read(&r, Range::ThisBoot, &[]);
+        assert!(!c.capped && c.since_us.is_none(), "everything was looked at");
+        assert_eq!(c.lines, 5101, "the row the second read starts at is counted once");
+        assert!(c.groups.iter().any(|g| g.source == "example-sync" && g.count == 1));
+        let fw: Vec<&GroupDetail> = c.groups.iter().filter(|g| g.source == "kernel").collect();
+        assert_eq!(fw.iter().map(|g| g.count).sum::<u64>(), 5100, "every block is counted");
+        assert_eq!(fw.iter().map(|g| g.times_us.len()).sum::<usize>(), 5100);
+        for g in &fw {
+            assert!(g.times_us.windows(2).all(|w| w[0] <= w[1]));
+            assert_eq!((g.first_us, g.last_us), (g.times_us[0], *g.times_us.last().unwrap()));
+        }
+        // The keys are what they always were: an ignored one stays ignored, however often it came.
+        let keys: Vec<String> = fw.iter().map(|g| g.key.clone()).collect();
+        let c = check_read(&r, Range::ThisBoot, &keys);
+        assert_eq!((c.groups.len(), c.ignored_groups), (1, keys.len()));
+        // The same for the page's own list, whatever program is the noisy one.
+        let noisy = |i: usize| json(&format!("n{i}"), 1_000_000 - i as i64, "example-app", &format!("could not read item {i}"));
+        let (a, b) = ((0..5000).map(noisy).collect::<String>(), (4999..7000).map(noisy).collect::<String>() + &json("x1", 500, "example-sync", "the copy failed"));
+        let r = FakeRunner::new().reply(&["journalctl"], 0, a.as_bytes(), b"").reply(&["journalctl", "--cursor", "n4999"], 0, b.as_bytes(), b"");
+        let sm = summary(&r, Range::ThisBoot, &[], 0, 0);
+        assert!(!sm.truncated && sm.since_us.is_none());
+        assert_eq!(sm.groups.iter().map(|g| (g.source.as_str(), g.count, g.first_us)).collect::<Vec<_>>(), vec![("example-app", 7000, 1_000_000 - 6999), ("example-sync", 1, 500)]);
+        assert_eq!(summary(&r, Range::ThisBoot, &[sm.groups[0].key.clone()], 0, 0).ignored, 1);
+    }
+
+    #[test]
+    fn a_read_that_stops_early_says_from_when_on_it_looked() {
+        // A second read that fails leaves what the first one gave, and says how far back that goes.
+        let first: String = (0..5000).map(blocked).collect();
+        let r = FakeRunner::new().reply(&["journalctl"], 0, first.as_bytes(), b"").reply(&["journalctl", "--cursor"], 1, b"", b"boom");
+        let c = check_read(&r, Range::ThisBoot, &[]);
+        assert_eq!((c.lines, c.capped, c.since_us, c.note), (5000, true, Some(1_000_000 - 4999), None));
+    }
+
+    /// A made-up journal that answers as the real program does (`the_real_journalctl_takes_every_query` compares them).
+    #[derive(Default)]
+    struct Journal {
+        /// Oldest first: time, boot (0 or -1), priority, program (`kernel` writes as the kernel), message.
+        lines: Vec<(i64, i64, u8, &'static str, String)>,
+        calls: std::sync::Mutex<Vec<Vec<String>>>,
+        /// Built without PCRE2: `--grep` is refused.
+        no_patterns: bool,
+    }
+
+    impl Journal {
+        fn of(mut lines: Vec<(i64, i64, u8, &'static str, String)>) -> Journal {
+            lines.sort_by_key(|l| l.0);
+            Journal { lines, ..Default::default() }
+        }
+        fn asked(&self) -> Vec<Vec<String>> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl Runner for Journal {
+        fn run(&self, argv: &[String]) -> std::io::Result<crate::runner::Output> {
+            self.calls.lock().unwrap().push(argv.to_vec());
+            let done = |status, stdout: String, stderr: &str| Ok(crate::runner::Output { status, stdout: stdout.into_bytes(), stderr: stderr.as_bytes().to_vec() });
+            if argv[0] != "journalctl" {
+                return done(0, "[]".into(), "");
+            }
+            if crate::runner::journalctl_refuses(argv) {
+                return done(1, String::new(), "Please specify only one of --since=, --cursor=, --cursor-file=, and --after-cursor=.");
+            }
+            if self.no_patterns && argv.iter().any(|a| a == "--grep") {
+                return done(1, String::new(), "Compiled without pattern matching support");
+            }
+            let now = crate::now_s();
+            let mut no_packets = false;
+            let (mut since, mut from, mut boot, mut worst, mut n, mut tag, mut fields) = (i64::MIN, self.lines.len(), None, 7u8, usize::MAX, None, Vec::new());
+            let mut words = argv[1..].iter().map(String::as_str);
+            while let Some(w) = words.next() {
+                match w {
+                    "--since" => since = 1_000_000 * if words.next() == Some("today") { local_midnight_s(now) } else { now - 3600 },
+                    "--cursor" => from = words.next().unwrap()[1..].parse::<usize>().unwrap() + 1,
+                    "-b" => boot = Some(words.next().unwrap().parse::<i64>().unwrap()),
+                    "-p" => worst = words.next().unwrap().parse().unwrap(),
+                    "-n" => n = words.next().unwrap().parse().unwrap(),
+                    "-t" => tag = words.next(),
+                    "--grep" => {
+                        assert_eq!(words.next(), Some("^(?!.* OUT=)"), "the one pattern known here");
+                        no_packets = true;
+                    }
+                    "-o" => assert_eq!(words.next(), Some("json")),
+                    "-r" | "--no-pager" => {}
+                    w if w.starts_with("--output-fields=") => {}
+                    w => fields.push(w.split_once('=').unwrap_or_else(|| panic!("{w}: not known here"))),
+                }
+            }
+            let fits = |(_, b, p, source, m): &(i64, i64, u8, &'static str, String)| {
+                !(no_packets && m.contains(" OUT=")) && boot.is_none_or(|x| x == *b) && *p <= worst && tag.is_none_or(|t| t == *source) && fields.iter().all(|(k, v)| if *k == "PRIORITY" { *v == p.to_string() } else { *k == "_TRANSPORT" && *v == "kernel" && *source == "kernel" })
+            };
+            let rows = self.lines[..from].iter().enumerate().rev().take_while(|(_, l)| l.0 >= since).filter(|(_, l)| fits(l)).take(n);
+            done(0, rows.map(|(i, (t, _, p, source, m))| {
+                let by = if *source == "kernel" { "kernel" } else { "journal" };
+                format!("{}\n", serde_json::json!({"__CURSOR": format!("i{i}"), "__REALTIME_TIMESTAMP": t.to_string(), "PRIORITY": p.to_string(), "SYSLOG_IDENTIFIER": source, "_TRANSPORT": by, "MESSAGE": m}))
+            }).collect(), "")
+        }
+        fn stream(&self, _: &[String]) -> std::io::Result<crate::runner::StreamHandle> {
+            unreachable!()
+        }
+    }
+
+    const BROKEN: &str = "BTRFS critical (device dm-0): corrupt leaf: root=5 block=1 slot=1, bad key order";
+
+    /// A word of its own for each number: letters only, so that it stays in the pattern.
+    fn word(i: usize) -> String {
+        (0..5).map(|n| (b'g' + (i / 11usize.pow(n) % 11) as u8) as char).collect()
+    }
+
+    /// `n` lines of one program from `at` on, a microsecond apart.
+    fn flood(at: i64, n: usize, p: u8, source: &'static str, text: impl Fn(usize) -> String) -> Vec<(i64, i64, u8, &'static str, String)> {
+        (0..n).map(|i| (at + i as i64, 0, p, source, text(i))).collect()
+    }
+
+    fn block(i: usize) -> String {
+        format!("[UFW BLOCK] IN=eth0 OUT= MAC=00:11:22:33:44:55 SRC=192.0.2.{} DST=192.0.2.1 LEN=40 TTL=50 PROTO=TCP SPT={i} DPT=443", i % 250)
+    }
+
+    #[test]
+    fn today_and_the_last_hour_are_read_to_their_start_behind_a_busy_firewall() {
+        let (now, midnight) = (crate::now_s() * 1_000_000, local_midnight_s(crate::now_s()) * 1_000_000);
+        // (the period, its start, where the firewall's 6,000 lines begin)
+        for (range, start, busy) in [(Range::Today, midnight, midnight + 100), (Range::LastHour, now - 3_600_000_000, now - 1_000_000_000)] {
+            let mut lines = flood(busy, 6000, 4, "kernel", block);
+            // A little inside the period: the hour's own start moves while the test runs.
+            lines.push((start + if range == Range::Today { 1 } else { 60_000_000 }, 0, 2, "kernel", BROKEN.into()));
+            lines.push((start - 60_000_000, -1, 2, "kernel", "BTRFS critical (device dm-9): from before".into()));
+            let j = Journal::of(lines);
+            let c = check_read(&j, range, &[]);
+            assert_eq!((c.lines, c.capped, c.since_us), (6001, false, None), "{range:?}");
+            assert!(c.groups.iter().any(|g| g.samples == [BROKEN]), "{range:?}: the older, serious line is there");
+            assert!(!c.groups.iter().any(|g| g.norm.contains("from before")), "{range:?}: nothing from before the period");
+            // "What went wrong" reads the errors in the same way.
+            let mut lines = flood(busy, 6000, 3, "example-app", |i| format!("could not read item {i}"));
+            lines.push((start + if range == Range::Today { 1 } else { 60_000_000 }, 0, 2, "kernel", BROKEN.into()));
+            lines.push((start - 60_000_000, -1, 2, "kernel", "from before".into()));
+            let s = summary(&Journal::of(lines), range, &[], crate::now_s(), 0);
+            assert!(!s.truncated && s.note.is_none());
+            assert_eq!(s.groups.iter().map(|g| (g.source.as_str(), g.count)).collect::<Vec<_>>(), [("example-app", 6000), ("kernel", 1)], "{range:?}");
+        }
+    }
+
+    #[test]
+    fn a_kernel_warning_behind_a_cut_read_is_found_also_where_journalctl_knows_no_patterns() {
+        const DAMAGED: &str = "BTRFS warning (device dm-9): csum failed root 5 ino 257 off 0 csum 0x1 expected csum 0x2 mirror 1";
+        let now = crate::now_s() * 1_000_000;
+        // Without patterns the last look brings the firewall's lines as well, so only so many of them can be passed.
+        for (no_patterns, packets) in [(false, 12_000), (true, 7_000)] {
+            let mut lines = flood(now - 1_000_000_000, packets, 4, "kernel", block);
+            lines.push((now - 2_000_000_000, 0, 4, "kernel", DAMAGED.into()));
+            let j = Journal { no_patterns, ..Journal::of(lines) };
+            let Ok(r) = read_lines_for(&j, &check_argv(Range::ThisBoot), None, std::time::Duration::from_secs(5), 64 << 20, std::time::Duration::ZERO) else { panic!("not read") };
+            assert!(r.cut && r.entries.iter().any(|e| e.message == DAMAGED), "no patterns: {no_patterns}");
+        }
+    }
+
+    #[test]
+    fn every_page_of_the_plain_log_of_today_can_be_read() {
+        let midnight = local_midnight_s(crate::now_s()) * 1_000_000;
+        let mut lines = flood(midnight, 250, 3, "example-app", |i| format!("line {i}"));
+        lines.push((midnight - 1, -1, 3, "example-app", "yesterday".into()));
+        let j = Journal::of(lines);
+        let page = |from: Option<&str>| raw(&j, Range::Today, MinLevel::Errors, None, None, from).unwrap();
+        let a = page(None);
+        assert_eq!(a.entries.len(), PAGE);
+        let b = page(a.next_cursor.as_deref());
+        assert_eq!(b.note, None);
+        assert_eq!((b.entries.len(), b.next_cursor.clone()), (50, None), "yesterday's line is not on the page and makes no further one");
+        assert_eq!(b.entries.last().unwrap().message, "line 0");
+        // The kernel's lines of today are those of every start-up today, not only of this one (`-k` means this one).
+        let j = Journal::of(vec![(midnight + 5, 0, 3, "kernel", "now".into()), (midnight + 1, -1, 3, "kernel", "before the restart".into()), (midnight + 3, 0, 3, "example-app", "not the kernel".into())]);
+        let k = raw(&j, Range::Today, MinLevel::Errors, Some("kernel"), None, None).unwrap();
+        assert_eq!(k.entries.iter().map(|e| e.message.as_str()).collect::<Vec<_>>(), ["now", "before the restart"]);
+    }
+
+    #[test]
+    fn a_program_with_a_new_text_in_every_line_hides_nothing_older() {
+        for (p, flooder) in [(4, "example-app"), (3, "example-app"), (4, "kernel")] {
+            let mut lines = flood(1_000_000, 6000, p, flooder, |i| format!("step {} failed", word(i)));
+            lines.push((10, 0, 2, "kernel", BROKEN.into()));
+            lines.push((11, 0, 3, "example-sync", "the copy failed".into()));
+            lines.push((12, 0, 4, "kernel", "usb 1-2: device not responding".into()));
+            // The flooding program's own error is not one of its thousands of warnings.
+            lines.push((13, 0, p - 1, flooder, "the database is damaged".into()));
+            let c = check_read(&Journal::of(lines), Range::ThisBoot, &[]);
+            let has = |text: &str| c.groups.iter().any(|g| g.samples.iter().any(|s| s.contains(text)));
+            assert!(has("corrupt leaf") && has("the copy failed"), "{flooder} {p}");
+            // A warning of the kernel can only be left out by thousands of its own.
+            assert!(has("not responding") || flooder == "kernel", "{flooder} {p}");
+            assert!(has("database is damaged") || p == 3, "{flooder} {p}");
+            // What is not listed is told, and the numbers add up.
+            let left = c.left_out.clone().unwrap();
+            assert_eq!((left.program.as_str(), left.programs), (flooder, 1));
+            assert_eq!(c.groups.iter().map(|g| g.count).sum::<u64>() + left.lines, 6004);
+            assert_eq!((c.lines, c.capped), (6004, false));
+        }
+        // Twelve such programs at once: the same, and the list stays short enough to show.
+        const TWELVE: [&str; 12] = ["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "a10", "a11", "a12"];
+        let mut lines: Vec<_> = TWELVE.iter().enumerate().flat_map(|(n, s)| flood(1_000_000 * (n as i64 + 1), 1000, 4, s, |i| format!("step {} failed", word(i)))).collect();
+        lines.push((11, 0, 3, "example-sync", "the copy failed".into()));
+        let c = check_read(&Journal::of(lines), Range::ThisBoot, &[]);
+        assert!(c.groups.iter().any(|g| g.source == "example-sync"));
+        assert!(c.groups.len() <= SUMMARY_LIMIT + 1);
+        assert_eq!(c.left_out.map(|l| (l.programs, l.lines)), Some((12, 12 * 1000 - 5000)));
+    }
+
+    #[test]
+    fn a_message_the_check_knows_is_never_left_out_for_unknown_ones() {
+        for p in [3, 4] {
+            let mut lines = flood(1_000_000, 700, p, "systemd", |i| format!("{}.example: an odd remark", word(i)));
+            lines.push((10, 0, p, "systemd", "nftables.service: Failed with result 'exit-code'.".into()));
+            lines.push((11, 0, p, "systemd", "Failed to mount /home.".into()));
+            lines.push((12, 0, p, "systemd", "one more odd remark".into()));
+            let c = check_read(&Journal::of(lines), Range::ThisBoot, &[]);
+            let has = |text: &str| c.groups.iter().any(|g| g.samples.iter().any(|s| s.contains(text)));
+            assert!(has("nftables.service") && has("Failed to mount /home"), "{p}");
+            assert!(!has("one more odd"), "{p}");
+            assert_eq!(c.left_out.map(|l| l.lines), Some(201), "{p}: only unknown ones are left out");
+        }
+    }
+
+    #[test]
+    fn where_a_read_has_to_stop_the_serious_lines_before_that_are_still_looked_at() {
+        // Every read stops after its first part here, as after two seconds.
+        let mut lines = flood(1_000_000, 6000, 4, "example-app", |i| format!("could not read item {i}"));
+        lines.push((10, 0, 2, "kernel", BROKEN.into()));
+        lines.push((11, 0, 3, "example-sync", "the copy failed".into()));
+        lines.push((12, 0, 4, "kernel", "usb 1-2: device not responding".into()));
+        lines.push((13, 0, 4, "example-sync", "a remark".into()));
+        lines.push((14, -1, 0, "kernel", "from the session before".into()));
+        let j = Journal::of(lines);
+        let r = read_lines_for(&j, &check_argv(Range::ThisBoot), None, CHECK_READ_LIMIT, CHECK_MAX_OUTPUT, std::time::Duration::ZERO).ok().unwrap();
+        assert!(r.cut, "the two-second stop is told like every other limit");
+        assert_eq!(r.since_us, Some(1_000_000 + 1000), "it looked at everything from here on");
+        let older: Vec<&str> = r.entries.iter().filter(|e| e.time_us < 1_000_000).map(|e| e.message.as_str()).collect();
+        assert_eq!(older, ["usb 1-2: device not responding", "the copy failed", BROKEN]);
+        assert!(r.entries.windows(2).all(|w| w[0].time_us >= w[1].time_us), "newest first, as the folding needs it");
+        assert_eq!(r.entries.len(), r.norms.len());
+        assert_eq!(j.asked().len(), 3);
+        // Behind the place where it stopped, the firewall goes on for longer than one query gives.
+        let lines = flood(1_000_000, 12_000, 4, "kernel", block).into_iter().chain([(10, 0, 4, "kernel", "BTRFS warning (device dm-0): csum failed root 256 ino 42 off 0 csum 0x1 expected csum 0x2 mirror 1".to_string())]).collect();
+        let r = read_lines_for(&Journal::of(lines), &check_argv(Range::ThisBoot), None, CHECK_READ_LIMIT, CHECK_MAX_OUTPUT, std::time::Duration::ZERO).ok().unwrap();
+        assert!(r.cut && r.entries.iter().any(|e| e.message.contains("csum failed")));
+        // The same within a period: nothing from before it.
+        let j = Journal::of(flood(1_000_000, 6000, 4, "example-app", |i| format!("could not read item {i}")).into_iter().chain([(10, 0, 2, "kernel", BROKEN.to_string())]).collect());
+        let r = read_lines_for(&j, &check_argv(Range::ThisBoot), Some(500), CHECK_READ_LIMIT, CHECK_MAX_OUTPUT, std::time::Duration::ZERO).ok().unwrap();
+        assert!(r.cut && r.entries.iter().all(|e| e.time_us >= 500));
+    }
+
+    #[test]
+    fn a_kernel_report_that_comes_very_often_keeps_its_first_lines() {
+        // 700 times the same warning, each with another caller below it.
+        let lines: Vec<_> = (0..700).flat_map(|i| {
+            let at = 1_000_000 + 10_000_000 * i as i64;
+            [(at, 0, 4, "kernel", "WARNING: CPU: 1 PID: 2 at drivers/example/example.c:12 example_wait+0x1/0x2 [example]".to_string()), (at + 1, 0, 4, "kernel", format!("{}_call+0x1/0x2", word(i)))]
+        }).collect();
+        let c = check_read_tagged(&Journal::of(lines), Range::ThisBoot, &[], &crate::diagnose::fold::tags);
+        assert!(c.groups.iter().all(|g| g.part_of != Some(crate::diagnose::fold::PIECES)), "no line without the one that starts its report");
+        assert_eq!(c.groups.iter().filter(|g| g.part_of.is_none()).map(|g| g.count).collect::<Vec<_>>(), [700]);
+    }
+
+    #[test]
+    fn only_the_kernel_itself_writes_as_the_kernel() {
+        let line = |fields: serde_json::Value| {
+            let mut d = serde_json::json!({"__CURSOR": "a", "__REALTIME_TIMESTAMP": "5", "PRIORITY": "4", "MESSAGE": "one"});
+            d.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            parse_journal(d.to_string().as_bytes(), MAX_MESSAGE)[0].source.clone()
+        };
+        assert_eq!(line(serde_json::json!({"_TRANSPORT": "kernel", "SYSLOG_IDENTIFIER": "kernel"})), "kernel");
+        assert_eq!(line(serde_json::json!({"_TRANSPORT": "kernel"})), "kernel");
+        // `logger -t kernel "…"`, or a program that calls itself that: anybody may write such a line.
+        assert_eq!(line(serde_json::json!({"_TRANSPORT": "syslog", "SYSLOG_IDENTIFIER": "kernel", "_COMM": "logger"})), "logger");
+        assert_eq!(line(serde_json::json!({"_TRANSPORT": "journal", "SYSLOG_IDENTIFIER": "kernel", "_COMM": "kernel"})), "unknown");
+        assert_eq!(line(serde_json::json!({"SYSLOG_IDENTIFIER": "kernel"})), "unknown");
+        assert_eq!(line(serde_json::json!({"_TRANSPORT": "stdout", "_COMM": "kernel"})), "unknown");
+        // What the service manager writes at the very start comes in the same way and keeps its name.
+        assert_eq!(line(serde_json::json!({"_TRANSPORT": "kernel", "SYSLOG_IDENTIFIER": "systemd"})), "systemd");
+    }
+
+    /// Answers every query with the next 5,000 lines of a firewall that never stops.
+    struct Endless(std::sync::atomic::AtomicUsize);
+    impl Runner for Endless {
+        fn run(&self, _: &[String]) -> std::io::Result<crate::runner::Output> {
+            let page = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::runner::Output { status: 0, stdout: (page * 5000..(page + 1) * 5000).map(blocked).collect::<String>().into_bytes(), stderr: Vec::new() })
+        }
+        fn stream(&self, _: &[String]) -> std::io::Result<crate::runner::StreamHandle> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_read_has_an_end_however_long_the_log_is() {
+        let r = Endless(Default::default());
+        let c = check_read(&r, Range::ThisBoot, &[]);
+        assert!(c.capped && c.since_us.is_some());
+        assert!((5000..=READ_LIMIT).contains(&c.lines), "{}", c.lines);
+        assert!(r.0.load(std::sync::atomic::Ordering::SeqCst) <= READ_LIMIT / SUMMARY_LIMIT);
+    }
+
+    #[test]
+    fn the_damaged_files_are_all_named_however_often_the_line_came() {
+        // 600 lines about one file, then 20 about others: the others are older and must still be named.
+        let line = |i: usize, inode: usize| json(&format!("b{i}"), 10_000 - i as i64, "kernel", &format!("BTRFS warning (device dm-0): checksum error at logical 1 on dev /dev/mapper/example, physical 2 root 256 inode {inode} offset 0 length 4096 links 1 (path: file{inode}.bin)"));
+        let all: String = (0..600).map(|i| line(i, 1)).chain((600..620).map(|i| line(i, i))).collect();
+        let c = check_read(&FakeRunner::new().reply(&["journalctl"], 0, all.as_bytes(), b""), Range::ThisBoot, &[]);
+        assert_eq!(c.groups.iter().map(|g| (g.count, g.files.len())).collect::<Vec<_>>(), vec![(620, 21)]);
+    }
+
+    #[test]
+    fn only_the_kernels_own_packet_lines_are_the_firewalls() {
+        for m in ["[UFW BLOCK] IN=eth0 OUT= MAC= SRC=192.0.2.7 DST=192.0.2.1", "filter_IN_public_REJECT: IN=wlan0 OUT= MAC=", "IN= OUT=eth0 SRC=192.0.2.1 DST=192.0.2.7", "my own words IN=br0 OUT=eth0 PHYSIN=x SRC="] {
+            assert!(packet_line("kernel", m), "{m}");
+            assert!(!packet_line("example-app", m), "{m}");
+        }
+        for m in ["usb 1-2: IN=1", "BTRFS error (device dm-0): IN=x", "example: OUT= IN=", "example:BEGIN=eth0 OUT="] {
+            assert!(!packet_line("kernel", m), "{m}");
+        }
     }
 
     #[test]
@@ -1116,6 +1730,17 @@ mod tests {
         assert_eq!(normalize_for("example-app", line), "WARNING: config.c:<n> at load+<hex>/<hex>");
         assert_eq!(normalize_for("example-app", line), normalize(line));
         assert_eq!(group(&[entry("example-app", line, 1)], &[])[0].key, format!("example-app\u{1f}{}", normalize(line)));
+    }
+
+    #[test]
+    fn an_error_the_processor_could_not_repair_is_a_message_of_its_own() {
+        let norm = |status: &str| normalize_for("kernel", &format!("mce: [Hardware Error]: CPU 3: Machine Check: 0 Bank 5: {status}"));
+        assert_eq!(norm("bea0000000000108"), "mce: [Hardware Error]: CPU <n>: Machine Check: <n> Bank <n>: <uncorrected>");
+        // Repaired errors, and any other line, keep the key they always had.
+        for quiet in ["9c2040000000011b", "8000000000000000", "no status"] {
+            assert_eq!(norm(quiet), normalize(&format!("mce: [Hardware Error]: CPU 3: Machine Check: 0 Bank 5: {quiet}")), "{quiet}");
+        }
+        assert_eq!(normalize_for("example-app", "mce: [Hardware Error]: CPU 3: Machine Check: 0 Bank 5: bea0000000000108"), "mce: [Hardware Error]: CPU <n>: Machine Check: <n> Bank <n>: <hex>");
     }
 
     #[test]
@@ -1220,7 +1845,7 @@ mod tests {
         let c = journal_argv(Range::Today, MinLevel::Everything, None, None, 9999, None);
         assert_eq!(c, s(&["journalctl", "--since", "today", "-o", "json", "--no-pager", "-n", "5000", "-r"]));
         let d = journal_argv(Range::PreviousBoot, MinLevel::Errors, Some("kernel"), None, 202, Some("s=abc;i=1"));
-        assert_eq!(d, s(&["journalctl", "-b", "-1", "-p", "3", "-k", "--cursor", "s=abc;i=1", "-o", "json", "--no-pager", "-n", "202", "-r"]));
+        assert_eq!(d, s(&["journalctl", "-b", "-1", "-p", "3", "_TRANSPORT=kernel", "--cursor", "s=abc;i=1", "-o", "json", "--no-pager", "-n", "202", "-r"]));
         let e = journal_argv(Range::ThisBoot, MinLevel::Everything, Some("sshd"), None, 10, None);
         assert_eq!(e[1..5], s(&["-b", "0", "-t", "sshd"])[..]);
     }
@@ -1364,6 +1989,14 @@ mod tests {
         // Everything is asked of that session only.
         assert!(r.calls().iter().all(|c| c[..3] == ["journalctl", "-b", "-1"]), "{:?}", r.calls());
         assert!(r.calls()[1].contains(&"UNIT=example-sync.service".to_string()) && r.calls()[1].contains(&"USER_UNIT=example-portal.service".to_string()));
+    }
+
+    #[test]
+    fn a_service_that_hit_a_limit_did_not_stop_with_an_error() {
+        for (result, how) in [("start-limit-hit", "limit"), ("unit-start-limit-hit", "limit"), ("trigger-limit-hit", "limit"), ("oom-kill", "memory"), ("watchdog", "hung"), ("resources", "resources"), ("timeout", "slow"), ("exit-code", "error"), ("signal", "error"), ("core-dump", "error"), ("a new word", "error")] {
+            let r = past_runner(&event(1_000_000, FAILED_RESULT, &[("UNIT", "example-sync.service"), ("_PID", "1"), ("UNIT_RESULT", result), ("MESSAGE", "x")]));
+            assert_eq!(past_session(&r, 1234, PAST_LIMIT).unwrap().failed[0].past.unwrap().how, how, "{result}");
+        }
     }
 
     #[test]
@@ -1580,6 +2213,44 @@ mod tests {
         assert_eq!(c.after.len(), 20);
         assert_eq!(c.after[0].cursor, "a1");
         assert!(context(&r, "--vacuum").is_err());
+    }
+
+    /// Asks the real program with every kind of query there is, for three lines each: it refuses none, and it does refuse
+    /// what the made-up ones in these tests refuse. Run with `cargo test -- --ignored real_journal`.
+    #[test]
+    #[ignore]
+    fn the_real_journalctl_takes_every_query_real_journal() {
+        let ask = |argv: &[String]| {
+            let few: Vec<String> = argv.iter().enumerate().map(|(i, a)| if i > 0 && argv[i - 1] == "-n" { "3".into() } else { a.clone() }).collect();
+            let o = crate::runner::RealRunner.run_c_locale(&few).unwrap();
+            (o.status, parse_journal(&o.stdout, MAX_MESSAGE), String::from_utf8_lossy(&o.stderr).into_owned())
+        };
+        let newest = ask(&journal_argv(Range::ThisBoot, MinLevel::Everything, None, None, 3, None)).1.remove(0).cursor;
+        let mut all = vec![context_argv(&newest).0, context_argv(&newest).1];
+        for range in [Range::ThisBoot, Range::LastHour, Range::Today, Range::PreviousBoot] {
+            all.push(check_argv(range));
+            all.push(from_cursor(&check_argv(range), &newest));
+            all.extend(serious_argvs(&check_argv(range), &newest));
+            for min in [MinLevel::Errors, MinLevel::Warnings, MinLevel::Everything] {
+                all.extend(serious_argvs(&journal_argv(range, min, None, None, SUMMARY_LIMIT, None), &newest));
+                for source in [None, Some("kernel"), Some("systemd")] {
+                    for search in [None, Some("a")] {
+                        all.extend([None, Some(newest.as_str())].map(|from| journal_argv(range, min, source, search, PAGE, from)));
+                    }
+                }
+            }
+        }
+        for argv in &all {
+            let (status, _, said) = ask(argv);
+            // Without a match it can end with 1, but then it has nothing to say.
+            assert!(!crate::runner::journalctl_refuses(argv) && (status == 0 || said.trim().is_empty()), "{argv:?}: {said}");
+        }
+        for place in ["--cursor", "--after-cursor"] {
+            let both = s(&["journalctl", "--since", "today", place, &newest, "-n", "3"]);
+            assert!(crate::runner::journalctl_refuses(&both) && ask(&both).0 == 1);
+        }
+        // `-k` alone means this start-up; the match does not.
+        assert!(all.iter().all(|a| !a.contains(&"-k".to_string())));
     }
 
     /// Needs a readable journal; run with `cargo test -- --ignored real_journal`.

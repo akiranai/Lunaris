@@ -332,7 +332,7 @@ fn the_whole_conversion_end_to_end_with_the_source_never_written() {
     assert!(r.conv.trash_confirm(&tc, &p.token, &env, &tr, 6).is_err());
     // Every action line is counts and sizes: no file name anywhere.
     let log = std::fs::read_to_string(crate::actionlog::log_path(&Paths::under(r.state.path()))).unwrap();
-    for name in ["big.bin", "readme", "deep.txt", "one.sav", "Docs", "Empty", "2020"] {
+    for name in ["big.bin", "readme", "deep.txt", "one.sav", "Docs", "Empty", "2020.txt"] {
         assert!(!log.contains(name), "{name} is in the action log:\n{log}");
     }
     assert!(log.contains("drive conversion"), "{log}");

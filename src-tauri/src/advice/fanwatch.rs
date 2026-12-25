@@ -14,7 +14,9 @@
 //! said soon of one that was turning at the very heat there is now, the processor's and the graphics
 //! card's both (which of the two a board's fan listens to is not known), and of any other one after a
 //! quarter of an hour in the warmth. A heat that a fan stood still in and came back from by itself,
-//! twice since Lunaris started, is one it rests at: that is not said again.
+//! twice since Lunaris started, is one it rests at: that is not said again, unless it stopped in the warmth and stands
+//! still for a quarter of an hour and far longer than it ever did (a worn fan sticks for some minutes, some times over,
+//! before it dies; a quiet mode lets a fan stop once things have cooled).
 
 use crate::sample::fanheat::{is_graphics, is_processor, pair, temps_of};
 use crate::sample::Sample;
@@ -40,6 +42,8 @@ const HIGH_FOR_S: i64 = 180;
 /// time out of the warmth takes a share of itself back, so an idle evening ends it.
 pub const WARM_FOR_S: i64 = 900;
 const WARM_BACK: i64 = 3;
+/// A fan that stands still in the warmth this many times longer than it ever did before it came back is not resting.
+const TOO_LONG: i64 = 3;
 /// Once said, it stays until it has been out of the warmth for this long.
 const WARM_ENDS_S: i64 = 300;
 /// Heat is averaged over this long before it says what a fan does at it (a processor's temperature jumps about).
@@ -178,6 +182,11 @@ struct FanState {
     rested_once: Heat,
     rested_twice: Heat,
     starts_at: Heat,
+    /// Whether this rest began in the warmth, the time in the warmth since, and the most in one that it came back from
+    /// (counted like `warm`).
+    stopped_warm: bool,
+    rest_warm: i64,
+    longest_rest: i64,
     stopped_since: Option<i64>,
     rested_since: Option<i64>,
     /// Every reading since then was above `HOT_C`, and whether that was so for a minute since it stopped. Averages
@@ -223,6 +232,13 @@ impl FanState {
         add(rest.cpu, &mut self.rested_once.cpu, &mut self.rested_twice.cpu);
         add(rest.gpu, &mut self.rested_once.gpu, &mut self.rested_twice.gpu);
         self.warm = 0;
+        self.longest_rest = self.longest_rest.max(std::mem::take(&mut self.rest_warm));
+    }
+
+    /// Counts how long this rest has been in the warmth: true once that is far too long for one.
+    fn rests_too_long(&mut self, warm: bool, step: i64) -> bool {
+        self.rest_warm = (self.rest_warm + if warm { step * WARM_BACK } else { -step }).max(0);
+        self.stopped_warm && self.rest_warm >= (WARM_FOR_S * WARM_BACK).max(self.longest_rest * TOO_LONG)
     }
 
     /// Counts the seconds it stands still in the warmth.
@@ -295,6 +311,15 @@ impl FanWatch {
         FanWatch { limits: Limits::of(crit), ..Default::default() }
     }
 
+    /// The heat the processor is built for: it holds itself there, so one that is built for less than the top level (89 °C
+    /// for some) would never get to it.
+    pub fn built_for(mut self, max: Option<f32>) -> FanWatch {
+        if let Some(m) = max {
+            self.limits.top = self.limits.top.min(m - 2.0).max(self.limits.high);
+        }
+        self
+    }
+
     /// Folds one reading in. Cheap: a few fans, a few hundred kept averages, no allocation beyond new names.
     pub fn update(&self, s: &Sample) {
         let t = s.t_ms.div_euclid(1000);
@@ -323,7 +348,7 @@ impl FanWatch {
             if broke(st.read_s, t) {
                 st.all_well();
                 (st.turning_since, st.still_since, st.odd, st.before_stop, st.loud_since) = (None, None, None, None, None);
-                (st.rest, st.warm) = (Heat::default(), 0);
+                (st.rest, st.warm, st.rest_warm) = (Heat::default(), 0, 0);
             }
             let step = (t - st.read_s).clamp(0, MAX_STEP_S);
             st.read_s = t;
@@ -388,8 +413,18 @@ impl FanWatch {
             }
             st.warmed |= st.warm_since.is_some_and(|s| t - s >= STOPPED_FOR_S);
             // Where it has rested before and come back, it may be resting again.
-            let news = Heat { cpu: if card { 0.0 } else { mean.cpu }, gpu: mean.gpu }.is_new(st.rested_twice);
-            st.count_warm(news, if was_turning.is_some() { stood } else { step });
+            let heat = Heat { cpu: if card { 0.0 } else { mean.cpu }, gpu: mean.gpu };
+            let step = if was_turning.is_some() { stood } else { step };
+            if was_turning.is_some() {
+                st.stopped_warm = heat.hottest() > HOT_C;
+            }
+            let too_long = st.rests_too_long(heat.hottest() > HOT_C, step);
+            let news = heat.is_new(if too_long { Heat::default() } else { st.rested_twice });
+            st.count_warm(news, step);
+            if too_long && news {
+                // The quarter of an hour is over already.
+                st.count_warm(true, WARM_FOR_S);
+            }
             if !hot {
                 st.before_stop = None;
             }
@@ -577,7 +612,7 @@ mod tests {
     /// The same with a graphics card.
     fn with_card(t_s: i64, cpu_c: f32, gpu_c: f32, fans: Vec<Fan>) -> Sample {
         let mut s = sample(t_s, cpu_c, fans);
-        s.gpus.push(crate::sample::gpu::Gpu { name: "Example Card".into(), kind: crate::sample::gpu::GpuKind::Discrete, load_pct: None, temp_c: Some(gpu_c), watts: None, clock_mhz: None, vram_used_mb: None, vram_total_mb: None, volts: None, power_limit_w: None });
+        s.gpus.push(crate::sample::gpu::Gpu { name: "Example Card".into(), kind: crate::sample::gpu::GpuKind::Discrete, load_pct: None, temp_c: Some(gpu_c), watts: None, clock_mhz: None, vram_used_mb: None, vram_total_mb: None, volts: None, power_limit_w: None, asleep: false, missing: None });
         s
     }
 
@@ -718,7 +753,8 @@ mod tests {
             play(&w, t, 3600, |_| 78.0, |_| vec![fan("Fan 2", 0), fan("Fan 3", 900)]).iter().find(|(_, f)| !f.stopped.is_empty()).map(|(at, _)| at - t)
         };
         assert_eq!((after(0, 600), after(1, 600)), (Some(180), Some(180)));
-        assert_eq!(after(2, 600), None);
+        // An hour is no rest for a fan that never took more than five minutes.
+        assert!(after(2, 600).is_some_and(|s| (WARM_FOR_S..WARM_FOR_S + 60).contains(&s)), "{:?}", after(2, 600));
         // A loose plug that lets it turn for some seconds is no quiet mode, however often.
         assert!(after(5, 20).is_some_and(|s| s <= WARM_FOR_S));
         // Known to rest at 78 is not known to rest at 84.
@@ -729,6 +765,27 @@ mod tests {
         }
         let seen = play(&w, 2700, 1200, |_| 84.0, |_| vec![fan("Fan 2", 0), fan("Fan 3", 900)]);
         assert!(seen.iter().any(|(_, f)| !f.stopped.is_empty()));
+    }
+
+    #[test]
+    fn a_worn_fan_that_sticks_some_times_and_then_dies_is_told_and_a_long_rest_that_was_seen_is_not() {
+        let after = |stuck: i64, times: i64, secs: i64| {
+            let w = FanWatch::default();
+            run(&w, 0, 600, 78.0, |_| vec![fan("Fan 2", 1400), fan("Fan 3", 900)]);
+            let mut t = 605;
+            for _ in 0..times {
+                run(&w, t, stuck - 5, 78.0, |_| vec![fan("Fan 2", 0), fan("Fan 3", 900)]);
+                run(&w, t + stuck, 595, 78.0, |_| vec![fan("Fan 2", 1400), fan("Fan 3", 900)]);
+                t += stuck + 600;
+            }
+            play(&w, t, secs, |_| 78.0, |_| vec![fan("Fan 2", 0), fan("Fan 3", 900)]).iter().find(|(_, f)| !f.stopped.is_empty()).map(|(at, _)| at - t)
+        };
+        for times in [2, 4, 9] {
+            assert!(after(120, times, 3600).is_some_and(|s| s <= WARM_FOR_S + 60), "{times}: {:?}", after(120, times, 3600));
+        }
+        // Twenty minutes at a time by design: an hour is the end of it.
+        assert_eq!(after(1200, 3, 3000), None);
+        assert!(after(1200, 3, 4200).is_some());
     }
 
     #[test]

@@ -5,6 +5,7 @@ pub mod fscount;
 pub mod selftest;
 pub mod udisks;
 pub mod verdict;
+pub mod wearlog;
 
 use serde::Serialize;
 pub use verdict::Verdict;
@@ -106,7 +107,7 @@ impl Read {
 
 /// What the owner is shown: a drive without a health reading only when a file system on it counted something.
 pub fn shown(mut v: Vec<DriveHealth>) -> Vec<DriveHealth> {
-    v.retain(|d| !d.plain || d.files.iter().any(|f| f.total() > 0));
+    v.retain(|d| !d.plain || d.files.iter().any(|f| f.hurt()));
     v
 }
 
@@ -130,6 +131,9 @@ pub fn next_check(read: &Read, was_retry: bool) -> (Duration, bool) {
 /// Gives what is remembered of the file systems' counters.
 pub type Remember = Arc<dyn Fn() -> BTreeMap<String, fscount::Remembered> + Send + Sync>;
 
+/// Gives what the checks of the files said, by file system.
+pub type Checked = Arc<dyn Fn() -> BTreeMap<String, crate::scrub::Brief> + Send + Sync>;
+
 /// Every drive, or (`Err`: the service is absent) only the plain ones.
 type Outcome = Result<Vec<DriveHealth>, Vec<DriveHealth>>;
 
@@ -151,6 +155,7 @@ struct Slot {
 /// kept, with its age, when a later try fails to finish.
 pub struct Reader {
     counts: Option<(fscount::Places, Remember)>,
+    checks: Option<Checked>,
     runner: Arc<dyn Runner>,
     salt: String,
     limit: Duration,
@@ -178,7 +183,7 @@ impl Drop for Finish {
 
 impl Reader {
     pub fn new(runner: Arc<dyn Runner>, limit: Duration, salt: String) -> Reader {
-        Reader { counts: None, runner, salt, limit, slot: Arc::new((Mutex::new(Slot { running: false, gen: 0, done: None, good: None }), Condvar::new())) }
+        Reader { counts: None, checks: None, runner, salt, limit, slot: Arc::new((Mutex::new(Slot { running: false, gen: 0, done: None, good: None }), Condvar::new())) }
     }
 
     /// The same reader, which also reads the counters of the file systems on the drives.
@@ -187,10 +192,20 @@ impl Reader {
         self
     }
 
+    /// The same reader, whose counters also know what the checks of the files said.
+    pub fn with_checks(mut self, checks: Checked) -> Reader {
+        self.checks = Some(checks);
+        self
+    }
+
     /// Weighs the counters with what is remembered now, so "I checked this drive" shows at once. Never called with the
     /// slot locked: what is remembered has a lock of its own.
     fn settled(&self, mut v: Vec<DriveHealth>) -> Vec<DriveHealth> {
         if let Some((_, remembered)) = &self.counts {
+            if let Some(checks) = &self.checks {
+                let said = checks();
+                v.iter_mut().flat_map(|d| &mut d.files).for_each(|f| f.check = f.volume.as_ref().and_then(|k| said.get(k)).cloned());
+            }
             fscount::settle(&mut v, &remembered());
             sort_drives(&mut v);
         }

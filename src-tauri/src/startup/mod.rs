@@ -6,6 +6,7 @@ pub mod autostart;
 pub mod boottime;
 pub mod found;
 pub mod hypr;
+mod install;
 pub mod switch;
 pub mod units;
 
@@ -74,9 +75,11 @@ pub fn info(paths: &Paths, runner: &dyn Runner, system_autostart: &Path, memory:
         runner.run_c_locale(&argv).ok().filter(|o| o.status == 0).and_then(|o| boottime::parse_analyze(&String::from_utf8_lossy(&o.stdout)))
     };
     let honoured = units::autostart_honoured(runner);
-    let services = units::user_units(&paths.home, runner, &memory.instances());
-    // A remembered copy that is on again (switched on outside Lunaris) is no longer "remembered as off".
-    switch::forget_enabled(&switch::Env { paths, system_autostart, runner, memory }, &services);
+    let env = switch::Env { paths, system_autostart, runner, memory };
+    switch::remember_from_log(&env);
+    let services = units::user_units(paths, runner, &memory.instances());
+    // A remembered service that is on again (switched on outside Lunaris) is no longer "remembered as off".
+    switch::forget_enabled(&env, &services);
     StartupInfo {
         boot,
         desktop: desktop_group(paths),

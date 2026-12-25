@@ -1,7 +1,8 @@
-//! Wireless battery history (version 5, 6.3). For every accessory that reports a percentage (a mouse, a
-//! headset, a phone; from any of the sources in `devbat`), a compact charge log: a point when the level changed by 2 points or more, or every 30 minutes,
+//! Battery history (version 5, 6.3). For every accessory that reports a percentage (a mouse, a
+//! headset, a phone; from any of the sources in `devbat`) and for a laptop's own battery, a compact charge log: a point when the level changed by 2 points or more, or every 30 minutes,
 //! kept 90 days. From the log, pure functions find the charges (a rise of 20 points or more), the typical days
-//! per charge, and when the level will reach 10 per cent at the pace of the last days. Advice uses the
+//! per charge, and when the level will reach 10 per cent at the pace of the last days (not for the laptop's own:
+//! that one is counted in hours, see `sample::ownbattery`, and warned about by `lowbattery`). Advice uses the
 //! projection once an evening (see `evening`); nothing here notifies or sounds.
 //!
 //! The sampler's tick only compares numbers in memory (`feed`); the file is written on a worker every ten
@@ -10,6 +11,7 @@
 //! log until its points age out, but is never projected.
 
 use crate::sample::battery::{Battery, Kind};
+use crate::sample::ownbattery::Own;
 use crate::sample::Sample;
 use crate::worker::{self, Flight};
 use serde::{Deserialize, Serialize};
@@ -29,6 +31,7 @@ pub const CHARGE_RISE: u8 = 20;
 pub const LOW_PCT: u8 = 10;
 const MAX_POINTS: usize = 6000;
 const MAX_DEVICES: usize = 16;
+const MAX_OWN: usize = 4;
 /// Above what the largest log can be (about 2.3 MB): a longer file is not read, and its history would be lost.
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// A device not seen for this long counts as gone: kept, not projected.
@@ -81,6 +84,9 @@ pub struct Device {
 #[serde(default)]
 pub struct Data {
     pub devices: Vec<Device>,
+    /// The laptop's own batteries, apart from the wireless devices: no evening card or projection can come from them,
+    /// and an older version, which does not know this list, does not take them for a device.
+    pub computer: Vec<Device>,
     /// Random, made once for this install: a device is known by a hash of its system name and this, so no
     /// hardware address (a Bluetooth device's name holds one) is ever written to a file, sent to the window or
     /// put in an Advice link.
@@ -166,56 +172,69 @@ impl Data {
         self.observe(now_s, &key, label, pct, charging)
     }
 
+    /// The same for one of the laptop's own batteries.
+    pub fn observe_own(&mut self, now_s: i64, name: &str, label: &str, pct: u8, charging: bool) -> bool {
+        self.ensure_salt();
+        let key = self.id_for(name);
+        note(&mut self.computer, now_s, &key, label, pct, charging)
+    }
+
     /// Keeps what is sane and recent: points of the last 90 days, in order; at most `MAX_POINTS` a device and
     /// `MAX_DEVICES` devices (the most recently seen).
     pub fn tidy(&mut self, now_s: i64) {
-        for d in &mut self.devices {
-            d.key = clean_key(&d.key);
-            d.label = clean_label(&d.label);
-            d.points.retain(|p| p.0 >= now_s - KEEP_S && p.1 <= 100);
-            d.points.sort_by_key(|p| p.0);
-            d.points.dedup_by_key(|p| p.0);
-            let extra = d.points.len().saturating_sub(MAX_POINTS);
-            d.points.drain(..extra);
+        for (list, most) in [(&mut self.devices, MAX_DEVICES), (&mut self.computer, MAX_OWN)] {
+            for d in list.iter_mut() {
+                d.key = clean_key(&d.key);
+                d.label = clean_label(&d.label);
+                d.points.retain(|p| p.0 >= now_s - KEEP_S && p.1 <= 100);
+                d.points.sort_by_key(|p| p.0);
+                d.points.dedup_by_key(|p| p.0);
+                let extra = d.points.len().saturating_sub(MAX_POINTS);
+                d.points.drain(..extra);
+            }
+            list.retain(|d| !d.key.is_empty() && !d.points.is_empty());
+            list.sort_by_key(|d| std::cmp::Reverse(d.last_seen.max(d.points.last().map_or(0, |p| p.0))));
+            list.truncate(most);
+            list.sort_by(|a, b| a.key.cmp(&b.key));
         }
-        self.devices.retain(|d| !d.key.is_empty() && !d.points.is_empty());
-        self.devices.sort_by_key(|d| std::cmp::Reverse(d.last_seen.max(d.points.last().map_or(0, |p| p.0))));
-        self.devices.truncate(MAX_DEVICES);
-        self.devices.sort_by(|a, b| a.key.cmp(&b.key));
     }
 
     /// One reading of one device. Returns true when it was written down (a new point).
     pub fn observe(&mut self, now_s: i64, key: &str, label: &str, pct: u8, charging: bool) -> bool {
-        let key = clean_key(key);
-        if key.is_empty() || pct > 100 {
-            return false;
-        }
-        let at = match self.devices.iter().position(|d| d.key == key) {
-            Some(i) => i,
-            None => {
-                self.devices.push(Device { key: key.clone(), ..Default::default() });
-                self.devices.len() - 1
-            }
-        };
-        let d = &mut self.devices[at];
-        d.last_seen = now_s;
-        let label = clean_label(label);
-        if !label.is_empty() && d.label != label {
-            d.label = label;
-        }
-        let write = match d.points.last() {
-            None => true,
-            // A clock that went back is not trusted: nothing is written until it catches up.
-            Some(l) if now_s <= l.0 => false,
-            Some(l) => l.1.abs_diff(pct) >= STEP_PCT || now_s - l.0 >= EVERY_S,
-        };
-        if write {
-            d.points.push(Pt(now_s, pct, charging));
-            let extra = d.points.len().saturating_sub(MAX_POINTS);
-            d.points.drain(..extra);
-        }
-        write
+        note(&mut self.devices, now_s, key, label, pct, charging)
     }
+}
+
+fn note(devices: &mut Vec<Device>, now_s: i64, key: &str, label: &str, pct: u8, charging: bool) -> bool {
+    let key = clean_key(key);
+    if key.is_empty() || pct > 100 {
+        return false;
+    }
+    let at = match devices.iter().position(|d| d.key == key) {
+        Some(i) => i,
+        None => {
+            devices.push(Device { key: key.clone(), ..Default::default() });
+            devices.len() - 1
+        }
+    };
+    let d = &mut devices[at];
+    d.last_seen = now_s;
+    let label = clean_label(label);
+    if !label.is_empty() && d.label != label {
+        d.label = label;
+    }
+    let write = match d.points.last() {
+        None => true,
+        // A clock that went back is not trusted: nothing is written until it catches up.
+        Some(l) if now_s <= l.0 => false,
+        Some(l) => l.1.abs_diff(pct) >= STEP_PCT || now_s - l.0 >= EVERY_S,
+    };
+    if write {
+        d.points.push(Pt(now_s, pct, charging));
+        let extra = d.points.len().saturating_sub(MAX_POINTS);
+        d.points.drain(..extra);
+    }
+    write
 }
 
 // ---- charges and spans (pure) ----
@@ -461,16 +480,19 @@ pub struct DeviceRow {
     pub level_word: Option<String>,
     pub kind: Kind,
     pub charging: bool,
+    /// The system's word for what it does now; "" for one that only has a log left.
+    pub status: String,
     pub last_seen: i64,
-    /// There is a log to draw. Not for a device with only a word, the computer itself or its emergency supply.
+    /// There is a log to draw. Not for a device with only a word, or for an emergency supply.
     pub chart: bool,
+    /// What else is known of the laptop's own battery, while it is there.
+    pub own: Option<Own>,
 }
 
 pub fn rows(data: &Data, now_s: i64) -> Vec<DeviceRow> {
-    data.devices
-        .iter()
-        .map(|d| DeviceRow { key: d.key.clone(), label: if d.label.is_empty() { "Wireless device".into() } else { d.label.clone() }, present: now_s - d.last_seen <= GONE_AFTER_S, level: d.points.last().map(|p| p.1), level_word: None, kind: Kind::Other, charging: d.points.last().is_some_and(|p| p.2), last_seen: d.last_seen, chart: true })
-        .collect()
+    let row = |d: &Device, kind, name: &str| DeviceRow { key: d.key.clone(), label: if d.label.is_empty() { name.into() } else { d.label.clone() }, present: now_s - d.last_seen <= GONE_AFTER_S, level: d.points.last().map(|p| p.1), level_word: None, kind, charging: d.points.last().is_some_and(|p| p.2), status: String::new(), last_seen: d.last_seen, chart: true, own: None };
+    let own = data.computer.iter().map(|d| row(d, Kind::Computer, "Laptop battery"));
+    own.chain(data.devices.iter().map(|d| row(d, Kind::Other, "Wireless device"))).collect()
 }
 
 /// Every battery there is now, in the order of `current`, then the devices that only have a log left.
@@ -482,7 +504,7 @@ pub fn rows_now(data: &Data, current: &[Battery], now_s: i64) -> Vec<DeviceRow> 
             let key = data.id_for(&b.name);
             let log = logged.iter().position(|r| r.key == key).map(|i| logged.remove(i));
             let last = if b.level_word.is_none() { log.as_ref().and_then(|r| r.level) } else { None };
-            DeviceRow { key, label: b.label.clone(), present: true, level: b.percent.or(last), level_word: b.level_word.clone(), kind: b.kind, charging: b.status == "Charging", last_seen: now_s, chart: log.is_some() }
+            DeviceRow { key, label: b.label.clone(), present: true, level: b.percent.or(last), level_word: b.level_word.clone(), kind: b.kind, charging: b.status == "Charging", status: b.status.clone(), last_seen: now_s, chart: log.is_some(), own: b.own.clone() }
         })
         .collect();
     // What is left was not read this time, however recently it was.
@@ -513,8 +535,9 @@ fn thin(points: Vec<Pt>, max: usize) -> Vec<Pt> {
 }
 
 pub fn history(data: &Data, key: &str, now_s: i64) -> Option<History> {
-    let d = data.devices.iter().find(|d| d.key == key)?;
-    let row = rows(&Data { devices: vec![d.clone()], ..Default::default() }, now_s).remove(0);
+    let (own, wireless) = (data.computer.iter().find(|d| d.key == key), data.devices.iter().find(|d| d.key == key));
+    let d = own.or(wireless)?;
+    let row = rows(data, now_s).into_iter().find(|r| r.key == key)?;
     let from = now_s - VIEW_DAYS * 86_400;
     let (cs, _) = charges(&d.points);
     let (dpc, spans) = days_per_charge(&d.points);
@@ -523,7 +546,7 @@ pub fn history(data: &Data, key: &str, now_s: i64) -> Option<History> {
         charges: cs.into_iter().filter(|c| c.to_s >= from).collect(),
         days_per_charge: dpc,
         spans,
-        projection: project(&d.points, now_s, row.present),
+        projection: if own.is_some() { None } else { project(&d.points, now_s, row.present) },
         since_s: d.points.first().map_or(0, |p| p.0),
         row,
     })
@@ -566,7 +589,7 @@ impl BatteryLog {
     pub fn open(path: PathBuf, now_s: i64) -> BatteryLog {
         let data = load(&path, now_s);
         // Nothing is written for a log that has never seen a device; an old file is written once (migration).
-        let has_devices = !data.devices.is_empty();
+        let has_devices = !data.devices.is_empty() || !data.computer.is_empty();
         BatteryLog { path, data: Mutex::new(data), dirty: AtomicBool::new(has_devices), pace: Mutex::new(None), flight: Arc::new(AtomicBool::new(false)) }
     }
 
@@ -574,15 +597,16 @@ impl BatteryLog {
         self.data.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Every sampler reading: compares the accessories' levels with the last point of each (memory only).
+    /// Every sampler reading: compares the accessories' and the laptop's levels with the last point of each (memory only).
     pub fn feed(&self, s: &Sample) {
         let now_s = s.t_ms.div_euclid(1000);
         let mut changed = false;
         {
             let mut g = self.lock();
-            for b in s.batteries.iter().filter(|b| b.is_peripheral) {
+            for b in s.batteries.iter().filter(|b| b.is_peripheral || b.own.is_some()) {
                 let Some(pct) = b.percent else { continue };
-                changed |= g.observe_named(now_s, &b.name, &b.label, pct, b.status.eq_ignore_ascii_case("charging"));
+                let charging = b.status.eq_ignore_ascii_case("charging");
+                changed |= if b.is_peripheral { g.observe_named(now_s, &b.name, &b.label, pct, charging) } else { g.observe_own(now_s, &b.name, &b.label, pct, charging) };
             }
         }
         if changed {

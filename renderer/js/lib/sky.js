@@ -1039,8 +1039,8 @@ export function startSky(canvas, { visibility, reduced, onReduce, area = documen
     get stats() { return { ...stats }; },
     /** The list the logo shows (worth a look / alerts). */
     setWorth(items) { worth = worthLevel(items); setMood(); },
-    /** A live sample: the processor's and graphics card's temperatures. */
-    setSample(x) { heat = settleHeat(heat, heatLevel(x), Date.now()); setMood(); },
+    /** A live sample: the processor's and graphics card's temperatures, and the heat alerts that hold. */
+    setSample(x, rows) { heat = settleHeat(heat, heatLevel(x, rows), Date.now()); setMood(); },
     /** The sky style chosen in Settings ('aurora', 'stars', 'nebula', 'still'); applied at once. */
     setStyle(id) {
       const next = skyStyle(id);

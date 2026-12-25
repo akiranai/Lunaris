@@ -136,10 +136,10 @@ export function tempTone(c) {
   return c >= 70 ? 'hot' : c >= 55 ? 'warm' : 'cool';
 }
 
-/** The processor's and graphics card's chip: Cool under 55 °C, Warm (gold) from 55 to 79, Hot from 80. */
-export function tempChip(c) {
+/** The processor's and graphics card's chip: Cool under 55 °C, then Warm (gold), and Hot while its alert holds (`isHot`). */
+export function tempChip(c, hot = false) {
   if (!Number.isFinite(c)) return null;
-  if (c >= 80) return { text: 'Hot', tone: 'alarm' };
+  if (hot) return { text: 'Hot', tone: 'alarm' };
   return c >= 55 ? { text: 'Warm', tone: 'warm' } : { text: 'Cool', tone: 'cool' };
 }
 
@@ -287,15 +287,23 @@ export function headline(sample, items) {
 
 export const pillText = (n) => `${n} suggestion${n === 1 ? '' : 's'}`;
 
-const LOCKED_WORDS = { cpu_watts: 'processor power', fans: 'fan speeds', board_volts: 'motherboard voltages' };
+// Each with the verb it takes on its own: "power is", "speeds are".
+const LOCKED_WORDS = { cpu_watts: ['processor power', 'is'], fans: ['fan speeds', 'are'], board_volts: ['motherboard voltages', 'are'] };
 
-/** "Processor power, fan speeds and motherboard voltages are locked": only what is locked; '' for nothing. */
-export function lockedText(ids) {
-  const words = ids.map((id) => LOCKED_WORDS[id]).filter(Boolean);
-  if (!words.length) return '';
+/**
+ * "Processor power, fan speeds and motherboard voltages are locked": only what unlocking may change; '' for nothing.
+ * `someFans`: a fan is shown already (a graphics card's), so it is the other ones that are missing.
+ */
+export function lockedText(locked, someFans = false) {
+  const known = locked.filter((l) => l.can_unlock).map((l) => (l.id === 'fans' && someFans ? ['the other fan speeds', 'are'] : LOCKED_WORDS[l.id])).filter(Boolean);
+  if (!known.length) return '';
+  const words = known.map(([w]) => w);
   const list = words.length === 1 ? words[0] : `${words.slice(0, -1).join(', ')} and ${words.at(-1)}`;
-  return `${list[0].toUpperCase()}${list.slice(1)} ${words.length === 1 ? 'is' : 'are'} locked`;
+  return `${list[0].toUpperCase()}${list.slice(1)} ${words.length === 1 ? known[0][1] : 'are'} locked`;
 }
+
+/** The quiet line for a computer without fan readings that nothing here could unlock; '' otherwise. */
+export const noFansText = (locked) => locked.find((l) => l.id === 'fans' && !l.can_unlock)?.reason ?? '';
 
 /** "8.0 KB/s" → ["8.0", "KB/s"], so the unit can be set smaller. */
 export function splitUnit(text) {

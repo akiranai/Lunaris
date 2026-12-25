@@ -1,11 +1,18 @@
 // The one list of things worth a look. The sidebar's count, the logo, the Overview's button and headline and
-// the Advice page all show this list, read once for all of them, so they can never say different numbers.
+// the Problems page all show this list, read once for all of them, so they can never say different numbers.
+import { restButtons } from './fanview.js';
 
-/** The Advice cards, with a waiting drive conversion (the owner's own unfinished job) as the first. */
+/** What makes a card the same card when its words and numbers change: what it is about and where it leads. */
+export const cardKey = (c) => JSON.stringify([c.kind, c.page, c.page_arg ?? null]);
+
+/** Everything a card's buttons are made from; while this stays, they stay. */
+export const actionsKey = (c) => JSON.stringify([c.button, !!c.help, c.extra?.button ?? null, c.hide_days, !!c.can_hide_for_good, !!c.no_hide, restButtons(c)]);
+
+/** The suggestions, with a waiting drive conversion (the owner's own unfinished job) as the first. */
 export function withConversion(cards, conv) {
   const list = Array.isArray(cards) ? [...cards] : [];
   if (conv) {
-    list.unshift({ kind: 'drive_conversion', text: conv.text, why: 'Your files may be in a holding folder right now. Nothing is changed unless you press a button there.', button: 'Open the conversion', page: 'storage', page_arg: 'convert', hide_days: 1, can_hide_for_good: false, no_hide: true });
+    list.unshift({ kind: 'drive_conversion', text: conv.text, why: 'Your files may be in a holding folder right now. Nothing is changed unless you press a button there.', button: 'Open the conversion', page: 'tools', page_arg: 'convert', hide_days: 1, can_hide_for_good: false, no_hide: true });
   }
   return list;
 }

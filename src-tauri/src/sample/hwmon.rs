@@ -1,6 +1,7 @@
 //! Temperature chips under `/sys/class/hwmon`, found by their `name` file
 //! because the `hwmonN` numbers change between boots and driver reloads.
 
+use super::cards::Touch;
 use super::read_trim;
 use serde::Serialize;
 use std::fs;
@@ -38,6 +39,12 @@ pub fn temp_c(h: &Hwmon, index: u32) -> Option<f32> {
     Some(milli as f32 / 1000.0)
 }
 
+/// A limit the chip names for one of its temperatures ("max", "crit", "emergency"), in degrees Celsius.
+pub fn limit_c(h: &Hwmon, sensor: u32, which: &str) -> Option<f32> {
+    let milli = read_trim(&h.dir.join(format!("temp{sensor}_{which}")))?.parse::<i64>().ok()?;
+    Some(milli as f32 / 1000.0)
+}
+
 /// The processor's chip and temperature: AMD `k10temp`, else Intel `coretemp`; both use temp1.
 fn cpu_chip(root: &Path) -> Option<(Hwmon, f32)> {
     let all = hwmons(root);
@@ -53,8 +60,7 @@ pub fn cpu_temp_c(root: &Path) -> Option<f32> {
 
 /// The heat the processor's own sensor calls critical, if it names one (`coretemp` does, most AMD ones do not).
 pub fn cpu_crit_c(root: &Path) -> Option<f32> {
-    let milli = read_trim(&cpu_chip(root)?.0.dir.join("temp1_crit"))?.parse::<i64>().ok()?;
-    Some(milli as f32 / 1000.0)
+    limit_c(&cpu_chip(root)?.0, 1, "crit")
 }
 
 /// One reading per memory module that has a temperature chip (`spd5118`).
@@ -132,15 +138,37 @@ pub fn fans(root: &Path) -> Vec<Fan> {
     out
 }
 
-/// The same with the ones that read 0: nothing is plugged in there, or the fan stands still.
+/// The same with the ones that read 0: nothing is plugged in there, or the fan stands still. Without the fans of a
+/// graphics card that sleeps or could: reading one would wake it or keep it awake.
 pub fn all_fans(root: &Path) -> Vec<Fan> {
+    let alone = super::cards::left_alone(root);
+    let touch = |card: &str| if alone.iter().any(|a| a == card) { Touch::Asleep } else { Touch::Ask };
+    fans_with(root, &touch, &[]).into_iter().map(|(_, f)| f).collect()
+}
+
+/// A fan, and the address of the graphics card it sits on.
+pub type CardFan = (Option<String>, Fan);
+
+/// Every fan, asking each graphics card only as `touch` says for its address. A card that rests keeps the fans it had
+/// in `last`, one that sleeps has none.
+pub fn fans_with(root: &Path, touch: &dyn Fn(&str) -> Touch, last: &[CardFan]) -> Vec<CardFan> {
     let mut out = Vec::new();
     let chips = hwmons(root);
     for h in &chips {
+        let graphics = GPU_CHIPS.contains(&h.name.as_str());
+        let card = if graphics { super::cards::address_of(&h.dir) } else { None };
+        match card.as_deref().map_or(Touch::Ask, touch) {
+            Touch::Ask => {}
+            Touch::Rest => {
+                out.extend(last.iter().filter(|(c, _)| *c == card).cloned());
+                continue;
+            }
+            Touch::Asleep => continue,
+        }
         for n in indices(h, "fan") {
             let Some(rpm) = read_trim(&h.dir.join(format!("fan{n}_input"))).and_then(|v| v.parse::<u32>().ok()) else { continue };
             if rpm <= MAX_RPM {
-                out.push(Fan { id: format!("{}/fan{n}", chip_id(h, &chips)), label: label(h, "fan", n).unwrap_or_else(|| format!("Fan {n}")), graphics: GPU_CHIPS.contains(&h.name.as_str()), rpm, max_rpm: rpm, follows: None });
+                out.push((card.clone(), Fan { id: format!("{}/fan{n}", chip_id(h, &chips)), label: label(h, "fan", n).unwrap_or_else(|| format!("Fan {n}")), graphics, rpm, max_rpm: rpm, follows: None }));
             }
         }
     }
@@ -325,5 +353,26 @@ mod tests {
         let root = fixture("sysroot-board");
         assert_eq!(all_fans(&root).iter().filter(|f| f.rpm == 0).map(|f| f.id.rsplit('/').next().unwrap().to_string()).collect::<Vec<_>>(), ["fan3", "fan4", "fan1"], "two empty headers and the graphics card's own");
         assert!(fans(&root).iter().all(|f| f.rpm > 0));
+    }
+
+    #[test]
+    fn the_fans_of_a_resting_card_are_the_last_ones_and_a_sleeping_card_is_not_read() {
+        use crate::sample::cards::tests::{laptop, DGPU};
+        let pc = laptop((crate::sample::cards::AMD, 0x7480), "amdgpu", Some(5000));
+        let fan = |chip: &str, rpm: &str| put(pc.root(), &format!("sys/class/hwmon/{chip}/fan1_input"), rpm);
+        put(pc.root(), "sys/class/hwmon/hwmon1/name", "examplehub\n");
+        put(pc.root(), "sys/class/hwmon/hwmon2/name", "amdgpu\n");
+        std::os::unix::fs::symlink(format!("../../../bus/pci/devices/{DGPU}"), pc.root().join("sys/class/hwmon/hwmon2/device")).unwrap();
+        fan("hwmon1", "800\n");
+        fan("hwmon2", "1500\n");
+        let read = |t: Touch, last: &[CardFan]| fans_with(pc.root(), &|_| t, last);
+        let rpms = |f: &[CardFan]| f.iter().map(|(_, f)| f.rpm).collect::<Vec<_>>();
+        let first = read(Touch::Ask, &[]);
+        assert_eq!((rpms(&first), first[1].0.as_deref()), (vec![800, 1500], Some(DGPU)));
+        fan("hwmon1", "900\n");
+        fan("hwmon2", "9999\n"); // would show if it were read
+        assert_eq!(rpms(&read(Touch::Rest, &first)), [900, 1500]);
+        assert_eq!(rpms(&read(Touch::Asleep, &first)), [900]);
+        assert_eq!(fans(pc.root()).iter().map(|f| f.rpm).collect::<Vec<_>>(), [900], "a reader without a count of its own leaves it alone");
     }
 }

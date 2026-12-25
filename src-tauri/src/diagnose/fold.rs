@@ -2,11 +2,13 @@
 //! fault it writes a report of dozens of lines (a memory table, a list of programs, a chain of function calls). Only
 //! the report's first line says what happened; the rest is its body. `tags` walks the entries once, in time order,
 //! and marks each body line as part of the report its first line started, so the body never becomes rows of its own.
-//! Body lines seen without their first line fold into one "pieces of a kernel report" entry.
+//! Body lines seen without their first line fold into one "pieces of a kernel report" entry. The details that come
+//! with some single lines (`FOLLOW`) and the end of a program the service manager had to force to close (`forced_ends`)
+//! go with that line in the same way.
 //!
 //! A line that matches a family of its own always keeps it: folding only ever takes lines no family knows (and the
-//! repeat lines of the same out-of-memory report). A report lasts while its lines keep coming within `BURST_US` of
-//! each other, and at most `MAX_REPORT_LINES` lines.
+//! repeat lines of the same out-of-memory report, and that end). A report lasts while its lines keep coming within
+//! `BURST_US` of each other, and at most `MAX_REPORT_LINES` lines.
 
 use super::catalogue::family_of;
 use super::KernelOrigin;
@@ -18,7 +20,7 @@ use std::sync::OnceLock;
 /// The id of the entry that holds body lines whose report start is not in the log read.
 pub const PIECES: &str = "kernel_pieces";
 pub const PIECES_TITLE: &str = "Pieces of a kernel report";
-pub const PIECES_WHAT: &str = "These lines are parts of a longer report the kernel (the core of the system) writes when something goes wrong, such as the chain of function calls that led there or a table of memory use. The line that starts the report is not among the warnings of this time, so Lunaris cannot say what the report was about.";
+pub const PIECES_WHAT: &str = "These lines are parts of a longer report the kernel (the core of the system) writes when something goes wrong, such as the chain of function calls that led there or a table of memory use. Lunaris could not tell which message they belong to, so it cannot say what the report was about.";
 pub const PIECES_IMPACT: &str = "On their own these lines do not say whether it matters. \"Show in the log\" opens them with the lines around them, where the start of the report may be.";
 /// A report's lines come within this of each other (the kernel writes a report in one go).
 pub const BURST_US: i64 = 2_000_000;
@@ -31,7 +33,8 @@ pub const EXCERPT_CHARS: usize = 90;
 const PIECE_PATTERNS: &[&str] = &[
     r"^Call Trace:$",
     r"^</?(?:TASK|IRQ|NMI|SOFTIRQ)>$",
-    r"^(?:\? )?[\w.<>]+\+<hex>/<hex>(?: \[[\w<>-]+\])?$",
+    // A module's name can be followed by the number of its build.
+    r"^(?:\? )?[\w.<>]+\+<hex>/<hex>(?: \[[\w<>-]+(?: <\w+>)?\])?$",
     r"^(?:RAX|RBX|RCX|RDX|RSI|RDI|RBP|RSP|RIP|R<n>|FS|GS|CS|DS|ES|CR<n>|DR<n>|ORIG_RAX|EFLAGS): ",
     r"^Hardware name: ",
     r"^Tainted: ",
@@ -56,6 +59,8 @@ const PIECE_PATTERNS: &[&str] = &[
     r"^\[ pid \] uid tgid ",
     r"^\[ ?<n>\](?: -?<n>){4,} \S+$",
     r"^Memory cgroup stats for ",
+    r"^Memory cgroup min protection <n>kB",
+    r"^warn_alloc: <n> callbacks suppressed",
     r"^(?:memory|memory\+swap|kmem|swap): usage <n>kB",
     // Fault dumps (x86-64).
     r"^PKRU: ",
@@ -68,11 +73,37 @@ const PIECE_PATTERNS: &[&str] = &[
     r"^task:\S+ state:",
 ];
 
+/// Lines that only give the details of the finding just before them (or, in the firmware's report, just after):
+/// (the families, the shapes). On their own they say nothing, so without that finding they stay "Not sure".
+const FOLLOW: &[(&[&str], &[&str])] = &[
+    (
+        &["hw_error_uncorrected", "hw_error_corrected"],
+        &[
+            r"^mce: \[Hardware Error\]: (?:TSC |RIP|PROCESSOR |Run the above)",
+            r"^(?:\{<n>\})?\[Hardware Error\]: ",
+            r"^\S+ \S+: (?:AER: )?(?:device \[[^\]]+\] error status/mask=|\[ ?<n>\] [A-Z]\w+|TLP Header: |Error of this Agent is reported first)",
+        ],
+    ),
+    (
+        &["gpu_reset", "gpu_lost"],
+        &[r"^amdgpu \S+: (?:amdgpu: )?(?:in process |in page starting at address |Process information: |\S*PROTECTION_FAULT_STATUS:|Faulty UTCL<n> client ID: |(?:MORE_FAULTS|WALKER_ERROR|PERMISSION_FAULTS|MAPPING_ERROR|RW): |Starting \S+ ring reset|Ring \S+ reset succeeded)"],
+    ),
+    // The kernel left out more lines like the one that follows.
+    (&["fs_error"], &[r"^_?btrfs_printk: <n> callbacks suppressed$"]),
+    (&["crash"], &[r"^likely on CPU <n> \(core <n>, socket <n>\)$", r"^Code: "]),
+];
+
 struct Res {
     pieces: RegexSet,
     cut_here: Regex,
     end_trace: Regex,
     oom_start: Regex,
+    follow: Vec<RegexSet>,
+    worse: Regex,
+    words: Regex,
+    modules: Regex,
+    forced: Regex,
+    never_ran: Regex,
 }
 
 fn res() -> &'static Res {
@@ -82,6 +113,12 @@ fn res() -> &'static Res {
         cut_here: Regex::new(r"^-+\[ cut here \]-+$").expect("fixed pattern"),
         end_trace: Regex::new(r"^-+\[ end trace ").expect("fixed pattern"),
         oom_start: Regex::new(r"^\S+ invoked oom-killer: ").expect("fixed pattern"),
+        follow: FOLLOW.iter().map(|(_, shapes)| RegexSet::new(*shapes).expect("fixed pattern")).collect(),
+        worse: Regex::new(r"(?i)fatal|uncorrect|recoverable|deferred|panic").expect("fixed pattern"),
+        words: Regex::new(r#"\w \w|: |["']"#).expect("fixed pattern"),
+        modules: Regex::new(r"^(?:[\w<>]+(?:\([A-Z+-]+\))? ?){12,}(?:\[last unloaded: .*\])?$").expect("fixed pattern"),
+        forced: Regex::new(r"^\S+: (?:Failed with result 'timeout'\.|\w+ process exited, code=killed, status=<n>/KILL)$").expect("fixed pattern"),
+        never_ran: Regex::new(r"^\S+: (?:[\w-]+ operation timed out|Watchdog timeout \(limit )").expect("fixed pattern"),
     })
 }
 
@@ -91,7 +128,18 @@ pub fn is_piece(norm: &str) -> bool {
 }
 
 /// The families whose first line starts a report with a trace.
-const HEADERS: &[&str] = &["kernel_warning", "kernel_fault", "hung_task"];
+const HEADERS: &[&str] = &["kernel_warning", "kernel_fault", "hung_task", "page_alloc", "sleep_failed"];
+
+/// Whether a finding's folded lines are a kernel report (a trace or a table), not just a few details.
+pub fn is_report(id: &str) -> bool {
+    id == "oom" || HEADERS.contains(&id)
+}
+
+/// The bare condition of a warning (`nv_flip == NULL`), which newer kernels write just before its first line. A message in words is never taken for one.
+fn is_condition(norm: &str) -> bool {
+    let code = ["==", "!=", "<=", ">=", "->", "&&", "||", " < ", " > ", " & "].iter().any(|op| norm.contains(op)) || norm.starts_with('!') || (norm.contains('_') && norm.ends_with(')'));
+    code && norm.len() <= 300 && !res().words.is_match(norm)
+}
 
 /// After a fault's `BUG: …` (or `kernel BUG at …`) line the kernel writes its `Oops:` line: the same fault.
 fn second_line_of_a_fault(first: &str, next: &str) -> bool {
@@ -112,6 +160,8 @@ struct Open<'a> {
     counted: Option<&'a str>,
     /// A fault's second first-line shape already joined it.
     joined: bool,
+    /// The list of loaded drivers was the last line: it can go on over several.
+    in_modules: bool,
 }
 
 fn close(open: &mut Option<Open>, out: &mut [Tag]) {
@@ -124,13 +174,41 @@ fn close(open: &mut Option<Open>, out: &mut [Tag]) {
 
 fn start<'a>(open: &mut Option<Open<'a>>, out: &mut [Tag], target: Option<&'static str>, skip: bool, t: i64) {
     close(open, out);
-    *open = Some(Open { target, skip, last_us: t, lines: 0, pending: Vec::new(), counted: None, joined: false });
+    *open = Some(Open { target, skip, last_us: t, lines: 0, pending: Vec::new(), counted: None, joined: false, in_modules: false });
+}
+
+/// How long after a program was forced to close its end may still be told.
+const FORCED_US: i64 = 30_000_000;
+/// How long a service that never got going counts as such: it can take minutes to stop as well.
+const NEVER_RAN_US: i64 = 600_000_000;
+
+/// "… timed out. Killing." is followed by the end the service manager caused itself (`SIGKILL`, result `timeout`): the
+/// same event, and no failure of the service. Any other end stays one, and so does that of a service that took too long
+/// to start or stopped answering.
+fn forced_ends(entries: &[LogEntry], norms: &[String], order: &[usize], out: &mut [Tag]) {
+    let r = res();
+    let mut forced: HashMap<&str, i64> = HashMap::new();
+    let mut never_ran: HashMap<&str, i64> = HashMap::new();
+    for &i in order {
+        let (e, norm) = (&entries[i], norms[i].as_str());
+        let Some((unit, _)) = e.message.split_once(": ").filter(|_| e.source == "systemd") else { continue };
+        let within = |seen: &HashMap<&str, i64>, us: i64| seen.get(unit).is_some_and(|t| e.time_us.saturating_sub(*t) <= us);
+        if r.never_ran.is_match(norm) {
+            never_ran.insert(unit, e.time_us);
+        } else if r.forced.is_match(norm) {
+            if within(&forced, FORCED_US) {
+                out[i] = Tag::PartOf("stop_timeout");
+            }
+        } else if norm.contains("timed out") && !within(&never_ran, NEVER_RAN_US) && family_of("systemd", norm).is_some_and(|f| f.id == "stop_timeout") {
+            forced.insert(unit, e.time_us);
+        }
+    }
 }
 
 /// One tag per entry (same order as `entries`). `norms` are the entries' normalised messages; `ignored` the ignore
-/// list (a report whose first line is ignored has its body skipped). Only body-shaped lines (`is_piece`) are ever
-/// folded; any other line stays a message of its own, inside a report or not. One pass in time order; families are
-/// looked up once per distinct message.
+/// list (a report whose first line is ignored has its body skipped). Only body-shaped lines (`is_piece`) and the known
+/// details of a finding (`FOLLOW`) are ever folded; any other line stays a message of its own, inside a report or not.
+/// In time order; families are looked up once per distinct message.
 pub fn tags(entries: &[LogEntry], norms: &[String], ignored: &[String]) -> Vec<Tag> {
     let n = entries.len();
     let mut out = vec![Tag::Own; n];
@@ -138,10 +216,20 @@ pub fn tags(entries: &[LogEntry], norms: &[String], ignored: &[String]) -> Vec<T
     let newest_first = n > 1 && entries[0].time_us >= entries[n - 1].time_us;
     let mut order: Vec<usize> = if newest_first { (0..n).rev().collect() } else { (0..n).collect() };
     order.sort_by_key(|&i| entries[i].time_us);
+    forced_ends(entries, norms, &order, &mut out);
     let r = res();
     let ignored_kernel: HashSet<&str> = ignored.iter().filter_map(|k| k.strip_prefix("kernel\u{1f}")).collect();
     let mut fams: HashMap<&str, Option<&'static str>> = HashMap::new();
     let mut open: Option<Open> = None;
+    // The last finding each kind of detail can go with, and the details that came before one.
+    let mut last: Vec<Option<(&'static str, i64)>> = vec![None; FOLLOW.len()];
+    let mut early: Vec<(usize, usize, i64)> = Vec::new();
+    // The last report with a table of the memory: its last line can come a minute after the others.
+    let mut table = PIECES;
+    // The line just before this one, when it reads like a warning's condition.
+    let mut condition: Option<(usize, i64)> = None;
+    // A word of something worse never goes with an error that was repaired.
+    let fits = |id: &str, norm: &str| id != "hw_error_corrected" || !r.worse.is_match(norm);
     for i in order {
         let e = &entries[i];
         if e.source != "kernel" {
@@ -161,6 +249,19 @@ pub fn tags(entries: &[LogEntry], norms: &[String], ignored: &[String]) -> Vec<T
             continue;
         }
         let fam = *fams.entry(norm).or_insert_with(|| family_of("kernel", norm).map(|f| f.id));
+        let before = condition.take().filter(|(_, at)| t.saturating_sub(*at) <= BURST_US);
+        if let (Some("kernel_warning"), Some((c, _))) = (fam, before) {
+            out[c] = if ignored_kernel.contains(norm) { Tag::Skip } else { Tag::PartOf("kernel_warning") };
+        }
+        table = fam.filter(|id| matches!(*id, "oom" | "page_alloc")).unwrap_or(table);
+        let was_modules = open.as_mut().is_some_and(|o| std::mem::replace(&mut o.in_modules, false));
+        if let Some((k, id)) = fam.and_then(|id| FOLLOW.iter().position(|(of, _)| of.contains(&id)).map(|k| (k, id))) {
+            last[k] = Some((id, t));
+            for (_, p, _) in early.iter().filter(|(of, p, at)| *of == k && t.saturating_sub(*at) <= BURST_US && fits(id, &norms[*p])) {
+                out[*p] = Tag::PartOf(id);
+            }
+            early.retain(|(of, _, _)| *of != k);
+        }
         match fam {
             Some(id) if HEADERS.contains(&id) => {
                 let skip = ignored_kernel.contains(norm);
@@ -208,11 +309,32 @@ pub fn tags(entries: &[LogEntry], norms: &[String], ignored: &[String]) -> Vec<T
                 start(&mut open, &mut out, Some("oom"), false, t);
                 out[i] = Tag::PartOf("oom");
             }
+            // The details of a finding just before or just after them.
+            None if (open.is_none() || !is_piece(norm)) && r.follow.iter().any(|f| f.is_match(norm)) => {
+                let k = r.follow.iter().position(|f| f.is_match(norm)).unwrap_or(0);
+                match last[k] {
+                    Some((id, at)) if t.saturating_sub(at) <= BURST_US => {
+                        if fits(id, norm) {
+                            last[k] = Some((id, t));
+                            out[i] = Tag::PartOf(id);
+                        }
+                    }
+                    // Only a crash writes this; the line before it is not always a warning.
+                    _ if norm.starts_with("likely on CPU") => out[i] = Tag::PartOf("crash"),
+                    _ if norm.starts_with('{') || norm.contains("callbacks suppressed") => early.push((k, i, t)),
+                    _ if is_piece(norm) => out[i] = Tag::PartOf(PIECES),
+                    _ => {}
+                }
+            }
+            // Written before the first line of the next one.
+            None if norm.starts_with("warn_alloc: ") => out[i] = Tag::PartOf("page_alloc"),
+            None if open.is_none() && norm.starts_with("Memory cgroup min protection ") => out[i] = Tag::PartOf(table),
             // Only a body-shaped line is ever folded; anything else stays its own row.
-            None if is_piece(norm) => match open.as_mut() {
+            None if is_piece(norm) || (was_modules && r.modules.is_match(norm)) => match open.as_mut() {
                 Some(o) => {
                     o.last_us = t;
                     o.lines += 1;
+                    o.in_modules = norm.starts_with("Modules linked in:") || (was_modules && r.modules.is_match(norm));
                     match o.target {
                         None => o.pending.push(i),
                         Some(_) if o.skip => out[i] = Tag::Skip,
@@ -224,6 +346,7 @@ pub fn tags(entries: &[LogEntry], norms: &[String], ignored: &[String]) -> Vec<T
                 }
                 None => out[i] = Tag::PartOf(PIECES),
             },
+            None if is_condition(norm) => condition = Some((i, t)),
             None => {}
         }
     }

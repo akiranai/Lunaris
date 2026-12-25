@@ -1,6 +1,6 @@
 //! Drives: mounted filesystems, whole disks nobody has mounted, and I/O totals.
 
-use super::hwmon::{hwmons, temp_c};
+use super::hwmon::{hwmons, limit_c, temp_c, Hwmon};
 use super::read_trim;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -160,11 +160,18 @@ fn model_of(root: &Path, disk: &str) -> Option<String> {
 
 /// Temperature of the chip attached to the same device as the disk (nvme composite, drivetemp).
 fn disk_temp(root: &Path, disk: &str) -> Option<f32> {
+    temp_c(&disk_chip(root, disk)?, 1)
+}
+
+fn disk_chip(root: &Path, disk: &str) -> Option<Hwmon> {
     let dev = fs::canonicalize(root.join("sys/block").join(disk).join("device")).ok()?;
-    hwmons(root)
-        .into_iter()
-        .find(|h| fs::canonicalize(h.dir.join("device")).is_ok_and(|d| d == dev))
-        .and_then(|h| temp_c(&h, 1))
+    hwmons(root).into_iter().find(|h| fs::canonicalize(h.dir.join("device")).is_ok_and(|d| d == dev))
+}
+
+/// The heat the drive itself calls its most, and the one it calls critical.
+pub fn disk_limit(root: &Path, disk: &str) -> Option<crate::heat::Limit> {
+    let h = disk_chip(root, disk)?;
+    crate::heat::Limit::new(crate::alerts::Kind::DriveHot, limit_c(&h, 1, "max"), limit_c(&h, 1, "crit"))
 }
 
 /// Real filesystems, one row per source device (the shortest mount point that
@@ -344,7 +351,7 @@ mod tests {
         let c = crate::advice::rules::drive_full(&crate::advice::Facts { drives: Some(std::slice::from_ref(&nearly)), ..Default::default() }).expect("over 85 %");
         assert!(c.text.starts_with("Main drive is 86% full, with 133 GB free."), "{}", c.text);
         s.drives = vec![nearly];
-        let snap = crate::ready::collect(&crate::ready::Known { sample: Some(&s), drive_limit_pct: None, jobs: vec![] }, Path::new("/nonexistent"), 1000, &|| {});
+        let snap = crate::ready::collect(&crate::ready::Known { sample: Some(&s), drive_limit_pct: None, jobs: vec![], starting: crate::ready::Starting::No }, Path::new("/nonexistent"), 1000, &crate::procs::Names::default(), &|| {});
         let m = snap.main_drive.unwrap();
         assert_eq!((m.used_pct.round(), m.free_bytes), (86.0, 133 << 30));
     }

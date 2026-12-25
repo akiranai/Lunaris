@@ -778,6 +778,16 @@ mod tests {
     }
 
     #[test]
+    fn a_sleeping_card_leaves_a_gap_and_its_neighbour_does_not_fill_it() {
+        use crate::sample::gpu::{Gpu, GpuKind};
+        let card = |kind, load, temp, asleep| Gpu { name: "Card".into(), kind, load_pct: load, temp_c: temp, watts: load, clock_mhz: None, vram_used_mb: None, vram_total_mb: None, volts: None, power_limit_w: None, asleep, missing: None };
+        let mut s = sample(0, 5.0, Some(50.0));
+        s.gpus = vec![card(GpuKind::Discrete, None, None, true), card(GpuKind::Integrated, Some(3.0), Some(44.0), false)];
+        let v = values(&s);
+        assert_eq!([Metric::GpuLoad, Metric::GpuTemp, Metric::GpuPower].map(|m| v[m.index()]), [None, None, None]);
+    }
+
+    #[test]
     fn samples_fold_into_a_minute_with_average_and_highest() {
         let d = tempfile::tempdir().unwrap();
         let h = open(&d, 0);

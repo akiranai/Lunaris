@@ -10,6 +10,8 @@ pub struct Conn {
     /// The program that holds the socket. `None` when `ss` names none (another user's program).
     /// A socket shared by several programs (a Windows game and its helper) is given to the first one listed.
     pub program: Option<String>,
+    /// That program's process.
+    pub pid: Option<u32>,
     pub local: String,
     pub remote: String,
     pub sent: u64,
@@ -27,7 +29,7 @@ impl Conn {
 
 fn program_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"\("((?:[^"\\]|\\.)*)",pid=\d+"#).expect("a fixed pattern"))
+    RE.get_or_init(|| Regex::new(r#"\("((?:[^"\\]|\\.)*)",pid=(\d+)"#).expect("a fixed pattern"))
 }
 
 fn counter(details: &str, key: &str) -> u64 {
@@ -62,8 +64,12 @@ pub fn parse_ss(text: &str) -> Vec<Conn> {
         if f.len() < 5 || f[1].parse::<u64>().is_err() || f[2].parse::<u64>().is_err() {
             continue;
         }
-        let program = users.and_then(|u| program_re().captures(u)).map(|c| unescape(&c[1])).filter(|n| !n.is_empty());
-        out.push(Conn { program, local: f[3].to_string(), remote: f[4].to_string(), sent: 0, received: 0 });
+        // Wine's own server holds every socket of its programs too: it is only named when nobody else is.
+        let mut held = users.into_iter().flat_map(|u| program_re().captures_iter(u)).map(|c| (unescape(&c[1]), c[2].parse().ok())).filter(|h| !h.0.is_empty());
+        let first = held.next();
+        let holder = if first.as_ref().is_some_and(|h| h.0.starts_with("wineserver")) { held.find(|h| !h.0.starts_with("wineserver")).or(first) } else { first };
+        let (program, pid) = holder.map_or((None, None), |h| (Some(h.0), h.1));
+        out.push(Conn { program, pid, local: f[3].to_string(), remote: f[4].to_string(), sent: 0, received: 0 });
     }
     out
 }
@@ -92,7 +98,7 @@ ESTAB      0      0                                192.0.2.10:1000              
     fn reads_programs_counters_and_addresses_from_captured_output() {
         let c = parse_ss(SAMPLE);
         assert_eq!(c.len(), 6);
-        assert_eq!(c[0], Conn { program: Some("BrowserMain".into()), local: "192.0.2.10:55008".into(), remote: "198.51.100.80:1119".into(), sent: 164340, received: 2424765 });
+        assert_eq!(c[0], Conn { program: Some("BrowserMain".into()), pid: Some(100), local: "192.0.2.10:55008".into(), remote: "198.51.100.80:1119".into(), sent: 164340, received: 2424765 });
         assert_eq!(c[1].program.as_deref(), Some("Agent.exe"));
         assert_eq!((c[1].sent, c[1].received), (605, 5395));
     }
@@ -100,6 +106,15 @@ ESTAB      0      0                                192.0.2.10:1000              
     #[test]
     fn a_socket_shared_by_two_programs_goes_to_the_first() {
         assert_eq!(parse_ss(SAMPLE)[0].program.as_deref(), Some("BrowserMain"));
+    }
+
+    #[test]
+    fn wines_own_server_is_only_named_when_nobody_else_holds_the_socket() {
+        let line = |users: &str| parse_ss(&format!("ESTAB 0 0 192.0.2.1:1 198.51.100.1:2 users:({users})\n")).remove(0);
+        let c = line("(\"wineserver\",pid=90,fd=5),(\"Quest.exe\",pid=91,fd=6)");
+        assert_eq!((c.program.as_deref(), c.pid), (Some("Quest.exe"), Some(91)));
+        let c = line("(\"wineserver\",pid=90,fd=5)");
+        assert_eq!((c.program.as_deref(), c.pid), (Some("wineserver"), Some(90)));
     }
 
     #[test]
@@ -122,7 +137,7 @@ ESTAB      0      0                                192.0.2.10:1000              
         let c = parse_ss(SAMPLE);
         assert!(c[2].is_loopback());
         assert!(!c[0].is_loopback() && !c[4].is_loopback());
-        let l = |r: &str| Conn { program: None, local: String::new(), remote: r.into(), sent: 0, received: 0 }.is_loopback();
+        let l = |r: &str| Conn { program: None, pid: None, local: String::new(), remote: r.into(), sent: 0, received: 0 }.is_loopback();
         assert!(l("[::1]:80") && l("[::ffff:127.0.0.1]:80") && !l("[::ffff:192.0.2.1]:80"));
     }
 

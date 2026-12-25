@@ -34,6 +34,12 @@ pub fn home_from(var: Option<std::ffi::OsString>) -> Result<PathBuf, String> {
     }
 }
 
+/// The running program's own path. After an update replaced the file, the kernel reads it as "<path> (deleted)";
+/// what is written down or looked for is the path itself.
+pub fn own_program() -> Option<PathBuf> {
+    std::env::current_exe().ok().map(|p| crate::procs::clean_exe(&p))
+}
+
 #[derive(Clone, Debug)]
 pub struct Paths {
     pub home: PathBuf,
@@ -41,6 +47,8 @@ pub struct Paths {
     pub state_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub autostart_dir: PathBuf,
+    /// Where unit files of background services lie that are not the owner's own (systemd.unit(5)).
+    pub system_units: Vec<PathBuf>,
 }
 
 impl Paths {
@@ -66,6 +74,7 @@ impl Paths {
             state_dir: xdg("XDG_STATE_HOME", ".local/state").join("lunaris"),
             cache_dir: xdg("XDG_CACHE_HOME", ".cache").join("lunaris"),
             autostart_dir: config_base.join("autostart"),
+            system_units: ["/etc", "/run", "/usr/local/share", "/usr/share", "/usr/local/lib", "/usr/lib"].iter().map(|d| Path::new(d).join("systemd/user")).collect(),
             home,
         })
     }
@@ -78,6 +87,7 @@ impl Paths {
             state_dir: root.join(".local/state/lunaris"),
             cache_dir: root.join(".cache/lunaris"),
             autostart_dir: root.join(".config/autostart"),
+            system_units: vec![root.join("usr/lib/systemd/user")],
         }
     }
 }

@@ -3,21 +3,21 @@ import assert from 'node:assert/strict';
 import { keyAction, moveSel } from '../js/lib/shortcuts.js';
 import { PAGES, NUMBERED_PAGES } from '../js/lib/route.js';
 
-const ORDER = NUMBERED_PAGES; // overview, history, network, games, changes, logs, advice, storage, drives, cleanup, snapshots, apps, startup, settings
+const ORDER = NUMBERED_PAGES; // overview, problems, history, network, games, storage, drives, cleanup, snapshots, apps, startup, tools, settings
 const k = (key, more = {}) => ({ key, code: '', ctrl: false, meta: false, alt: false, typing: false, ...more });
 
 test('Ctrl+1…9 and Ctrl+0 open the pages in sidebar order; Ctrl+, opens Settings', () => {
   assert.deepEqual(keyAction(k('1', { ctrl: true }), ORDER), { type: 'page', page: 'overview' });
-  assert.deepEqual(keyAction(k('2', { ctrl: true }), ORDER), { type: 'page', page: 'history' });
-  assert.deepEqual(keyAction(k('4', { ctrl: true }), ORDER), { type: 'page', page: 'games' });
-  assert.deepEqual(keyAction(k('9', { ctrl: true }), ORDER), { type: 'page', page: 'drives' });
-  assert.deepEqual(keyAction(k('0', { ctrl: true }), ORDER), { type: 'page', page: 'cleanup' });
-  assert.deepEqual(keyAction(k('5', { ctrl: true }), ORDER), { type: 'page', page: 'changes' });
+  assert.deepEqual(keyAction(k('2', { ctrl: true }), ORDER), { type: 'page', page: 'problems' });
+  assert.deepEqual(keyAction(k('4', { ctrl: true }), ORDER), { type: 'page', page: 'network' });
+  assert.deepEqual(keyAction(k('9', { ctrl: true }), ORDER), { type: 'page', page: 'snapshots' });
+  assert.deepEqual(keyAction(k('0', { ctrl: true }), ORDER), { type: 'page', page: 'apps' });
+  assert.deepEqual(keyAction(k('5', { ctrl: true }), ORDER), { type: 'page', page: 'games' });
   assert.deepEqual(keyAction(k(',', { ctrl: true }), ORDER), { type: 'page', page: 'settings' });
   // A keyboard layout where the digit row needs Shift still reports the key's place.
   assert.deepEqual(keyAction(k('&', { ctrl: true, code: 'Digit1' }), ORDER), { type: 'page', page: 'overview' });
   // Fewer pages than digits: nothing.
-  assert.equal(keyAction(k('5', { ctrl: true }), ['overview', 'advice']), null);
+  assert.equal(keyAction(k('5', { ctrl: true }), ['overview', 'problems']), null);
 });
 
 test('Ctrl+K opens the search, also from a text field; "?" shows the list only when not typing', () => {
@@ -51,10 +51,10 @@ test('the selection moves with the arrows and wraps round', () => {
 test('the shortcuts list says which pages have a number key: the first ten in sidebar order', async () => {
   const { readFileSync } = await import('node:fs');
   const src = readFileSync(new URL('../js/keys.js', import.meta.url), 'utf8');
-  const label = { overview: 'Overview', drives: 'Drives', cleanup: 'Clean up' };
+  const label = { overview: 'Overview', snapshots: 'Snapshots', apps: 'Apps' };
   assert.equal(NUMBERED_PAGES[0], 'overview');
-  assert.equal(NUMBERED_PAGES[8], 'drives', 'Ctrl+9');
-  assert.equal(NUMBERED_PAGES[9], 'cleanup', 'Ctrl+0');
+  assert.equal(NUMBERED_PAGES[8], 'snapshots', 'Ctrl+9');
+  assert.equal(NUMBERED_PAGES[9], 'apps', 'Ctrl+0');
   assert.ok(src.includes(`'Open ${label[NUMBERED_PAGES[0]]} … ${label[NUMBERED_PAGES[8]]}, in sidebar order'`));
   assert.ok(src.includes(`'Open ${label[NUMBERED_PAGES[9]]} (the tenth page;`));
   assert.ok(NUMBERED_PAGES.slice(10).length > 0 && /have no number/.test(src));

@@ -16,10 +16,13 @@ const MAX_PENDING: usize = 4;
 #[derive(Clone, Debug)]
 pub(crate) enum Act {
     Contents { roots: Vec<PathBuf> },
-    Trash { argv: Vec<String>, dir: PathBuf },
+    /// The tool, the trash folders it empties one after the other, and what was in them when the list was made.
+    Trash { tool: super::trashtool::Tool, shown: Arc<super::contents::Contents> },
     PkgCache,
     /// Names as measured, with their installed sizes.
     Orphans { names: Vec<(String, u64)> },
+    /// Unused Flatpak parts, as Flatpak listed them.
+    FlatpakParts { parts: Vec<crate::flatparts::Part> },
     Journal,
     /// Game folders (shader cache, Proton data) in Steam libraries, each held to its own library folder.
     Games { folders: Vec<GameFolder> },
@@ -60,6 +63,8 @@ impl Stored {
 #[derive(Clone)]
 pub(crate) struct Hooks {
     pub proc_root: PathBuf,
+    /// The top of the file system for what is read about Flatpak (its running apps, its locks, other accounts).
+    pub root: PathBuf,
     pub trash: fn(&std::path::Path) -> Result<(), String>,
     pub scan_budget: Duration,
     /// Where the package records are, and which programs are running.
@@ -71,13 +76,23 @@ pub(crate) struct Hooks {
 }
 
 /// The trash folders that emptying the trash would empty.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct TrashPlaces {
     pub look: Vec<PathBuf>,
     /// Network and similar drives. They are not looked at: one that does not answer could be waited for without end.
     pub far: Vec<PathBuf>,
+    /// The tops of drives that keep no owner for a file.
+    pub no_owners: Vec<PathBuf>,
     /// The list of drives could not be read.
     pub unread: bool,
+    /// Who empties the trash.
+    pub me: u32,
+}
+
+impl Default for TrashPlaces {
+    fn default() -> TrashPlaces {
+        TrashPlaces { look: vec![], far: vec![], no_owners: vec![], unread: false, me: unsafe { libc::getuid() } }
+    }
 }
 
 /// The owner's trash, and the ones the owner has on other drives. `mounts` is the text of `/proc/mounts`.
@@ -85,7 +100,7 @@ pub(crate) fn trash_places(mounts: Option<&str>, me: u32, own: PathBuf) -> Trash
     let (look, far) = crate::scan::trash_tops(mounts.unwrap_or_default());
     let on_drives = look.iter().flat_map(|t| [t.join(format!(".Trash-{me}")), t.join(format!(".Trash/{me}"))]);
     // The system's own drive is always on the list, so an empty list was not really read.
-    TrashPlaces { look: std::iter::once(own).chain(on_drives).collect(), far, unread: mounts.is_none_or(|m| m.trim().is_empty()) }
+    TrashPlaces { look: std::iter::once(own).chain(on_drives).collect(), far, no_owners: crate::scan::without_owners(mounts.unwrap_or_default()), unread: mounts.is_none_or(|m| m.trim().is_empty()), me }
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -112,9 +127,11 @@ impl Default for Hooks {
     fn default() -> Hooks {
         #[cfg(not(test))]
         let (packages, trashes, snapshots) = (crate::apps::live_packages, real_trashes, super::held::kept);
+        // Tests never look at this computer's own Flatpak.
+        let root = PathBuf::from(if cfg!(test) { "/lunaris-test-nowhere" } else { "/" });
         #[cfg(test)]
         let (packages, trashes, snapshots) = (test_packages, |p: &crate::paths::Paths| TrashPlaces { look: vec![super::trash_dir(p)], ..Default::default() }, |_: &dyn crate::runner::Runner, _: Option<&super::KnownSnapshots>| Some(vec![]));
-        Hooks { proc_root: PathBuf::from("/proc"), trash: real_trash, scan_budget: crate::gameleft::SCAN_BUDGET, packages, trashes, snapshots }
+        Hooks { proc_root: PathBuf::from("/proc"), root, trash: real_trash, scan_budget: crate::gameleft::SCAN_BUDGET, packages, trashes, snapshots }
     }
 }
 

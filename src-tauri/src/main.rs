@@ -6,6 +6,10 @@ fn main() {
         eprintln!("{msg}");
         std::process::exit(2);
     }
+    // Lunaris itself starts this one, to read Flatpak's list in a process of its own (no window, nothing written).
+    if std::env::args().nth(1).as_deref() == Some(lunaris_lib::flatparts::FLAG) {
+        std::process::exit(lunaris_lib::flatparts::print());
+    }
     if std::env::args().any(|a| a == "--print-sample") {
         lunaris_lib::print_sample();
         return;

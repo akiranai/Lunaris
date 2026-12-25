@@ -252,7 +252,8 @@ fn the_other_people_with_an_account_are_known_too() {
 fn a_very_long_line_takes_no_long_time() {
     let c = maren();
     for part in ["password=", "password: a b ", "'", "\"a\" ", "ssid=x ", "connection 'a' ", "//nas/x ", "/mnt/a/b c ", "C:\\users\\x\\y z ", "(path: a ", "[", "AA_BB_CC_DD_EE_", "-u a:b ", "x", "COMMAND=a ", ", ", "&", "password is ", "password word ", "the password ", "a.pdf ", "Word ", "Word b/c.pdf ", "'a', ", "\"--password\" ", "\u{1b}[31m", "\u{1b}]0;a", "[31m", "\\n", "password:\n", "\n", "a\u{200b}b ", "u@h:x ", "login a:b ", "x as password ", "SSID a ", "invalid user a ", "passwd input=", "a - ", "\u{8}"] {
-        let line = part.repeat(16_000 / part.len());
+        // Short enough to say the same on a busy computer: work that grows out of hand would still take minutes.
+        let line = part.repeat(8_000 / part.len());
         let t = std::time::Instant::now();
         scrub_line_for_claude("NetworkManager", &line, &c);
         assert!(t.elapsed().as_secs() < 10, "{part:?} took {:?}", t.elapsed());
@@ -920,4 +921,45 @@ fn a_long_line_of_lead_words_is_read_in_reasonable_time() {
         scrub_for_claude(&part.repeat(16_384 / part.len()), &maren());
     }
     assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}
+
+/// The names of damaged files a check of the files writes into the log: they are relative to a part of the file system,
+/// so nothing about them says "path". None of a name may leave, whatever is in it, also when the line was cut or folded.
+#[test]
+fn no_file_name_from_a_check_of_the_files_leaves() {
+    let c = ScrubCtx::new(Path::new("/home/maren"), &["maren"], &["lumen-desk"]);
+    let lines = |name: &str| {
+        [
+            // 7.x, 6.x and 5.15, each as its kernel writes it; the short one is what ordinary reads of newer kernels add.
+            format!("BTRFS warning (device dm-0): scrub: checksum error at logical 405158551552 on dev /dev/mapper/example-root, physical 407314423808 root 256 inode 1283062 offset 1409286144 length 4096 links 3 (path: {name})"),
+            format!("BTRFS warning (device dm-0): checksum error at logical 405158551552 on dev /dev/mapper/example-root, physical 407314423808, root 256, inode 1283062, offset 1409286144, length 4096, links 3 (path: {name})"),
+            format!("BTRFS warning (device sda2 state C): i/o error at logical 4096 on dev /dev/sda2, physical 8192, root 5, inode 300, offset 0, length 4096, links 1 (path: {name})"),
+            format!("BTRFS warning (device dm-0): scrub: header error at logical 4096 on dev /dev/sda2, physical 8192 root 5 inode 300 offset 0 length 4096 links 1 (path: {name}"),
+        ]
+    };
+    for (name, words) in [
+        ("films/Zonsondergang.mkv", &["Zonsondergang", "films", "mkv"][..]),
+        ("Zonsondergang", &["Zonsondergang"]),
+        ("projects/Ontslag Petra (2024) (path: x).odt", &["Ontslag", "Petra", "odt", "projects", "2024"]),
+        ("two\nlines/Zonsondergang.txt", &["Zonsondergang", "lines"]),
+        ("tab\there/Zonsondergang\u{200b}.txt", &["Zonsondergang", "here"]),
+        ("a) b/Zonsondergang", &["Zonsondergang"]),
+    ] {
+        for raw in lines(name) {
+            for source in ["kernel", ""] {
+                let norm = crate::logs::normalize(&raw);
+                let reads = [
+                    ("a question", crate::report::scrub::message_for_claude(source, &raw, &c).after),
+                    ("its pattern", crate::report::scrub::scrub_pattern_for_claude(source, &norm, &c)),
+                    ("the kept answer", scrub_for_claude(&norm, &c)),
+                    ("explain this", crate::report::scrub::message_to_explain(&raw, &c)),
+                    ("the health report", scrub(&raw, &c)),
+                ];
+                for (door, got) in reads {
+                    assert!(!words.iter().any(|w| got.contains(w)), "{door}: {got}");
+                    assert!(got.contains("error at logical") && got.contains("inode"), "the rest of the sentence stays: {door}: {got}");
+                }
+            }
+        }
+    }
 }

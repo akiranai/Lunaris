@@ -714,7 +714,8 @@ fn a_failure_that_says_the_plan_no_longer_holds_is_changed_and_other_text_is_cle
     let p = rig.editor();
     let RemoveOutcome::Refused(t) = rig.confirm(&p.token) else { panic!("expected refused") };
     assert!(t.chars().count() <= 300 && !t.contains('\u{7}') && !t.contains('\n') && !t.contains('\t'), "{t:?}");
-    assert!(t.starts_with("error: xxx"));
+    // Lunaris says first what happened; the tool's own words come after it.
+    assert!(t.starts_with("The package manager stopped with an error (code 1). error: xxx"), "{t}");
     // empty error text gets a plain line with the code
     let rig = Rig::new();
     *rig.sim.pk.lock().unwrap() = (3, String::new());
@@ -886,7 +887,7 @@ fn the_flatpak_confirm_runs_as_the_owner_holding_the_gate_with_the_rows_installa
     assert_eq!(*seen.lock().unwrap(), [Some(GATE_LABEL)]);
     assert_eq!(rig.gate.busy(), None);
     assert_eq!(rig.rm.removed_names("flatpak:org.example.Notes"), Some(s(&["org.example.Notes"])));
-    assert!(rig.log().contains("org.example.Notes"));
+    assert!(rig.log().contains("(org.example.Notes)\""), "the log names the app and its id: {}", rig.log());
 }
 
 #[test]

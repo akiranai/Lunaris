@@ -84,9 +84,11 @@ pub(crate) fn kept(runner: &dyn Runner, known: Option<&Known>) -> Option<Vec<Kep
 fn places(act: &Act) -> Vec<&Path> {
     match act {
         Act::Contents { roots } => roots.iter().map(PathBuf::as_path).collect(),
-        Act::Trash { dir, .. } => vec![dir],
+        Act::Trash { tool, .. } => tool.dirs.iter().map(PathBuf::as_path).collect(),
         Act::PkgCache => vec![Path::new("/var/cache/pacman/pkg")],
         Act::Orphans { .. } => vec![Path::new("/usr")],
+        // The part's own folder is gone afterwards; the one they are all in ("…/runtime") stays.
+        Act::FlatpakParts { parts } => parts.iter().filter_map(|p| p.dir.ancestors().nth(4)).collect::<std::collections::BTreeSet<_>>().into_iter().collect(),
         Act::Journal => vec![Path::new("/var/log/journal")],
         Act::Games { folders } => folders.iter().filter(|f| !f.to_trash).map(|f| f.base.as_path()).collect(),
     }

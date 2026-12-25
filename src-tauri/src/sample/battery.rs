@@ -53,6 +53,8 @@ pub struct Battery {
     /// The USB device it hangs on, to recognise the same headset in two sources.
     #[serde(skip_serializing)]
     pub usb: Option<UsbId>,
+    /// For the battery the computer itself runs on (see `ownbattery`).
+    pub own: Option<super::ownbattery::Own>,
 }
 
 /// `s` without anything written like a Bluetooth address (six pairs of hex digits joined by `:`, `-` or `_`): a
@@ -149,9 +151,25 @@ pub fn kernel(root: &Path) -> Vec<Battery> {
                 status: read_trim(&at("status")).unwrap_or_else(|| "Unknown".to_string()),
                 is_peripheral,
                 usb: usb_above(&e.path()),
+                own: None,
             })
         })
         .collect()
+}
+
+/// Whether this computer is one to carry around, by the kind of case its maker named (the numbers are the SMBIOS
+/// ones); None where the maker named none.
+pub fn portable(root: &Path) -> Option<bool> {
+    match read_u64(&root.join("sys/class/dmi/id/chassis_type")) {
+        Some(8..=11 | 14 | 30..=32) => Some(true),
+        Some(3..=7 | 13 | 15..=17 | 23..=25 | 28 | 33..=36) => Some(false),
+        _ => None,
+    }
+}
+
+/// The same, where a battery of its own says it for a case nobody named; an emergency supply on a desk is none.
+pub fn is_laptop(root: &Path) -> bool {
+    portable(root).unwrap_or_else(|| kernel(root).iter().any(|b| b.kind == Kind::Computer))
 }
 
 /// The kernel's batteries as a finished list.
@@ -310,5 +328,25 @@ mod tests {
         let b = batteries(t.path());
         assert!(b[0].name.contains("aa:bb"), "kept inside, where the battery log makes its hash of it");
         assert!(!serde_json::to_string(&b).unwrap().contains("aa:bb"));
+    }
+
+    #[test]
+    fn a_laptop_is_told_by_its_case_and_a_desk_with_an_emergency_supply_is_none() {
+        let pc = |chassis: Option<&str>, supply: Option<&str>| {
+            let t = tempfile::tempdir().unwrap();
+            if let Some(c) = chassis {
+                put(t.path(), "sys/class/dmi/id/chassis_type", c);
+            }
+            if let Some(kind) = supply {
+                put(t.path(), "sys/class/power_supply/X/type", kind);
+                put(t.path(), "sys/class/power_supply/X/capacity", "80\n");
+            }
+            is_laptop(t.path())
+        };
+        assert!(pc(Some("10\n"), None) && pc(Some("31\n"), None) && pc(Some("8\n"), None));
+        assert!(!pc(Some("3\n"), None) && !pc(Some("3\n"), Some("UPS\n")) && !pc(Some("35\n"), Some("Battery\n")));
+        // A case nobody named (1 "other", 2 "unknown", none at all): the battery says it, a supply does not.
+        assert!(pc(Some("2\n"), Some("Battery\n")) && pc(None, Some("Battery\n")));
+        assert!(!pc(Some("1\n"), Some("UPS\n")) && !pc(None, None));
     }
 }

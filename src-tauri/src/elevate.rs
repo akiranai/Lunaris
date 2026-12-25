@@ -69,6 +69,26 @@ pub fn pacman_remove_exact(names: &[String]) -> Result<Vec<String>, ElevateError
     Ok(v)
 }
 
+/// Starts one of the system's units, without waiting for it to be up. `--` ends the options, so no name can act as one.
+pub fn service_start(name: &str) -> Result<Vec<String>, ElevateError> {
+    service(&["--no-block", "--no-ask-password", "start", "--"], name)
+}
+
+/// Clears the mark that keeps a unit from starting again after it was started too often.
+pub fn service_reset(name: &str) -> Result<Vec<String>, ElevateError> {
+    service(&["--no-ask-password", "reset-failed", "--"], name)
+}
+
+fn service(what: &[&str], name: &str) -> Result<Vec<String>, ElevateError> {
+    if !crate::services::valid_name(name) {
+        return Err(ElevateError::BadName(name.to_string()));
+    }
+    let mut v = argv(&[PKEXEC, "/usr/bin/systemctl"]);
+    v.extend(argv(what));
+    v.push(name.to_string());
+    Ok(v)
+}
+
 fn clean_absolute(p: &Path) -> bool {
     p.is_absolute() && p.components().all(|c| !matches!(c, Component::ParentDir | Component::CurDir))
 }
@@ -153,12 +173,65 @@ pub fn snapper_create(config: &str, known: &[String], description: &str) -> Resu
     Ok(v)
 }
 
-/// The board's sensor driver, loaded until the next restart. The module name is
-/// fixed here; nothing from the window ever reaches this command line.
-pub const BOARD_SENSOR_MODULE: &str = "nct6775";
+/// The board's sensor drivers Lunaris may ask for, loaded until the next restart. The names are
+/// fixed here; nothing from the window ever reaches this command line. Both come with the kernel
+/// and load only when they find a chip they know.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoardDriver {
+    Nct6775,
+    Nct6683,
+}
 
-pub fn modprobe_board_sensors() -> Vec<String> {
-    argv(&[PKEXEC, "/usr/bin/modprobe", "--", BOARD_SENSOR_MODULE])
+impl BoardDriver {
+    pub const ALL: [BoardDriver; 2] = [BoardDriver::Nct6775, BoardDriver::Nct6683];
+
+    pub fn module(self) -> &'static str {
+        match self {
+            BoardDriver::Nct6775 => "nct6775",
+            BoardDriver::Nct6683 => "nct6683",
+        }
+    }
+}
+
+/// The two places the program that loads drivers is in: on Arch-based systems, and on Debian and Ubuntu.
+const MODPROBE: [&str; 2] = ["/usr/bin/modprobe", "/usr/sbin/modprobe"];
+
+fn modprobe_with(program: &'static str, driver: BoardDriver) -> Vec<String> {
+    argv(&[PKEXEC, program, "--", driver.module()])
+}
+
+/// None when the program is in neither place below `root`.
+pub fn modprobe_board_sensors(driver: BoardDriver, root: &std::path::Path) -> Option<Vec<String>> {
+    MODPROBE.into_iter().find(|p| root.join(p.trim_start_matches('/')).exists()).map(|p| modprobe_with(p, driver))
+}
+
+/// The two places the Btrfs tool is in, by distribution.
+const BTRFS: [&str; 2] = ["/usr/bin/btrfs", "/usr/sbin/btrfs"];
+
+/// The Btrfs tool below `root`; None when it is not installed.
+pub fn btrfs_tool(root: &Path) -> Option<&'static str> {
+    BTRFS.into_iter().find(|p| root.join(p.trim_start_matches('/')).exists())
+}
+
+/// `mount` must be spelled exactly as in `known` (the app's own list of mounted Btrfs file systems).
+fn btrfs_scrub(tool: &'static str, words: &[&str], mount: &str, known: &[String]) -> Result<Vec<String>, ElevateError> {
+    let own = known.iter().find(|k| *k == mount).filter(|k| clean_absolute(Path::new(k)) && !k.contains(char::is_control));
+    let own = own.ok_or_else(|| ElevateError::BadMount(PathBuf::from(mount)))?;
+    let mut v = argv(&[PKEXEC, tool, "scrub"]);
+    v.extend(argv(words));
+    v.push(own.clone());
+    Ok(v)
+}
+
+/// Starts the check of every file. Without `-B`: the tool leaves a process of its own behind that does the work and
+/// comes back at once, so the check neither keeps Lunaris open nor ends with it. `-c 3`: only when the drive has
+/// nothing else to do.
+pub fn btrfs_scrub_start(tool: &'static str, mount: &str, known: &[String]) -> Result<Vec<String>, ElevateError> {
+    btrfs_scrub(tool, &["start", "-c", "3"], mount, known)
+}
+
+pub fn btrfs_scrub_cancel(tool: &'static str, mount: &str, known: &[String]) -> Result<Vec<String>, ElevateError> {
+    btrfs_scrub(tool, &["cancel"], mount, known)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -172,11 +245,17 @@ pub enum Outcome {
     Failed(i32, String),
 }
 
+/// pkexec also ends with 127 when the program is not there or cannot be run, and says so in words of its own.
+fn never_started(said: &[u8]) -> bool {
+    let said = String::from_utf8_lossy(said);
+    ["Cannot run program ", "Error accessing /", "Error executing /"].iter().any(|k| said.contains(k))
+}
+
 pub fn outcome(o: &Output) -> Outcome {
     match o.status {
         0 => Outcome::Done,
         126 => Outcome::Cancelled,
-        127 => Outcome::NoAgent,
+        127 if !never_started(&o.stderr) => Outcome::NoAgent,
         n => Outcome::Failed(n, String::from_utf8_lossy(&o.stderr).trim().to_string()),
     }
 }
@@ -200,6 +279,15 @@ mod tests {
         assert_eq!(paccache_keep2(), s(&["/usr/bin/pkexec", "/usr/bin/paccache", "-rk2"]));
         assert_eq!(paccache_uninstalled(), s(&["/usr/bin/pkexec", "/usr/bin/paccache", "-ruk0"]));
         assert_eq!(vacuum_journal(), s(&["/usr/bin/pkexec", "/usr/bin/journalctl", "--vacuum-time=4weeks"]));
+    }
+
+    #[test]
+    fn a_service_is_one_argument_after_the_options() {
+        assert_eq!(service_start("example-sync@a\\x2db.service").unwrap(), s(&["/usr/bin/pkexec", "/usr/bin/systemctl", "--no-block", "--no-ask-password", "start", "--", "example-sync@a\\x2db.service"]));
+        assert_eq!(service_reset("example-sync.service").unwrap(), s(&["/usr/bin/pkexec", "/usr/bin/systemctl", "--no-ask-password", "reset-failed", "--", "example-sync.service"]));
+        for bad in ["", "--now", "-x.service", "a b.service", "a;b.service", "a\nb.service", "a/b.service", "a$b.service", "*.service", "a?.service", "example-sync", ".service", "poweroff"] {
+            assert!(service_start(bad).is_err() && service_reset(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -340,7 +428,13 @@ mod tests {
 
     #[test]
     fn exact_argv_modprobe_board_sensors() {
-        assert_eq!(modprobe_board_sensors(), s(&["/usr/bin/pkexec", "/usr/bin/modprobe", "--", "nct6775"]));
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(modprobe_board_sensors(BoardDriver::Nct6775, d.path()), None, "it is in neither place");
+        for (at, driver, name) in [("usr/sbin", BoardDriver::Nct6683, "nct6683"), ("usr/bin", BoardDriver::Nct6775, "nct6775")] {
+            std::fs::create_dir_all(d.path().join(at)).unwrap();
+            std::fs::write(d.path().join(at).join("modprobe"), "").unwrap();
+            assert_eq!(modprobe_board_sensors(driver, d.path()).unwrap(), s(&["/usr/bin/pkexec", &format!("/{at}/modprobe"), "--", name]));
+        }
     }
 
     #[test]
@@ -351,8 +445,11 @@ mod tests {
         all.push(snapper_list("root", &known()).unwrap());
         all.push(snapper_delete("root", &known(), &[3]).unwrap());
         all.push(snapper_create("root", &known(), "x").unwrap());
-        all.push(modprobe_board_sensors());
-        const TOOLS: [&str; 6] = ["/usr/bin/paccache", "/usr/bin/pacman", "/usr/bin/journalctl", "/usr/bin/find", "/usr/bin/snapper", "/usr/bin/modprobe"];
+        all.extend(MODPROBE.iter().flat_map(|m| BoardDriver::ALL.map(|d| modprobe_with(m, d))));
+        all.push(service_start("example-sync.service").unwrap());
+        all.push(service_reset("example-sync.service").unwrap());
+        all.extend(BTRFS.iter().flat_map(|t| [btrfs_scrub_start(t, "/", &names(&["/"])).unwrap(), btrfs_scrub_cancel(t, "/", &names(&["/"])).unwrap()]));
+        const TOOLS: [&str; 10] = ["/usr/bin/systemctl", "/usr/bin/btrfs", "/usr/sbin/btrfs", "/usr/bin/paccache", "/usr/bin/pacman", "/usr/bin/journalctl", "/usr/bin/find", "/usr/bin/snapper", "/usr/bin/modprobe", "/usr/sbin/modprobe"];
         const SHELLS: [&str; 8] = ["sh", "bash", "dash", "zsh", "ksh", "fish", "busybox", "env"];
         for v in all {
             assert_eq!(v[0], "/usr/bin/pkexec", "{v:?}");
@@ -360,8 +457,10 @@ mod tests {
             for (i, a) in v.iter().enumerate() {
                 let base = a.rsplit('/').next().unwrap_or(a);
                 assert!(!SHELLS.contains(&base), "shell-like element {a:?} in {v:?}");
-                // `-c` only as snapper's own `-c <known config>`, never a shell's.
-                if a == "-c" && i > 0 {
+                // `-c` only as snapper's own `-c <known config>` or as the fixed idle class of a check, never a shell's.
+                if a == "-c" && BTRFS.contains(&v[1].as_str()) {
+                    assert_eq!(v[2..6], names(&["scrub", "start", "-c", "3"]), "{v:?}");
+                } else if a == "-c" && i > 0 {
                     assert_eq!(v[1], "/usr/bin/snapper", "{v:?}");
                     assert!(known().contains(v.get(i + 1).expect("a config follows -c")), "{v:?}");
                 }
@@ -370,11 +469,37 @@ mod tests {
     }
 
     #[test]
+    fn a_check_of_the_files_names_one_mount_of_the_apps_own_list_exactly() {
+        let known = names(&["/", "/mnt/my data"]);
+        assert_eq!(btrfs_scrub_start(BTRFS[0], "/mnt/my data", &known).unwrap(), s(&["/usr/bin/pkexec", "/usr/bin/btrfs", "scrub", "start", "-c", "3", "/mnt/my data"]));
+        assert_eq!(btrfs_scrub_cancel(BTRFS[1], "/", &known).unwrap(), s(&["/usr/bin/pkexec", "/usr/sbin/btrfs", "scrub", "cancel", "/"]));
+        for bad in ["/home", "/mnt/my data/", "//", "/./", "", "-B", "/mnt"] {
+            assert!(btrfs_scrub_start(BTRFS[0], bad, &known).is_err() && btrfs_scrub_cancel(BTRFS[0], bad, &known).is_err(), "{bad:?}");
+        }
+        // Not even from the list when it is no clean absolute path.
+        for odd in ["-B", "mnt", "/a/../b", "/a\nb"] {
+            assert!(btrfs_scrub_start(BTRFS[0], odd, &names(&[odd])).is_err(), "{odd:?}");
+        }
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(btrfs_tool(d.path()), None);
+        std::fs::create_dir_all(d.path().join("usr/sbin")).unwrap();
+        std::fs::write(d.path().join("usr/sbin/btrfs"), "").unwrap();
+        assert_eq!(btrfs_tool(d.path()), Some("/usr/sbin/btrfs"));
+    }
+
+    #[test]
     fn outcome_maps_126_and_127() {
         let o = |status, err: &str| Output { status, stdout: vec![], stderr: err.as_bytes().to_vec() };
         assert_eq!(outcome(&o(0, "")), Outcome::Done);
         assert_eq!(outcome(&o(126, "")), Outcome::Cancelled);
         assert_eq!(outcome(&o(127, "")), Outcome::NoAgent);
+        for said in ["Not authorized\n\nThis incident has been reported.", "No authentication agent found."] {
+            assert_eq!(outcome(&o(127, &format!("Error executing command as another user: {said}\n"))), Outcome::NoAgent);
+        }
+        // The same number when the program itself cannot be started: that has nothing to do with the password.
+        for said in ["Error accessing /usr/bin/x: No such file or directory", "Cannot run program x: No such file or directory", "Error executing /usr/bin/x: Permission denied"] {
+            assert_eq!(outcome(&o(127, &format!("{said}\n"))), Outcome::Failed(127, said.into()));
+        }
         assert_eq!(outcome(&o(2, " boom\n")), Outcome::Failed(2, "boom".into()));
     }
 }

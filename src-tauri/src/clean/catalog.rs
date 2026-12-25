@@ -25,6 +25,8 @@ pub enum Method {
     EmptyTrash,
     PaccacheOld,
     Orphans,
+    /// Runtimes, languages and graphics parts that Flatpak lists as unused.
+    FlatpakParts,
     JournalVacuum,
     /// Information only.
     None,
@@ -77,6 +79,7 @@ pub fn catalog(p: &Paths, cfg: &Config) -> Vec<CatalogEntry> {
     let all = vec![
         entry("pkg-cache", "Old package versions", "Older copies of programs that stay on disk after updates. The two newest versions of each installed program are kept, so you can still go back.", L, Method::PaccacheOld, &[]),
         entry("orphans", "Packages nothing needs any more", "No other installed program needs these any more. You may still use some of them yourself, such as developer tools, so look through the list first and tick only what you do not need.", C, Method::Orphans, &[]),
+        entry("flatpak-parts", "Flatpak parts no app uses", "Shared parts that came with Flatpak apps you no longer have, and older graphics parts. Flatpak gets them again by itself when an app needs them.", C, Method::FlatpakParts, &[]),
         c("aur-builds", "Build leftovers from community packages", "Source code and build folders that the package helpers paru and yay keep after installing community-made programs. They are downloaded again when needed.", L, &[".cache/paru/clone", ".cache/yay"], &[]),
         entry("journal", "System logs older than 4 weeks", "The size shown is the whole system log; only the part older than four weeks is removed.", L, Method::JournalVacuum, &[]),
         c("thumbnails", "Image preview thumbnails", "Small previews of your pictures made by the file manager. They are made again when you open a folder.", L, &[".cache/thumbnails"], &[]),
@@ -124,7 +127,7 @@ mod tests {
         let c = cat(&Config::default());
         let ids = |t: Tier| c.iter().filter(|e| e.tier == t).map(|e| e.id).collect::<Vec<_>>();
         assert_eq!(ids(Tier::Leftover), ["pkg-cache", "aur-builds", "journal", "thumbnails"]);
-        assert_eq!(ids(Tier::Choice), ["orphans", "trash"]);
+        assert_eq!(ids(Tier::Choice), ["orphans", "flatpak-parts", "trash"]);
         assert_eq!(
             ids(Tier::Optional),
             ["pip", "uv", "pnpm", "npm", "go-build", "electron", "playwright", "debuginfod", "zen", "firefox", "chromium", "chrome", "brave", "spotify", "gpu-shaders"]

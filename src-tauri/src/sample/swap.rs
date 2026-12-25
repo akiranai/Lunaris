@@ -104,23 +104,16 @@ pub struct SwappedList {
     pub cut_short: bool,
 }
 
-fn pretty(name: &str) -> String {
-    let n = name.strip_suffix("-bin").filter(|n| !n.is_empty()).unwrap_or(name);
-    let mut c = n.chars();
-    c.next().map_or_else(String::new, |f| f.to_uppercase().collect::<String>() + c.as_str())
-}
-
-/// The owner's programs holding the most swapped memory, grouped by program name. Reads
+/// The owner's programs holding the most swapped memory, grouped by program name (the names every list uses). Reads
 /// `/proc/<pid>/status` (`VmSwap`) of at most `MAX_PIDS` processes; other users' are skipped.
-pub fn top_swapped(root: &Path, my_uid: u32, limit: usize) -> SwappedList {
+pub fn top_swapped(root: &Path, my_uid: u32, limit: usize, names: &crate::procs::Names) -> SwappedList {
     let mut groups: HashMap<String, (usize, u64)> = HashMap::new();
+    let mut snap = None;
     let mut seen = 0usize;
     let mut cut_short = false;
     if let Ok(rd) = std::fs::read_dir(root) {
         for e in rd.flatten() {
-            if e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()).is_none() {
-                continue;
-            }
+            let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
             if seen >= MAX_PIDS {
                 cut_short = true;
                 break;
@@ -133,12 +126,12 @@ pub fn top_swapped(root: &Path, my_uid: u32, limit: usize) -> SwappedList {
             if uid != Some(my_uid) || swap == 0 {
                 continue;
             }
-            // Only processes that hold swap pay for the program-file lookup.
-            let name = std::fs::read_link(e.path().join("exe")).ok().and_then(|p| Some(crate::procs::clean_exe(&p).file_name()?.to_string_lossy().into_owned())).filter(|n| !n.is_empty()).or_else(|| get("Name").map(String::from)).unwrap_or_default();
+            // The look at who belongs to whom is only made when something is swapped out at all.
+            let name = names.of(snap.get_or_insert_with(|| names.snapshot(root)), pid).or_else(|| get("Name").map(crate::procs::pretty)).unwrap_or_default();
             if name.is_empty() {
                 continue;
             }
-            let g = groups.entry(pretty(&name)).or_insert((0, 0));
+            let g = groups.entry(name).or_insert((0, 0));
             g.0 += 1;
             g.1 += swap;
         }
@@ -205,10 +198,19 @@ mod tests {
         proc(r, "14", 1000, "kthread", None);
         proc(r, "15", 0, "rootd", Some(99_999));
         std::fs::create_dir_all(r.join("self")).unwrap();
-        let l = top_swapped(r, 1000, 5);
+        let names = crate::procs::Names::default();
+        let l = top_swapped(r, 1000, 5, &names);
         assert!(!l.cut_short);
         assert_eq!(l.programs, vec![SwappedProgram { name: "Game".into(), parts: 1, swapped_kb: 900 }, SwappedProgram { name: "Firefox".into(), parts: 2, swapped_kb: 800 }]);
-        assert_eq!(top_swapped(r, 1000, 1).programs.len(), 1);
+        assert_eq!(top_swapped(r, 1000, 1, &names).programs.len(), 1);
+    }
+
+    #[test]
+    fn swapped_programs_carry_the_names_of_the_other_lists() {
+        let t = crate::procs::trees::Tree::load("steam-game");
+        t.add("[5012] parent=5011 swap=300\ncomm=steamwebhelper\nexe=/home/maren/.local/share/Steam/steamrt64/steamwebhelper\n[5032] parent=5023 swap=900\ncomm=GameThread\nexe=/x/proton/files/bin/wine64-preloader\nargs=Z:\\g\\Example Racer\\Racer.exe\n[5030] parent=5023 swap=1\ncomm=wineserver\nexe=/x/proton/files/bin/wineserver\n");
+        let l = top_swapped(t.path(), 1000, 5, &crate::procs::Names::default());
+        assert_eq!(l.programs.iter().map(|p| (p.name.as_str(), p.parts, p.swapped_kb >> 10)).collect::<Vec<_>>(), [("Racer", 2, 901), ("Steam", 1, 300)]);
     }
 
     #[test]
@@ -217,7 +219,7 @@ mod tests {
         for i in 0..(MAX_PIDS + 50) {
             proc(d.path(), &(100 + i).to_string(), 1000, "p", Some(1));
         }
-        let l = top_swapped(d.path(), 1000, 5);
+        let l = top_swapped(d.path(), 1000, 5, &crate::procs::Names::default());
         assert!(l.cut_short);
         assert_eq!(l.programs[0].parts, MAX_PIDS);
     }

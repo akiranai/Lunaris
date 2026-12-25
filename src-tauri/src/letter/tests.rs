@@ -70,6 +70,7 @@ fn a_change_of_free_space_weighs_by_its_size_not_by_its_number() {
     // Everything else is counted as before.
     assert_eq!(weight(&ev(0, "updates", "Updated 40 packages, installed 2 packages")) - weight(&ev(0, "updates", "Updated 3 packages")), 37);
     assert_eq!(weight(&ev(0, "crashes", "example crashed")), 70);
+    assert_eq!((weight(&ev(0, "services", "Example session 1234 started failing")), weight(&ev(0, "services", "7 services started failing"))), (80, 87));
     assert_eq!(weight(&ev(0, "power", "Back on after 9 h")), 0);
 }
 

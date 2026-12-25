@@ -6,12 +6,12 @@ import { troubleBanner } from '../lib/trouble.js';
 import { call } from '../api.js';
 import { bytes } from '../lib/format.js';
 import { confirm } from '../lib/dialog.js';
-import { selections, summarise, itemsText, promptSentence, actionLabel, isGameRow, gameGroup, carryOver, forgetDone, keptText, clickPackage, packageTicked, sayAndDetail, heldLine, resultHead, resultWhat } from '../lib/cleanplan.js';
+import { selections, summarise, itemsText, promptSentence, actionLabel, isGameRow, gameGroup, carryOver, forgetDone, keptText, clickPackage, packageTicked, sayAndDetail, heldLine, resultHead, resultWhat, isList, listNoun, keyOf } from '../lib/cleanplan.js';
 
 const SECTIONS = [
   { tier: 'leftover', title: 'Leftovers', note: 'Safe to clear. Ticked for you.' },
   { tier: 'optional', title: 'Comes back by itself (costs a re-download)', note: 'Never ticked for you. Programs fetch these again when they need them.' },
-  { tier: 'choice', title: 'Only you can tell', note: 'Never ticked for you. What you clear here does not come back by itself, so look through it first.' },
+  { tier: 'choice', title: 'Only you can tell', note: 'Never ticked for you. Most of what you clear here does not come back by itself, so look through it first.' },
   { tier: 'protected', title: 'Protected', note: 'Kept safe. Lunaris never removes these.' },
 ];
 
@@ -189,21 +189,23 @@ function row(me, it) {
 
 function detailRow(me, it, d) {
   const li = h('li', 'cl-d');
-  if (it.id === 'orphans') {
+  if (isList(it)) {
     const lab = h('label', 'cl-dname');
     const box = h('input');
     box.type = 'checkbox';
-    box.dataset.pkg = d.name;
-    box.checked = packageTicked(it, me.ticked, me.excluded, d.name);
+    box.dataset.pkg = keyOf(d);
+    box.checked = packageTicked(it, me.ticked, me.excluded, keyOf(d));
     box.disabled = !!it.disabled_reason || me.busy;
     box.addEventListener('change', () => {
-      const next = clickPackage(it, me.ticked, me.excluded, d.name, box.checked);
+      const next = clickPackage(it, me.ticked, me.excluded, keyOf(d), box.checked);
       me.ticked = next.ticked;
       me.excluded = next.excluded;
       me.own.set(it.id, me.ticked.has(it.id));
       update(me);
     });
-    lab.append(box, h('span', null, d.name));
+    const name = h('span', null, d.name);
+    if (d.note) name.append(h('span', 'cl-dnote muted', d.note));
+    lab.append(box, name);
     li.append(lab);
   } else {
     li.append(h('span', 'cl-dname', d.name));
@@ -212,7 +214,7 @@ function detailRow(me, it, d) {
   return li;
 }
 
-/** A package that stays, with the reason. */
+/** A package or part that stays, with the reason. */
 function keptRow(k) {
   const li = h('li', 'cl-d cl-kept');
   const name = h('span', 'cl-dname');
@@ -235,10 +237,10 @@ function update(me) {
     c.disabled = me.busy || !!it?.disabled_reason;
     c.checked = me.ticked.has(it?.id) && !it?.disabled_reason;
   }
-  const orphans = me.preview.items.find((i) => i.id === 'orphans');
   for (const c of me.list.querySelectorAll('input[data-pkg]')) {
-    c.disabled = me.busy || !!orphans?.disabled_reason;
-    c.checked = !!orphans && packageTicked(orphans, me.ticked, me.excluded, c.dataset.pkg);
+    const it = me.preview.items.find((i) => i.id === c.closest('.cl-row').dataset.id);
+    c.disabled = me.busy || !!it?.disabled_reason;
+    c.checked = !!it && packageTicked(it, me.ticked, me.excluded, c.dataset.pkg);
   }
 }
 
@@ -309,9 +311,9 @@ function dialogBody(me, sum, described, prompts) {
     const li = h('li');
     const top = h('div', 'cl-dlg-top');
     let shown = sizeText(it);
-    if (it.id === 'orphans' && s.exclude.length) {
+    if (isList(it) && s.exclude.length) {
       const n = it.details.length - s.exclude.length;
-      shown = `${n} of ${it.details.length} packages`;
+      shown = `${n} of ${listNoun(it, it.details.length)}`;
     }
     top.append(h('b', null, it.label), h('span', 'num muted', shown));
     li.append(top);

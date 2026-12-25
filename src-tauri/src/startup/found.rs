@@ -23,20 +23,22 @@ pub struct LineCheck {
     pub includes_unread: bool,
 }
 
-/// Whether one word of a command is this program: its installed path, or a path/name ending in `lunaris`.
+/// Whether one word of a command is this program: its installed path, or a path/name ending in `lunaris` (a full
+/// path only when something is there).
 fn is_me(word: &str, exe: Option<&Path>, home: &Path) -> bool {
     let w = word.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ',' | ';' | '{' | '}'));
     if w.is_empty() {
         return false;
     }
-    let expanded = match w.strip_prefix("~/") {
+    let expanded = match ["~/", "$HOME/", "${HOME}/", "%h/"].iter().find_map(|h| w.strip_prefix(h)) {
         Some(rest) => home.join(rest),
         None => Path::new(w).to_path_buf(),
     };
     if exe.is_some_and(|e| crate::procs::clean_exe(e) == expanded) {
         return true;
     }
-    expanded.file_name().is_some_and(|n| n == "lunaris") && !expanded.is_dir()
+    // A line for a copy that is gone starts nothing.
+    expanded.file_name().is_some_and(|n| n == "lunaris") && !expanded.is_dir() && (!expanded.is_absolute() || expanded.is_file())
 }
 
 /// Words that only wrap or start a command, matched whole (never as part of a longer word).
@@ -114,7 +116,7 @@ fn autostart_entry(dir: &Path, exe: Option<&Path>, home: &Path) -> Option<String
     let mut names: Vec<String> = std::fs::read_dir(dir).ok()?.flatten().filter_map(|e| e.file_name().to_str().map(String::from)).filter(|n| autostart::valid_file_name(n)).collect();
     names.sort();
     names.into_iter().find(|n| {
-        autostart::read_entry(&dir.join(n)).is_some_and(|t| autostart::key_of(&t, "Hidden").as_deref() != Some("true") && autostart::key_of(&t, "Exec").is_some_and(|x| mentions_me(&x, exe, home)))
+        autostart::read_entry(&dir.join(n)).is_some_and(|t| autostart::key_of(&t, "Hidden").as_deref() != Some("true") && autostart::key_of(&t, "Exec").is_some_and(|x| mentions_me(&x, exe, home) && autostart::program_is_there(&x)))
     })
 }
 
@@ -124,7 +126,7 @@ pub fn check(paths: &Paths, exe: Option<&Path>, honoured: Option<bool>, system_a
     if let Some(file) = hypr::find_config(&config_base) {
         if let Ok(r) = hypr::read_hypr_full(&file) {
             includes_unread = !r.includes.is_empty();
-            if r.lines.iter().any(|l| !l.off && mentions_me(&l.text, exe, &paths.home)) {
+            if r.lines.iter().any(|l| mentions_me(&l.text, exe, &paths.home)) {
                 return LineCheck { found: Some(Found { kind: "desktop", place: tilde(&file, &paths.home) }), includes_unread };
             }
         }
@@ -144,7 +146,7 @@ pub fn check(paths: &Paths, exe: Option<&Path>, honoured: Option<bool>, system_a
 }
 
 pub fn check_real(paths: &Paths, honoured: Option<bool>) -> LineCheck {
-    check(paths, std::env::current_exe().ok().as_deref(), honoured, Path::new(SYSTEM_AUTOSTART))
+    check(paths, crate::paths::own_program().as_deref(), honoured, Path::new(SYSTEM_AUTOSTART))
 }
 
 #[cfg(test)]
@@ -160,6 +162,11 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = Paths::under(d.path());
         std::fs::create_dir_all(d.path().join(".config/hypr")).unwrap();
+        // This copy of the program, and another one.
+        for dir in [".local/bin", "executables"] {
+            std::fs::create_dir_all(d.path().join(dir)).unwrap();
+            std::fs::write(d.path().join(dir).join("lunaris"), "").unwrap();
+        }
         if let Some(l) = lua {
             std::fs::write(d.path().join(".config/hypr/hyprland.lua"), l).unwrap();
         }
@@ -176,21 +183,24 @@ mod tests {
 
     #[test]
     fn compositor_lines_table() {
-        let cases: [(&str, bool); 16] = [
+        let cases: [(&str, bool); 19] = [
             ("hl.exec_cmd(\"~/.local/bin/lunaris --hidden\")\n", true),
             ("hl.exec_cmd(\"lunaris --hidden\")\n", true),
             ("hl.exec_cmd(\n  \"lunaris --hidden\"\n)\n", true),
             ("-- hl.exec_cmd(\"lunaris --hidden\")\n", false),
             ("hl.exec_cmd(\"lunaris-helper\")\n", false),
             ("hl.exec_cmd(\"example-bar\")\n", false),
-            ("hl.exec_cmd(\"/opt/other/bin/lunaris --hidden\")\n", true),
+            ("hl.exec_cmd(\"~/executables/lunaris --hidden\")\n", true),
+            ("hl.exec_cmd(\"$HOME/executables/lunaris --hidden\")\n", true),
+            ("hl.exec_cmd(\"$HOME/gone/lunaris --hidden\")\n", false),
+            ("hl.exec_cmd(\"/opt/gone/bin/lunaris --hidden\")\n", false), // it starts nothing
             ("--[[\nhl.exec_cmd(\"lunaris\")\n]]\nhl.exec_cmd(\"x\")\n", false),
             ("hl.exec_cmd(\"env A=1 lunaris --hidden\") -- start\n", true),
             ("hl.exec_cmd(\"notify-send lunaris\")\n", false),
             ("hl.exec_cmd(\"sh -c 'echo lunaris'\")\n", false),
             ("hl.exec_cmd(\"foo=bar lunaris\")\n", true),
             ("hl.exec_cmd(\"[workspace 1 silent] lunaris --hidden\")\n", true),
-            ("hl.exec_cmd(\"/x/executables/lunaris\")\n", true),
+            ("hl.exec_cmd(\"$MY_FOLDER/lunaris\")\n", true), // not known where that is
             ("hl.exec_cmd(\"uwsm app -- lunaris --hidden\")\n", true),
             ("hl.exec_cmd(\"/x/executables/other\")\n", false),
         ];
@@ -207,7 +217,7 @@ mod tests {
         assert_eq!(run(&h, Some(false)).found.unwrap().kind, "desktop");
         std::fs::write(h.d.path().join(".config/hypr/hyprland.conf"), "# exec-once = lunaris\n").unwrap();
         assert!(run(&h, Some(false)).found.is_none());
-        for (line, want) in [("exec-once=lunaris --hidden", true), ("exec-once = [workspace 1 silent] lunaris --hidden", true), ("exec-once = notify-send lunaris", false), ("exec-once = /x/executables/lunaris", true)] {
+        for (line, want) in [("exec-once=lunaris --hidden", true), ("exec-once = [workspace 1 silent] lunaris --hidden", true), ("exec-once = notify-send lunaris", false), ("exec-once = ~/executables/lunaris", true), ("exec-once = /x/executables/lunaris", false)] {
             std::fs::write(h.d.path().join(".config/hypr/hyprland.conf"), format!("{line}\n")).unwrap();
             assert_eq!(run(&h, Some(false)).found.is_some(), want, "{line}");
         }
@@ -222,6 +232,11 @@ mod tests {
         assert!(none.found.is_none() && none.includes_unread);
         assert_eq!(run(&h, Some(true)).found.unwrap().kind, "autostart");
         assert_eq!(run(&h, None).found.unwrap().kind, "autostart");
+        // As a version before 0.2 wrote it after an update, and one for a copy that is gone: they start nothing.
+        for exec in [format!("\"{} (deleted)\" --hidden", exe(&h).display()), "/opt/gone/lunaris --hidden".to_string()] {
+            std::fs::write(h.p.autostart_dir.join("lunaris.desktop"), format!("[Desktop Entry]\nExec={exec}\n")).unwrap();
+            assert!(run(&h, Some(true)).found.is_none(), "{exec}");
+        }
     }
 
     #[test]
@@ -232,6 +247,9 @@ mod tests {
         std::fs::write(units.join("lunaris.service"), "[Service]\nExecStart=%h/.local/bin/lunaris --hidden\n").unwrap();
         assert!(run(&h, Some(false)).found.is_none(), "present but not switched on");
         std::os::unix::fs::symlink(units.join("lunaris.service"), units.join("default.target.wants/lunaris.service")).unwrap();
+        std::fs::write(units.join("lunaris.service"), "[Service]\nExecStart=%h/gone/lunaris --hidden\n").unwrap();
+        assert!(run(&h, Some(false)).found.is_none(), "its program is gone");
+        std::fs::write(units.join("lunaris.service"), "[Service]\nExecStart=%h/executables/lunaris --hidden\n").unwrap();
         let f = run(&h, Some(false)).found.unwrap();
         assert_eq!((f.kind, f.place.as_str()), ("service", "lunaris.service"));
     }

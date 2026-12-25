@@ -23,6 +23,12 @@ export function stepper(step, ended = false) {
   return STEPS.map((s) => ({ ...s, status: s.n < at ? 'done' : s.n === at ? (ended ? 'stopped' : 'now') : 'todo' }));
 }
 
+/** Where a conversion under way stands, for its card on Extra tools; '' when there is none. */
+export function underWay(card) {
+  const s = STEPS.find((x) => x.n === card?.step);
+  return s ? `A conversion is under way. Step ${s.n} of ${STEPS.length}: ${s.label}.` : '';
+}
+
 /** 0..1 for the bar: by bytes when known, else by files; null when nothing is known yet. */
 export function fraction(p) {
   if (!p) return null;

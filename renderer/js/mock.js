@@ -4,7 +4,7 @@ const handlers = {};
 // ---- Overview (task 4): a sanitised real sample, jittered once a second ----
 const baseSample = {
   t_ms: 0,
-  cpu: { load_pct: 14, per_thread: [4, 8, 4, 6, 14, 12, 6, 8, 4, 7, 58, 11, 22, 9, 3, 4], temp_c: 52.4, freq_mhz: 4912, watts: null, model: 'AMD Ryzen 7 7800X3D 8-Core Processor' },
+  cpu: { load_pct: 14, per_thread: [4, 8, 4, 6, 14, 12, 6, 8, 4, 7, 58, 11, 22, 9, 3, 4], temp_c: 52.4, freq_mhz: 4912, watts: null, model: 'AMD Ryzen 7 9700X 8-Core Processor' },
   gpus: [
     { name: 'NVIDIA GeForce RTX 4080', kind: 'discrete', load_pct: 25, temp_c: 39, watts: 83.11, clock_mhz: 2520, vram_used_mb: 5052, vram_total_mb: 24564, volts: null, power_limit_w: 450 },
     { name: 'AMD Radeon Graphics', kind: 'integrated', load_pct: 0, temp_c: 57, watts: 0.061, clock_mhz: 600, vram_used_mb: 15, vram_total_mb: 512, volts: 1.225 },
@@ -27,23 +27,44 @@ const baseSample = {
     { kind: 'mouse', percent: 67, level_word: null, status: 'Discharging', is_peripheral: true, model: 'MX Master 3S', maker: 'Logitech', label: 'Logitech MX Master 3S' },
   ],
   locked: [
-    { id: 'cpu_watts', reason: 'Processor power use can only be read by an administrator on this computer.' },
-    { id: 'fans', reason: 'This computer does not report fan speeds.' },
-    { id: 'board_volts', reason: 'This computer does not report motherboard voltages.' },
+    { id: 'cpu_watts', can_unlock: true, reason: 'Processor power use can only be read by an administrator on this computer.' },
+    { id: 'fans', can_unlock: true, reason: "The board's fan speeds need a sensor driver that is not loaded." },
+    { id: 'board_volts', can_unlock: true, reason: "The board's voltages need a sensor driver that is not loaded." },
   ],
   fans: [],
   volts: [],
   uptime_secs: 12480,
 };
 
-// `?batteries=mouse`, `?batteries=gamepad,headset`: only those; `?batteries=none`: none; `?laptop`: the computer has one too.
+// `?batteries=mouse`, `?batteries=gamepad,headset`: only those; `?batteries=none`: none; `?laptop`: the computer has one
+// too (`?laptop=charging`, `limit`, `low`, `two`).
+const mockOwn = (more = {}) => ({ secs_left: null, plugged_in: true, health_pct: 81, limit_pct: null, level_all: 62, count: 1, ...more });
+const mockLaptop = {
+  battery: [[62, 'Discharging', { plugged_in: false, secs_left: 7900 }]],
+  charging: [[62, 'Charging', {}]],
+  limit: [[80, 'Not charging', { limit_pct: 80 }]],
+  low: [[12, 'Discharging', { plugged_in: false, secs_left: 1450 }]],
+  two: [[62, 'Not charging', { plugged_in: false, secs_left: 11300, count: 2 }], [48, 'Discharging', { plugged_in: false, secs_left: 11300, count: 2, health_pct: 93 }]],
+};
 const mockBatteries = () => {
   const q = new URLSearchParams(location.search);
   const only = q.get('batteries');
   const list = baseSample.batteries.filter((b) => !only || only.split(',').includes(b.kind));
-  if (q.has('laptop')) list.unshift({ kind: 'computer', percent: 91, level_word: null, status: 'Charging', is_peripheral: false, model: null, maker: null, label: 'Battery' });
+  const own = q.has('laptop') ? mockLaptop[q.get('laptop')] ?? mockLaptop.battery : [];
+  list.unshift(...own.map(([percent, status, more], i) => ({ kind: 'computer', percent, level_word: null, status, is_peripheral: false, model: 'EX0123', maker: 'Example', label: own.length > 1 ? `Laptop battery ${i + 1}` : 'Laptop battery', own: mockOwn(more) })));
   return structuredClone(list);
 };
+
+// `?cards=asleep`: a laptop's second card sleeps; `?cards=intel`, `arc`, `virtual`: only a card that does not tell everything.
+const NO_READINGS = { load_pct: null, temp_c: null, watts: null, clock_mhz: null, vram_used_mb: null, vram_total_mb: null, volts: null, power_limit_w: null, asleep: false, missing: null };
+const mockIntel = { ...NO_READINGS, name: 'Intel Iris Xe Graphics', kind: 'integrated', clock_mhz: 350, missing: 'These graphics give no load, temperature or power reading here.' };
+const mockCards = {
+  asleep: [{ ...NO_READINGS, name: 'NVIDIA GeForce RTX 4060 Laptop GPU', kind: 'discrete', asleep: true }, mockIntel],
+  intel: [mockIntel],
+  arc: [{ ...NO_READINGS, name: 'Intel Arc A770', kind: 'discrete', temp_c: 47, watts: 38.4, clock_mhz: 2100, volts: 0.912, power_limit_w: 190, missing: 'This card gives no load or video memory reading here.' }],
+  virtual: [{ ...NO_READINGS, name: 'Virtio 1.0 GPU', kind: 'other', missing: 'Lunaris gets no readings from these graphics.' }],
+};
+const mockCard = () => new URLSearchParams(location.search).get('cards');
 
 let tick = 0;
 function mockSample() {
@@ -57,10 +78,13 @@ function mockSample() {
   s.gpus[0].watts += wave(10, 4);
   s.io.write_bps = Math.max(0, s.io.write_bps + wave(8e6, 2));
   s.uptime_secs += tick;
+  if (mockCards[mockCard()]) s.gpus = structuredClone(mockCards[mockCard()]);
   const mq = new URLSearchParams(location.search);
   if (mq.get('pressure')) s.mem.pressure_level = mq.get('pressure');
   if (mq.get('swap') === 'disk') { s.mem.swap_kind = 'disk'; s.mem.swap_used_kb = 12_000_000; }
   s.batteries = mockBatteries();
+  // `?nofans=1` is a computer whose fans no driver can show.
+  if (mq.has('nofans')) s.locked = [{ id: 'fans', can_unlock: false, reason: 'This computer does not report fan speeds.' }, { id: 'board_volts', can_unlock: false, reason: 'This computer does not name motherboard voltages.' }];
   // `?sensors=1` starts with the fan and voltage sensors unlocked.
   if (mockUnlocked || new URLSearchParams(location.search).has('sensors')) {
     s.fans = mockFans.map((f) => {
@@ -83,7 +107,7 @@ function mockHistory() {
   return Array.from({ length: 300 }, (_, i) => ({
     t_ms: now - (299 - i) * 1000,
     cpu: Math.max(2, 14 + Math.sin(i / 9) * 9 + Math.sin(i / 2.3) * 3),
-    gpu: i < 40 ? null : Math.max(1, 25 + Math.sin(i / 14) * 18),
+    gpu: i < 40 || (mockCard() && (mockCard() !== 'asleep' || i < 120 || i > 190)) ? null : Math.max(1, 25 + Math.sin(i / 14) * 18),
   }));
 }
 
@@ -149,7 +173,7 @@ const mockPast = (how, hoursAgo, n, again) => ({ how, last_us: (Date.now() - hou
 const mockLogsNone = () => ({ crashes: [], crashes_known: LOGS_MODE !== 'unread', failed: [], failed_unread: LOGS_MODE === 'unread' ? ['system', 'user'] : [], groups: [], ignored: 0, truncated: false, readable: true, note: null, past_cut: LOGS_MODE === 'cut' });
 const mockLogsPrevious = () => ({
   ...mockLogsNone(),
-  crashes: [{ id: '3-3', time_s: Math.floor(Date.now() / 1000) - 30 * 3600, exe: '/usr/bin/example-viewer', signal: 'SIGSEGV' }],
+  crashes: [{ id: '3-3', time_s: Math.floor(Date.now() / 1000) - 30 * 3600, exe: '/usr/bin/example-viewer', signal: 'SIGSEGV', why: 'crashed: it used memory that was not its own' }],
   failed: [
     { name: 'user@1234.service', scope: 'system', description: 'User Manager for UID 1234', past: mockPast('slow', 25, 1, false) },
     { name: 'example-sync.service', scope: 'system', description: 'Example sync job', past: mockPast('start', 29, 1, false) },
@@ -158,17 +182,44 @@ const mockLogsPrevious = () => ({
 });
 handlers.logs_summary = (a) => LOGS_MODE && LOGS_MODE !== 'cut' ? mockLogsNone() : a?.range === 'previous_boot' ? mockLogsPrevious() : ({
   crashes: [
-    { id: '1-1', time_s: Math.floor(Date.now() / 1000) - 5400, exe: '/usr/bin/example-daemon', signal: 'SIGABRT' },
-    { id: '2-2', time_s: Math.floor(Date.now() / 1000) - 86400, exe: '/usr/bin/python3.14', signal: 'SIGSEGV' },
+    { id: '1-1', time_s: Math.floor(Date.now() / 1000) - 5400, exe: '/usr/bin/example-daemon', signal: 'SIGABRT', why: 'stopped after an error' },
+    { id: '2-2', time_s: Math.floor(Date.now() / 1000) - 86400, exe: '/usr/bin/python3.14', signal: 'SIGSEGV', why: 'crashed: it used memory that was not its own' },
   ],
   failed: [
-    { name: 'example-sync.service', scope: 'system', description: 'Example sync job' },
+    ...(mockCleared ? [] : [{ name: 'example-sync.service', scope: 'system', description: 'Example sync job' }]),
+    { name: 'systemd-cryptsetup@example.service', scope: 'system', description: 'Cryptography Setup for example' },
     { name: 'example-launcher.service', scope: 'user', description: 'Example launcher entries' },
+    { name: 'example-launcher.path', scope: 'user', description: 'Example launcher folder' },
   ],
   groups: mockGroups().filter((g) => !mockIgnored.includes(g.key)),
   crashes_known: true, failed_unread: [], ignored: mockIgnored.length,
-  truncated: false, readable: true, note: null,
+  truncated: false, since_us: null, left_out: null, readable: true, note: null,
 });
+// "Try again" for a failed service: one may, one is careful, one is not offered. `?again=fails`, `closed`, `limit`: how it goes.
+const AGAIN_MODE = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('again') : null;
+// `?again=cleared`: the second password window is closed, so Lunaris alone still knows about it.
+let mockCleared = false;
+handlers.services_look = () => [
+  { scope: 'system', name: 'example-sync.service', title: 'Example sync job', cleared: mockCleared, offer: true, why_not: null, note: mockCleared ? 'It failed earlier. The mark that held it back is cleared, but it is still off.' : null },
+  { scope: 'system', name: 'systemd-cryptsetup@example.service', offer: false, why_not: 'It unlocks an encrypted drive while the PC starts. Starting it again could cut the drive off.', note: null },
+  { scope: 'user', name: 'example-launcher.service', offer: true, why_not: null, note: 'It was started too often in a short time, so the system stopped trying. Its last run itself ended without an error. What starts it by itself (example-launcher.path) has failed too. Until that one is started again as well, it does not run by itself.' },
+  { scope: 'user', name: 'example-launcher.path', offer: true, why_not: null, note: 'It watches a file or folder and starts “Example launcher entries”. That one was started too often in a short time, so the system stopped both. If it happens again, this stops again too.' },
+];
+handlers.service_ask = ({ scope, name }) => {
+  const row = handlers.services_look().find((r) => r.scope === scope && r.name === name);
+  if (!row?.offer) throw 'It is no longer on the list of failed services, so nothing was started.';
+  const [sys, reset] = [scope === 'system', ['limit', 'cleared'].includes(AGAIN_MODE) && !mockCleared];
+  const line = (what) => `${sys ? '/usr/bin/pkexec /usr/bin/systemctl' : 'systemctl --user'} ${what} -- ${name}`;
+  const commands = [...(reset ? [line('reset-failed')] : []), line(sys ? '--no-block --no-ask-password start' : '--no-block start')];
+  return { token: `mock-again-${scope}:${name}`, scope, name, title: sys ? 'Example sync job' : 'Example launcher entries', warning: name === 'example-launcher.service' ? 'It does one job and ends, and something else starts it when a file changes. Starting it does that job now.' : null, note: row.note, along: sys ? ['Example sync helper (example-sync-helper.service)'] : [], then: [], on_failure: [], reset, prompts: sys ? commands.length : 0, commands };
+};
+handlers.service_start = async ({ token }) => {
+  await new Promise((r) => setTimeout(r, 1500));
+  if (AGAIN_MODE === 'cleared') { mockCleared = true; return { went: 'prompt_closed', text: 'The password window was closed, so it was not started. The mark that held it back is cleared, but it is still off.', line: null }; }
+  if (AGAIN_MODE === 'closed') return { went: 'prompt_closed', text: 'The password window was closed, so nothing was started.', line: null };
+  if (AGAIN_MODE === 'fails') return { went: 'failed_again', text: 'It failed again.', line: 'example-sync: cannot open /etc/example-sync.conf: No such file or directory' };
+  return token.includes('launcher.service') ? { went: 'finished', text: 'It did its work without an error.', line: null } : { went: 'running', text: 'It is running again.', line: null };
+};
 handlers.logs_raw = (a) => {
   const k = a?.beforeCursor ? Number(a.beforeCursor.split('-')[0].slice(1)) + 1 : 0;
   return { entries: mockEntries(k), next_cursor: k < 2 ? `r${k}-199` : null, readable: true };
@@ -183,8 +234,9 @@ handlers.logs_ignore = (a) => { mockIgnored.push(a.key); };
 handlers.logs_unignore = (a) => { mockIgnored = mockIgnored.filter((k) => k !== a.key); };
 handlers.logs_ignore_many = (a) => { for (const k of a.keys) if (!mockIgnored.includes(k)) mockIgnored.push(k); };
 
-// ---- Check everything (version 7): the Rust fixture's piles (0 / 2 / 4 / 2, one ignored) plus a folded out-of-memory
-// report, a folded kernel warning and loose pieces of a kernel report (so 0 / 4 / 4 / 3) ----
+// ---- Check everything (version 7): the Rust fixture's piles (0 / 1 / 5 / 2, one ignored, with a busier
+// firewall) plus a folded out-of-memory report, a folded kernel warning, a program that was forced to close, loose pieces
+// of a kernel report and a program with five unknown messages (so 0 / 4 / 5 / 8) ----
 let mockCheckId = 0;
 function mockCheckFindings() {
   const now = Date.now() * 1000;
@@ -192,7 +244,7 @@ function mockCheckFindings() {
   const step = (label) => ({ kind: 'by_hand', label, page: null, arg: null, text: null, action: null, unit: null });
   const plain = { facts: [], missing: [], steps: [], samples: [], can_ignore: false, verdict: null };
   const f = (id, pile, title, o) => ({
-    id, pile, by: pile === 'unsure' ? 'none' : 'lunaris', title, title_is_line: false, reason: null, count: 1, first_us: ago(60), last_us: ago(5), source: 'kernel', sample: '', last_cursor: `chk-${id}`, keys: [`kernel\u001f${id}`],
+    id, pile, by: pile === 'unsure' ? 'none' : 'lunaris', title, title_is_line: false, reason: null, count: 1, first_us: ago(60), last_us: ago(5), source: 'kernel', priority: 4, sample: '', last_cursor: `chk-${id}`, keys: [`kernel\u001f${id}`],
     ...o,
     card: { title, what: '', impact: '', timing: (o.count ?? 1) > 1 ? 'two bursts today: 14:20, 17:04; quiet since 17:04' : 'once, at 17:04', ...plain, verdict: pile === 'unsure' ? null : pile, ...(o.card ?? {}) },
   });
@@ -221,13 +273,23 @@ function mockCheckFindings() {
         samples: ['usb 7-4-port2: over-current condition', 'usb 6-4-port2: over-current condition'],
       },
     }),
-    f('snapshot_notice', 'look', 'The snapshot tool reported a problem', {
-      count: 2, source: 'limine-snapper-sync', last_us: ago(190), sample: 'Snapshot limit mismatch: 13 Snapper snapshots exceed configured MAX_SNAPSHOT_ENTRIES=8',
+    f('snapshot_menu', 'harmless', 'The start-up menu leaves out older snapshots', {
+      count: 2, source: 'limine-snapper-sync', last_us: ago(190), sample: 'Snapshot limit mismatch: 13 Snapper snapshots exceed configured MAX_SNAPSHOT_ENTRIES=8', reason: 'Only the list in the menu is kept short; no snapshot is deleted for it.',
       card: {
-        what: 'The tool that lists your restore points in the boot menu found more snapshots than its limit allows.',
-        impact: 'Older restore points may be missing from the boot menu until the limit or the number of snapshots is changed.',
+        what: 'There are more snapshots (saved copies of the system that you can go back to) than the start-up menu is set to show, so it lists only the newest ones.',
+        impact: 'Only the list in the menu is kept short; no snapshot is deleted for it. To see more of them when the computer starts, raise MAX_SNAPSHOT_ENTRIES in the settings of limine-snapper-sync.',
         steps: [{ kind: 'open_page', label: 'Open Snapshots to see how many there are', page: 'snapshots', arg: null, text: null, action: null, unit: null }],
-        samples: ['Snapshot limit mismatch: 13 Snapper snapshots exceed configured MAX_SNAPSHOT_ENTRIES=8'],
+        samples: ['Snapshot limit mismatch: 13 Snapper snapshots exceed configured MAX_SNAPSHOT_ENTRIES=8'], can_ignore: true,
+      },
+    }),
+    f('stop_timeout', 'look', 'A program had to be forced to close', {
+      count: 2, source: 'systemd', last_us: ago(260), sample: "user@1000.service: State 'stop-sigterm' timed out. Killing.",
+      card: {
+        what: 'The system asked a program or a service to close, for example because the computer was switching off. It did not close in time, so the system ended it.',
+        impact: 'Switching off can take a minute and a half longer. Anything that program had not saved can be lost.',
+        facts: ['The log has 2 more lines with details of it. They are part of this finding, not separate messages; "Show in the log" opens them.'],
+        steps: [step('The line names what was closed. If it is "user@" or "session", it was one of the programs you had open: close them yourself before you switch the computer off, and see whether it still takes so long.')],
+        samples: ["user@1000.service: State 'stop-sigterm' timed out. Killing."],
       },
     }),
     f('inhibit_unsupported', 'harmless', 'A program asked for more than the desktop allows', {
@@ -242,9 +304,13 @@ function mockCheckFindings() {
       count: 6, source: 'several programs', last_us: ago(55), sample: 'Failed to apply scheduling attributes to thread 4327: Operation not permitted', reason: 'A priority request was refused; the program carries on at normal priority.', keys: ['WebKitWebProcess\u001fsched', 'lunaris\u001fsched', 'example-app\u001fsched'],
       card: { what: 'A program asked the system to run one of its threads at a higher priority, and the system said no.', impact: 'A priority request was refused; the program carries on at normal priority.', samples: ['Failed to apply scheduling attributes to thread 4327: Operation not permitted'], can_ignore: true },
     }),
-    f('firewall_block', 'harmless', 'The firewall turned a connection away', {
-      count: 8, last_us: ago(140), sample: '[UFW BLOCK] IN=eno1 OUT= MAC=... SRC=192.168.1.20 DST=224.0.0.251 PROTO=UDP SPT=5353 DPT=5353', reason: 'This is the firewall doing its job; other devices on the network often probe each other like this.', keys: ['kernel\u001f[UFW BLOCK] v4', 'kernel\u001f[UFW BLOCK] v6'],
-      card: { what: 'The firewall stopped a connection that nobody here asked for.', impact: 'This is the firewall doing its job; other devices on the network often probe each other like this.', samples: ['[UFW BLOCK] IN=eno1 OUT= MAC=... SRC=192.168.1.20 DST=224.0.0.251 PROTO=UDP SPT=5353 DPT=5353'], can_ignore: true },
+    f('firewall_block', 'harmless', 'The firewall blocked 4,262 connection attempts', {
+      count: 4262, last_us: ago(3), reason: 'That is its job.', keys: ['kernel\u001f[UFW BLOCK] v4', 'kernel\u001f[UFW BLOCK] v6'],
+      card: {
+        what: 'The firewall (the guard that decides which network traffic may come in) turned these away. They usually come from other devices that look around on the network.',
+        impact: 'That is its job. Only if a program or a device of yours cannot connect could the firewall be the reason.',
+        facts: ['There may have been more: many firewalls write down only a few in a minute.', 'The addresses in these lines are left out here. "Show in the log" opens the lines themselves.'], can_ignore: true,
+      },
     }),
     f('oom', 'look', 'The computer ran out of memory', {
       last_us: ago(120), sample: 'Out of memory: Killed process 4242 (example-app) total-vm:9382712kB, anon-rss:4936000kB, file-rss:2268kB, shmem-rss:0kB, UID:1000 pgtables:12056kB oom_score_adj:200', keys: ['kernel\u001foom-kill:constraint'],
@@ -279,7 +345,7 @@ function mockCheckFindings() {
       count: 5, last_us: ago(700), sample: ' kthread+0xfd/0x130', keys: ['kernel\u001fkthread+<hex>/<hex>', 'kernel\u001fCall Trace:'],
       card: {
         title: 'Pieces of a kernel report',
-        what: 'These lines are parts of a longer report the kernel (the core of the system) writes when something goes wrong, such as the chain of function calls that led there or a table of memory use. The line that starts the report is not among the warnings of this time, so Lunaris cannot say what the report was about.',
+        what: 'These lines are parts of a longer report the kernel (the core of the system) writes when something goes wrong, such as the chain of function calls that led there or a table of memory use. Lunaris could not tell which message they belong to, so it cannot say what the report was about.',
         impact: 'On their own these lines do not say whether it matters. "Show in the log" opens them with the lines around them, where the start of the report may be.',
         samples: [' kthread+0xfd/0x130', ' </TASK>', 'Call Trace:'],
       },
@@ -288,6 +354,11 @@ function mockCheckFindings() {
       title_is_line: true, count: 3, source: 'python', last_us: ago(75), sample: "file:///home/demo/example-app/qml/Main.qml:41: TypeError: Cannot read property 'width' of null", keys: ['python\u001fqml'],
       card: { title: "file:///home/demo/example-app/qml/Main.qml:41: TypeError: Cannot read property 'width' of …", what: 'Lunaris does not recognise this message, and it does not guess what it means.', impact: 'Lunaris cannot say whether it matters. The lines below are what to look up.', timing: 'once, at 16:45', samples: ["file:///home/demo/example-app/qml/Main.qml:41: TypeError: Cannot read property 'width' of null"] },
     }),
+    // One program with several: they share a row.
+    ...['Shader cache version 7 does not match, building it again', "Could not open '/usr/share/example-game/music/menu.ogg'", 'Controller 1: no mapping found, using the default one', 'Overlay: connection refused, trying again in 30 s', 'Save slot 3 is empty'].map((line, i) => f(`g${i}`, 'unsure', line, {
+      title_is_line: true, count: i === 3 ? 14 : 1, source: 'example-game', last_us: ago(90 + i * 7), sample: line, keys: [`example-game\u001f${i}`],
+      card: { title: line, what: 'Lunaris does not recognise this message, and it does not guess what it means.', impact: 'Lunaris cannot say whether it matters. The lines below are what to look up.', samples: [line] },
+    })),
     f('u2', 'unsure', 'QVariant::load: unknown user type with name effects).', {
       title_is_line: true, source: 'example-tool', last_us: ago(500), sample: 'QVariant::load: unknown user type with name effects).', keys: ['example-tool\u001fqvariant'],
       card: { title: 'QVariant::load: unknown user type with name effects).', what: 'Lunaris does not recognise this message, and it does not guess what it means.', impact: 'Lunaris cannot say whether it matters. The lines below are what to look up.', timing: 'once, at 09:40', samples: ['QVariant::load: unknown user type with name effects).'] },
@@ -298,7 +369,8 @@ function mockCheckFindings() {
 // the owner's text only after the installed Claude Code version passed its probe). `?ask=off` shows the switched-off
 // build: every command that could build or send a question refuses, and the page draws no Claude control. With the
 // default, the first Send shows "Checking Claude Code first…" (no version has passed the probe yet); `?ask=kept` also
-// keeps three answers and counts as probed; `?ask=probefail` ends the first Send at the probe;
+// keeps three answers and counts as probed; `?ask=probefail` ends the first Send at the probe (the next one says it
+// from memory until "Try again"); `?ask=newown` asks about new add-ons of Claude Code's own first, then answers;
 // `?ask=unreadable|missing|offline|signin|slow|unsafe` picks how Send ends. `?ask=offkept` is off with answers handed
 // to the window anyway (the backend never does that while off: it tests the window's own guard, which must still show
 // nothing of Claude).
@@ -310,6 +382,10 @@ const mockAskOn = () => mockAskMode !== 'off' && mockAskMode !== 'offkept';
 const mockAskGate = () => { if (!mockAskOn()) throw new Error('Ask Claude is not available in this version.'); };
 // Whether a Claude Code version has passed the probe (the backend keeps this in claude-probe.json).
 let mockProbed = mockAskMode === 'kept';
+// The last test that did not pass, and the new names the owner allowed (claude-allowed.json in the backend).
+let mockTest = null;
+const mockAllowed = { addons: mockAskMode === 'kept' ? ['cc-plugin-btw', 'cc-plugin-buddy'] : [] };
+const mockNew = () => ({ addons: ['cc-plugin-btw', 'cc-plugin-buddy'].filter((n) => !mockAllowed.addons.includes(n)) });
 // Kept opinions by finding id (the real backend keys them by message).
 const mockOpinions = {};
 if (mockAskMode === 'kept' || mockAskMode === 'offkept') {
@@ -321,8 +397,13 @@ if (mockAskMode === 'kept' || mockAskMode === 'offkept') {
 const mockAskCount = () => Object.values(mockOpinions).reduce((a, l) => a + l.length, 0);
 handlers.ask_status = () => ({
   available: mockAskOn(), reason: mockAskOn() ? null : 'Asking Claude about log messages Lunaris does not know is switched off in this version: its test of the installed Claude Code program showed something Lunaris does not accept yet.',
-  remembered: mockAskCount(), note: null,
+  remembered: mockAskCount(), note: null, allowed: mockAskOn() ? structuredClone(mockAllowed) : { addons: [] },
 });
+handlers.ask_test_again = () => { mockAskGate(); mockTest = null; };
+handlers.ask_stop_allowing = ({ name }) => {
+  mockAskGate();
+  mockAllowed.addons = mockAllowed.addons.filter((n) => n !== name);
+};
 handlers.ask_forget = ({ key }) => {
   let had = false;
   for (const id of Object.keys(mockOpinions)) {
@@ -390,27 +471,41 @@ handlers.ask_reselect = ({ token, included }) => {
   if (!p.included.includes(true)) throw new Error('Tick at least one group to send.');
   return mockPreviewView(token);
 };
-handlers.ask_send = async ({ token, version }) => {
+handlers.ask_send = async ({ token, version, allow }) => {
   mockAskGate();
   if (Object.keys(mockRunning).length) throw new Error('Claude is still answering another question. Wait for it, or stop waiting first.');
   const p = mockPreviews[token];
   if (!p) throw new Error('This question is no longer open. Ask again to see it.');
   if (p.stopped) { delete mockPreviews[token]; return { state: 'cancelled', message: 'Stopped. Nothing was kept.', opinions: [] }; }
   if (p.version !== version) throw new Error('The text changed; look at it again.');
+  // Like the backend: a held text goes only for exactly the names it is held for, any other only without.
+  if (JSON.stringify(p.offer ?? null) !== JSON.stringify(allow ?? null)) throw new Error('This question is no longer open. Ask again to see it.');
   delete mockPreviews[token];
+  if (allow) mockAllowed.addons.push(...allow.addons);
   const run = { stop: null };
   mockRunning[token] = run;
   // Like the backend: a version with no current pass is probed first (a fixed test question), and the window is told
   // each phase as it starts ('checking' only while the probe runs, then 'asking').
-  const probing = !mockProbed;
+  const own = mockAskMode === 'newown' ? mockNew() : { addons: [] };
+  const passed = mockProbed || (mockTest && mockAskMode === 'newown' && !own.addons.length);
+  const probing = !passed && !mockTest;
+  const refused = (earlier) => {
+    delete mockRunning[token];
+    const tested = { claude: '2.1.355', atS: mockTest, earlier, own };
+    if (own.addons.length) {
+      mockPreviews[token] = { ...p, offer: own };
+      return { state: 'new_own', message: 'Claude Code starts with something new of its own, so your text was not sent.', opinions: [], tested };
+    }
+    return { state: 'not_sent', message: `In Lunaris's test, Claude Code 2.1.355 started with a connector, so your text was not sent.`, opinions: [], tested };
+  };
   const pause = (ms) => new Promise((r) => { run.stop = () => r(true); setTimeout(() => r(false), ms); });
   if (await pause(400)) { delete mockRunning[token]; return { state: 'cancelled', message: 'Stopped. Nothing was kept.', opinions: [] }; }
   if (probing) {
     mockEmit('ask-phase', { token, phase: 'checking' });
     if (await pause(1500)) { delete mockRunning[token]; return { state: 'cancelled', message: 'Stopped. Nothing was kept.', opinions: [] }; }
-    if (mockAskMode === 'probefail') { delete mockRunning[token]; return { state: 'not_sent', message: 'This version of Claude Code starts with something extra attached, so Lunaris did not send anything.', opinions: [] }; }
+    if (mockAskMode === 'probefail' || own.addons.length) { mockTest = Math.floor(Date.now() / 1000); return refused(false); }
     mockProbed = true;
-  }
+  } else if (!passed) return refused(true);
   mockEmit('ask-phase', { token, phase: 'asking' });
   const stopped = await pause(mockAskMode === 'slow' ? 20000 : 1500);
   delete mockRunning[token];
@@ -455,7 +550,7 @@ handlers.diagnose_check = async (a) => {
   const counts = { attention: 0, look: 0, harmless: 0, unsure: 0 };
   for (const f of findings) counts[f.pile] += 1;
   return {
-    check_id: ++mockCheckId, counts, ignored: (q === 'empty' ? 0 : 1) + hidden.length, capped: q === 'capped', lines: q === 'capped' ? 5000 : q === 'empty' ? 0 : 40,
+    check_id: ++mockCheckId, counts, ignored: (q === 'empty' ? 0 : 1) + hidden.length, capped: q === 'capped', since_us: q === 'capped' ? (Date.now() - 26 * 3600e3) * 1000 : null, left_out: q === 'capped' ? { lines: 4500, programs: 1, program: 'example-app' } : null, lines: q === 'capped' ? 100000 : q === 'empty' ? 0 : 4300,
     readable: true, note: null, findings,
   };
 };
@@ -626,6 +721,7 @@ let mockConfig = {
     drive_temp: { enabled: false, notice: 70, alarm: 80, hold_secs: 30 },
     memory: { enabled: true, notice: 90, alarm: 97, hold_secs: 60 },
     crash_enabled: true,
+    battery_enabled: true,
   },
   sounds_enabled: true, sound_volume: 0.6, protected_paths: ['/data/models'],
   ignored_log_keys: ['kernel\u001fusb 6-4-port2: over-current condition on port N'],
@@ -636,11 +732,13 @@ let mockConfig = {
   // `?bgmotion=off`: the sky holds still while another window has the focus.
   sky_background_motion: !(typeof location !== 'undefined' && new URLSearchParams(location.search).get('bgmotion') === 'off'),
   ask_headsets: true,
+  // `?quiet=on`: the quiet hours switched on.
+  quiet: { enabled: typeof location !== 'undefined' && new URLSearchParams(location.search).get('quiet') === 'on', from: '23:00', to: '08:00' },
   // `mini.html?mini=moon` opens the mini window on the moon.
   mini_view: (typeof location !== 'undefined' && new URLSearchParams(location.search).get('mini')) || 'dials',
 };
 handlers.get_theme = () => ({ bg: '#060818', bg_glow: '#141d44', panel: '#0c1230', text: '#f5ede4', muted: '#9985bd', accent: '#e2b96a', series: ['#e2b96a', '#b0adff', '#7fdcb0', '#d4899a', '#8fd0ff', '#6abfbf'], font_serif: 'DM Serif Display', font_sans: 'DM Sans', font_mono: 'DM Mono' });
-handlers.get_config = () => structuredClone(mockConfig);
+handlers.get_config = () => ({ ...structuredClone(mockConfig), close_keeps_running: { keep: true, quit: false }[new URLSearchParams(location.search).get('close')] ?? null });
 handlers.set_config = ({ config }) => {
   for (const t of Object.values(config.alerts)) {
     if (typeof t === 'object' && !(t.notice > 0 && t.notice < t.alarm)) throw new Error('"Worth a look at" must be lower than "Not good at".');
@@ -648,13 +746,29 @@ handlers.set_config = ({ config }) => {
   mockConfig = structuredClone(config);
   return structuredClone(mockConfig);
 };
-handlers.get_settings_info = () => ({ builtin_protected: ['/home/me/.cache/huggingface', '/home/me/.cache/whisper', '/home/me/.cache/torch', '/home/me/.ollama', '/home/me/.cache/lm-studio', '/home/me/.lmstudio'], version: '0.1.0', settings_trouble: null, headset_tool: !(typeof location !== 'undefined' && new URLSearchParams(location.search).get('headsettool') === 'off') });
+// The heat levels in use: what the parts are built for, unless the page set its own.
+handlers.heat_levels = () => {
+  const row = (key, text, notice, alarm, came_with) => {
+    const t = mockConfig.alerts[key];
+    const mine = [t.own_notice || t.notice !== came_with[0], t.own_alarm || t.alarm !== came_with[1]];
+    const words = mine[0] && mine[1] ? 'Set by you.' : mine[0] ? '"Worth a look" is set by you, "Not good" is automatic.' : mine[1] ? '"Not good" is set by you, "Worth a look" is automatic.' : `Automatic: ${text}.`;
+    return { enabled: t.enabled, notice: mine[0] ? t.notice : notice, alarm: mine[1] ? t.alarm : alarm, automatic: !mine[0] && !mine[1], came_with, text: words };
+  };
+  const cpu = { 1: 'Alarm', look: 'Notice' }[advAlarm()] ?? null;
+  return {
+    cpu_temp: row('cpu_temp', 'this processor is built for up to 95 °C', 85, 95, [85, 95]),
+    gpu_temp: row('gpu_temp', 'each graphics card by its own limit, 90 to 95 °C', 80, 90, [80, 90]),
+    drive_temp: row('drive_temp', 'your drives are built for up to 82 °C', 70, 80, [70, 80]),
+    now: { cpu, gpu: null, worst: cpu },
+  };
+};
+handlers.get_settings_info = () => ({ builtin_protected: ['/home/me/.cache/huggingface', '/home/me/.cache/whisper', '/home/me/.cache/torch', '/home/me/.ollama', '/home/me/.cache/lm-studio', '/home/me/.lmstudio'], version: '0.2.0', settings_trouble: null, headset_tool: !(typeof location !== 'undefined' && new URLSearchParams(location.search).get('headsettool') === 'off') });
 handlers.settings_are_fine = () => {};
 handlers.is_window_visible = () => true;
 handlers.report_preview = () => ({
   token: 'mock-report-token',
   suggested_name: 'lunaris-health-report-2026-12-09.txt',
-  text: ['Lunaris health report', 'Made with Lunaris 0.1.0 on 2026-12-09 (UTC). The PC had been on for 3 d 4 h.', 'Left out on purpose: serial numbers, network addresses, the computer\'s name and your user name. Your home folder is written as ~.', '', 'COMPUTER', 'Processor: Ryzen 7 7800X3D', 'Graphics: RTX 4080 (24.0 GB video memory)', 'Memory: 30.5 GB in all, 20.2 GB in use', 'Swap: 1.7 GB of 8.0 GB in use', '', 'DRIVES', '- 970 PRO (NVMe): healthy, wear 3%, temperature 42 °C', 'Main drive space: 626.0 GB free of 1.0 TB', '', 'TEMPERATURES', 'Now: processor 54 °C; RTX 4080 39 °C; 970 PRO 42 °C', "The week's peaks: processor 81 °C; graphics card 70 °C; hottest drive 55 °C", '', 'START-UP', 'Start-up time: not measured this session.', '', 'FAILED SERVICES AND CRASHES', 'Failed services: not measured this session.', 'Recent crashes: not measured this session.', '', 'THE WEEK', 'Hottest moment: 81 °C on the processor, on 2026-12-07.', 'Alerts: 4.', 'The PC was on for about 96 hours.', ''].join('\n'),
+  text: ['Lunaris health report', 'Made with Lunaris 0.2.0 on 2026-12-09 (UTC). The PC had been on for 3 d 4 h.', 'Left out on purpose: serial numbers, network addresses, the computer\'s name and your user name. Your home folder is written as ~.', '', 'COMPUTER', 'Processor: Ryzen 7 9700X', 'Graphics: RTX 4080 (24.0 GB video memory)', 'Memory: 30.5 GB in all, 20.2 GB in use', 'Swap: 1.7 GB of 8.0 GB in use', '', 'DRIVES', '- 970 PRO (NVMe): healthy, wear 3%, temperature 42 °C', 'Main drive space: 626.0 GB free of 1.0 TB', '', 'TEMPERATURES', 'Now: processor 54 °C; RTX 4080 39 °C; 970 PRO 42 °C', "The week's peaks: processor 81 °C; graphics card 70 °C; hottest drive 55 °C", '', 'START-UP', 'Start-up time: not measured this session.', '', 'FAILED SERVICES AND CRASHES', 'Failed services: not measured this session.', 'Recent crashes: not measured this session.', '', 'THE WEEK', 'Hottest moment: 81 °C on the processor, on 2026-12-07.', 'Alerts: 4.', 'The PC was on for about 96 hours.', ''].join('\n'),
 });
 handlers.report_save = ({ token }) => {
   if (token !== 'mock-report-token') throw 'That report has expired. Open the preview again.';
@@ -716,13 +830,27 @@ function mockGames() {
   }
   return rows.map((r) => ({ upper_bound: false, at_least: false, to_trash: r.id.startsWith('game:proton'), commands: [`${r.id.startsWith('game:proton') ? 'Move to the trash' : 'Remove for good'}: ~/.local/share/Steam/steamapps/${r.id.startsWith('game:proton') ? 'compatdata' : 'shadercache'}/${r.id.split(':')[2]}`], prompts: 0, ...r }));
 }
+// Unused Flatpak parts; `?flatpak=busy`: Flatpak is at work, `?flatpak=no`: this account may not remove them.
+const FLATPAK_MODE = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('flatpak') : null;
+function mockFlatparts() {
+  const part = (id, branch, name, gb) => ({ name, size: Math.round(gb * CLEAN_GB), key: `system:runtime/${id}/x86_64/${branch}`, note: `${id} ${branch} (x86_64)` });
+  const details = [
+    part('org.gnome.Platform', '50', 'GNOME Application Platform version 50', 1.0),
+    part('org.freedesktop.Platform.GL.nvidia-610-43-02', '1.4', 'NVIDIA graphics driver 610.43.02', 0.83),
+    part('org.freedesktop.Platform.GL.default', '25.08', 'Mesa 26.0.8', 0.42),
+    part('org.gnome.Platform.Locale', '50', 'Languages for org.gnome.Platform 50', 0.01),
+  ];
+  return { id: 'flatpak-parts', label: 'Flatpak parts no app uses', explain: 'Shared parts that came with Flatpak apps you no longer have, and older graphics parts. Flatpak gets them again by itself when an app needs them.', tier: 'choice', size: details.reduce((a, d) => a + d.size, 0), upper_bound: true, details, kept: [{ name: 'org.example.Codecs 2', reason: 'org.example.Viewer is running and uses it' }], commands: [flatpakLine(details)], prompts: 0, disabled_reason: FLATPAK_MODE === 'busy' ? 'Flatpak is installing, updating or removing something right now. Try again when it is done.' : null, ticked_by_default: false };
+}
+const flatpakLine = (details) => `flatpak uninstall --system --noninteractive -y --no-related -- ${details.map((d) => d.key.replace('system:', '')).join(' ')}`;
 const mockClean = () => [
   { id: 'pkg-cache', label: 'Old package versions', explain: 'Older copies of programs that stay on disk after updates. The two newest versions of each installed program are kept, so you can still go back.', tier: 'leftover', size: 3.9 * CLEAN_GB, upper_bound: false, details: [{ name: 'Older versions of installed programs (214 files)', size: 3.2 * CLEAN_GB }, { name: 'Programs that are no longer installed (31 files)', size: 0.7 * CLEAN_GB }], commands: ['/usr/bin/pkexec /usr/bin/paccache -rk2', '/usr/bin/pkexec /usr/bin/paccache -ruk0'], prompts: 2, disabled_reason: null, ticked_by_default: true },
   { id: 'orphans', label: 'Packages nothing needs any more', explain: 'No other installed program needs these any more. You may still use some of them yourself, such as developer tools, so look through the list first and tick only what you do not need.', tier: 'choice', size: 1.3 * CLEAN_GB, upper_bound: false, details: [{ name: 'lib32-example-runtime', size: 0.9 * CLEAN_GB }, { name: 'example-docs', size: 0.3 * CLEAN_GB }, { name: 'old-helper-tool', size: 0.1 * CLEAN_GB }], kept: [{ name: 'example-firmware', reason: 'The system needs this to start and run' }, { name: 'example-compiler', reason: 'Close it first' }], commands: ['/usr/bin/pkexec /usr/bin/pacman -R --noconfirm -- lib32-example-runtime example-docs old-helper-tool'], prompts: 1, disabled_reason: null, ticked_by_default: false },
+  mockFlatparts(),
   { id: 'aur-builds', label: 'Build leftovers from community packages', explain: 'Source code and build folders that the package helpers paru and yay keep after installing community-made programs. They are downloaded again when needed.', tier: 'leftover', size: 2.4 * CLEAN_GB, upper_bound: false, details: [{ name: '.cache/paru/clone/example-bin', size: 1.6 * CLEAN_GB }, { name: '.cache/yay/example-git', size: 0.8 * CLEAN_GB }], commands: [], prompts: 0, disabled_reason: null, ticked_by_default: true },
   { id: 'journal', label: 'System logs older than 4 weeks', explain: 'The size shown is the whole system log; only the part older than four weeks is removed.', tier: 'leftover', size: 0.4 * CLEAN_GB, upper_bound: true, details: [], commands: ['/usr/bin/pkexec /usr/bin/journalctl --vacuum-time=4weeks'], prompts: 1, disabled_reason: null, ticked_by_default: true },
   { id: 'thumbnails', label: 'Image preview thumbnails', explain: 'Small previews of your pictures made by the file manager. They are made again when you open a folder.', tier: 'leftover', size: 0.2 * CLEAN_GB, upper_bound: false, details: [{ name: '.cache/thumbnails/large', size: 0.15 * CLEAN_GB }, { name: '.cache/thumbnails/normal', size: 0.05 * CLEAN_GB }], commands: [], prompts: 0, disabled_reason: null, ticked_by_default: true },
-  { id: 'trash', label: 'Trash', explain: 'The last place things can be brought back from, including what Lunaris moved there. Emptying it removes everything in it for good, on every drive.', tier: 'choice', size: 0.8 * CLEAN_GB, upper_bound: false, at_least: true, details: [{ name: 'old-video.mkv', size: 0.8 * CLEAN_GB }], commands: ['gio trash --empty'], prompts: 0, disabled_reason: null, ticked_by_default: false },
+  { id: 'trash', label: 'Trash', explain: 'The last place things can be brought back from, including what Lunaris moved there. Emptying it removes everything in it for good, on every drive.', tier: 'choice', size: 0.8 * CLEAN_GB, upper_bound: false, at_least: false, details: [{ name: 'old-video.mkv', size: 0.8 * CLEAN_GB }], commands: ['gio trash --empty'], prompts: 0, disabled_reason: null, ticked_by_default: false },
   { id: 'pip', label: 'Python package downloads (pip)', explain: 'Packages pip downloaded earlier. They are downloaded again next time.', tier: 'optional', size: 0.5 * CLEAN_GB, upper_bound: false, details: [{ name: '.cache/pip/http', size: 0.5 * CLEAN_GB }], commands: [], prompts: 0, disabled_reason: null, ticked_by_default: false },
   { id: 'firefox', label: 'Firefox cache', explain: 'Saved copies of web pages and pictures. Sites load a little slower at first afterwards.', tier: 'optional', size: 0.6 * CLEAN_GB, upper_bound: false, details: [], commands: [], prompts: 0, disabled_reason: 'Close Firefox first.', ticked_by_default: false },
   { id: 'gpu-shaders', label: 'Game graphics cache', explain: 'Prepared graphics code for games. Games may stutter briefly while it is rebuilt.', tier: 'optional', size: 0.3 * CLEAN_GB, upper_bound: false, details: [], commands: [], prompts: 0, disabled_reason: null, ticked_by_default: false },
@@ -741,6 +869,7 @@ handlers.clean_describe = ({ selections }) => selections.map((s) => {
   const it = mockClean().find((i) => i.id === s.id);
   let commands = it.commands;
   if (s.id === 'orphans') commands = [`/usr/bin/pkexec /usr/bin/pacman -R --noconfirm -- ${it.details.map((d) => d.name).filter((n) => !s.exclude.includes(n)).join(' ')}`];
+  if (s.id === 'flatpak-parts') commands = [flatpakLine(it.details.filter((d) => !s.exclude.includes(d.key)))];
   return { id: s.id, commands, prompts: commands.filter((c) => c.startsWith('/usr/bin/pkexec')).length };
 });
 handlers.clean_execute = ({ selections }) => selections.map((s) => {
@@ -748,6 +877,10 @@ handlers.clean_execute = ({ selections }) => selections.map((s) => {
   const base = { id: s.id, ok: true, skipped: false, freed: 0, held: 'no', trashed: 0, message: 'Done.' };
   if (s.id === 'journal' || new URLSearchParams(location.search).get('clean') === 'closed') return { ...base, ok: false, skipped: true, message: 'The password window was closed, so this was skipped.' };
   if (it.to_trash) return { ...base, trashed: it.size, message: `${Math.round(it.size / 1024 ** 2)} MB moved. No space is freed until the trash is emptied.` };
+  if (s.id === 'flatpak-parts') {
+    const gone = it.details.filter((d) => !s.exclude.includes(d.key)).reduce((a, d) => a + d.size, 0);
+    return FLATPAK_MODE === 'no' ? { ...base, ok: false, message: 'The system does not let this account remove parts that are installed for everyone. Nothing was removed.\nerror: Flatpak system operation Uninstall not allowed for user' } : { ...base, freed: Math.round(gone * 0.85), message: 'Done. The size is approximate.' };
+  }
   if (mockHeld(it) === 'may') return { ...base, freed: it.size, held: 'may', message: 'Your snapshots may still hold it; if so, the space comes back as they are deleted. The size is approximate.' };
   return { ...base, freed: it.upper_bound ? 0 : it.size };
 });
@@ -789,22 +922,28 @@ const mockCountFiles = () => {
   }[{ moves: 'watch', plain: 'watch' }[mockCounts.mode] ?? mockCounts.mode] ?? [];
 };
 const mockCountDrive = (d) => {
-  const files = mockCountFiles();
-  const own = 'the drive itself reports nothing wrong, 6 % of its rated life used';
+  const files = mockCounted(mockCountFiles());
+  const own = `${mockChecking() ? 'a check of its files is under way; ' : ''}the drive itself reports nothing wrong, 6 % of its rated life used`;
   const says = { watch: ['watch', `its file system has found damaged data; ${own}`], risen: ['attention', `its file system has found damaged data again; ${own}`], checked: ['healthy', own], pair: ['watch', `its file system has found damaged data and failed to read or write; ${own}`] }[mockCounts.mode === 'moves' ? 'watch' : mockCounts.mode];
   return says ? { ...d, verdict: says[0], reason: says[1], files } : { ...d, files };
 };
+// With a check that found the places, the note names it, and the button takes the command's place.
+const mockChecking = () => ['running', 'terminal'].includes(mockCheckMode);
+const mockCounted = (files) => (mockChecking() ? files.map((f) => ({ ...f, command: null, note: `A check of its files is under way. Lunaris will tell you what it finds. ${f.note}` })) : mockCheckMode === 'damage' ? files.map((f) => ({ ...f, command: null, note: `${f.note.split('. ')[0]}. The check on 13 December 2026 found damage in 5 places.` })) : files);
 handlers.drive_checked = () => {
   const moved = mockCounts.mode === 'moves';
   mockCounts.mode = moved ? 'risen' : 'checked';
   return !moved;
 };
+// The order the app gives them in (health/mod.rs): worst first, then the most worn.
+const mockVerdicts = ['healthy', 'unknown', 'watch', 'attention', 'replace'];
+const mockWorstFirst = (a, b) => mockVerdicts.indexOf(b.verdict) - mockVerdicts.indexOf(a.verdict) || (b.wear_pct ?? -1) - (a.wear_pct ?? -1);
 handlers.drives_health = () => {
   const now = Math.floor(Date.now() / 1000);
   const self = (id, base = 'success') => mockSelfState(id, base);
   const failed = self('f6a7b8c9d0').failed;
   if (mockCounts.mode === 'plain') {
-    return { state: 'unavailable', age_s: null, drives: [{ id: '0123456789', model: 'Example Disk', device: '/dev/sda', kind: 'Other', plain: true, verdict: 'watch', reason: 'its file system has found damaged data; Lunaris has no health reading for this drive', files: mockCountFiles(), selftest: null }] };
+    return { state: 'unavailable', age_s: null, drives: [{ id: '0123456789', model: 'Example Disk', device: '/dev/sda', kind: 'Other', plain: true, verdict: 'watch', reason: 'its file system has found damaged data; Lunaris has no health reading for this drive', files: mockCountFiles(), selftest: null }], wear: [] };
   }
   return {
     state: 'ok',
@@ -814,8 +953,67 @@ handlers.drives_health = () => {
       { id: 'f6a7b8c9d0', model: 'Samsung SSD 850 EVO 1TB', device: '/dev/sda', kind: 'SATA', verdict: 'watch', reason: failed ? '5 bad sectors found; its last self-test failed (some data could not be read)' : '5 bad sectors found', wear_pct: null, written_bytes: null, power_on_hours: 29931, power_cycles: 3802, unsafe_shutdowns: null, media_errors: null, bad_sectors: 5, spare_pct: null, spare_threshold_pct: null, temp_c: 34.9, over_warning_temp_minutes: null, updated_s: now - 600, selftest: self('f6a7b8c9d0') },
       // A drive that cannot run a self-test: no buttons.
       mockCountDrive({ id: '0123456789', model: 'Samsung SSD 970 PRO 2TB', device: '/dev/nvme0n1', kind: 'NVMe', verdict: 'healthy', reason: 'no warnings, no errors, 6 % of its rated life used', wear_pct: 6, written_bytes: 111619107840000, power_on_hours: 5186, power_cycles: 1780, unsafe_shutdowns: 180, media_errors: 0, bad_sectors: null, spare_pct: 100, spare_threshold_pct: 10, temp_c: 41.9, over_warning_temp_minutes: 0, updated_s: now - 90, selftest: new URLSearchParams(location.search).has('selftest') ? self('0123456789') : null }),
-    ],
+    ].sort(mockWorstFirst),
+    wear: mockWear(),
   };
+};
+// The checks of the files (`scrub/`) and the wear over the months (`health/wearlog.rs`).
+// `?check=none | damage | running | terminal | stopped | paused | off | partly | notool | nolog | busy | nobtrfs`; without it a clean one 12 days ago.
+// `?wear=new` is the first day of the record.
+const mockCheckMode = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('check') : null;
+const mockCheck = (o = {}) => {
+  const began = Math.floor(Date.now() / 1000) - 12 * 86400;
+  return { began, ended: began + 377, took_s: 377, end: 'finished', left: 0, repaired: 0, more: false, own: false, files: [], files_more: false, unnamed: 0, swap: false, noise: false, ours: true, drives: 1, of: 1, earlier: 0, earlier_files: [], ...o };
+};
+const mockFileChecks = (() => {
+  const clean = mockCheck();
+  const damage = mockCheck({ left: 5, unnamed: 3, files_more: true, files: [{ path: '/home/maren/Videos/Example film.mkv', whole: true, copies: true }] });
+  const v = { id: 'e1d2c3b4a5', place: '/', disks: ['/dev/nvme0n1'], main: true, can: true, why: null, running: null, unlooked: false, last: clean, finished: clean };
+  const now = Math.floor(Date.now() / 1000);
+  const of = {
+    none: { last: null, finished: null },
+    damage: { last: damage, finished: damage },
+    running: { running: { since: now - 200, ours: true } },
+    terminal: { running: { since: now - 200, ours: false } },
+    stopped: { last: mockCheck({ began: now - 86400, end: 'stopped', left: 2, unnamed: 2 }) },
+    paused: { last: mockCheck({ began: now - 86400, ours: false, left: 1, files: [{ path: '/home/maren/Documents/Example notes.odt', whole: true, copies: false }], earlier: 2, earlier_files: damage.files }) },
+    off: { last: mockCheck({ began: now - 86400, ended: 0, took_s: 0, end: 'cut_off' }) },
+    partly: { disks: ['/dev/nvme0n1', '/dev/nvme1n1'], place: '/mnt/data', main: false, last: mockCheck({ end: 'partly', of: 2 }), finished: null },
+    notool: { can: false, why: 'no_tool' },
+    nolog: { can: false },
+  }[mockCheckMode] ?? {};
+  return { trouble: mockCheckMode === 'nolog' ? 'not_allowed' : null, checks: mockCheckMode === 'nobtrfs' ? [] : [{ ...v, ...of }] };
+})();
+handlers.files_checks = () => {
+  const v = mockFileChecks.checks[0];
+  // A made-up check is over after 40 seconds.
+  if (v?.running?.short && Date.now() / 1000 - v.running.since > 40) {
+    v.last = mockCheck({ began: v.running.since, ended: v.running.since + 40, took_s: 40 });
+    v.finished = v.last;
+    v.running = null;
+  }
+  return structuredClone(mockFileChecks);
+};
+handlers.files_check_start = () => {
+  if (mockCheckMode === 'busy') return { state: 'closed', text: 'The password window was closed. The check was not started.' };
+  mockFileChecks.checks[0].running = { since: Math.floor(Date.now() / 1000), ours: true, short: true };
+  return { state: 'started', text: 'The check has started. You can close Lunaris meanwhile; the result will be here.' };
+};
+handlers.files_check_stop = () => {
+  const v = mockFileChecks.checks[0];
+  v.last = mockCheck({ began: v.running?.since ?? 0, end: 'stopped' });
+  v.running = null;
+  return { state: 'stopped', text: 'The check was stopped.' };
+};
+const mockWear = () => {
+  if (new URLSearchParams(location.search).get('wear') === 'new') return [];
+  const GB = 1024 ** 3;
+  const d = new Date();
+  const month = (back) => { const m = new Date(d.getFullYear(), d.getMonth() - back, 1); return `${m.getFullYear()}-${String(m.getMonth() + 1).padStart(2, '0')}`; };
+  const wrote = [410, 980, 760, null, 1130, 890, 300];
+  const months = wrote.map((g, i) => ({ month: month(wrote.length - 1 - i), written: g == null ? null : g * GB, from_day: i === 0 ? 19 : null, so_far: i === wrote.length - 1 }));
+  const since = Math.floor(new Date(d.getFullYear(), d.getMonth() - 6, 19).getTime() / 1000);
+  return [{ id: '0123456789', since, per_month: 880 * GB, months, years: [12, 41] }, { id: 'a1b2c3d4e5', since, per_month: 120 * GB, months: [], years: null }];
 };
 handlers.selftest_start = ({ id, kind }) => {
   if (mockSelfQuery() === 'busy') return { state: 'busy', text: 'A cleanup is running. Wait for it to finish.' };
@@ -880,8 +1078,8 @@ handlers.battery_devices = () => {
   const q = new URLSearchParams(location.search).get('batlog');
   if (q === 'none') return [];
   const now = Math.floor(Date.now() / 1000);
-  const rows = mockBatteries().map((b) => ({ key: `dev-${b.kind}`, label: b.label, present: true, level: b.percent, level_word: b.level_word, kind: b.kind, charging: b.status === 'Charging', last_seen: now, chart: b.percent != null && b.is_peripheral }));
-  return [...rows, { key: 'dev-old', label: 'Corsair K65 RGB', present: false, level: 40, level_word: null, kind: 'other', charging: false, last_seen: now - 5 * 86400, chart: true }];
+  const rows = mockBatteries().map((b) => ({ key: `dev-${b.kind}-${b.label.at(-1)}`, label: b.label, present: true, level: b.percent, level_word: b.level_word, kind: b.kind, charging: b.status === 'Charging', status: b.status, last_seen: now, chart: b.percent != null, own: b.own ?? null }));
+  return [...rows, { key: 'dev-old', label: 'Corsair K65 RGB', present: false, level: 40, level_word: null, kind: 'other', charging: false, status: '', last_seen: now - 5 * 86400, chart: true, own: null }];
 };
 handlers.battery_unlisted = () => {
   const q = new URLSearchParams(location.search).get('unlisted');
@@ -897,7 +1095,7 @@ handlers.battery_history = ({ key }) => {
   const row = handlers.battery_devices().find((r) => r.key === key);
   if (!row?.chart) return null;
   const { points, charges } = mockBatLog(row.level);
-  return { row, points, charges, days_per_charge: thin ? null : 16.4, spans: thin ? 0 : 2, projection: row.present && !thin ? { t_low_s: now + Math.round(((row.level - 10) / 5.2) * 86400), per_day: 5.2 } : null, since_s: now - 70 * 86400 };
+  return { row, points, charges, days_per_charge: thin ? null : 16.4, spans: thin ? 0 : 2, projection: row.present && !thin && !row.own ? { t_low_s: now + Math.round(((row.level - 10) / 5.2) * 86400), per_day: 5.2 } : null, since_s: now - 70 * 86400 };
 };
 // ---- What changed (version 5): `?changes=empty` for no events, `?changes=slow` for a long wait, `?changes=fail` for an error ----
 const mockChanges = () => {
@@ -908,22 +1106,24 @@ const mockChanges = () => {
   const weekday = (t) => new Date(t * 1000).toLocaleDateString('en-GB', { weekday: 'long' });
   const out = [
     e(now - 5 * 3600, 'power', 'Back on after 9 h 05 min', `Nothing was running from about ${weekday(now - 86400)} 23:55 to ${weekday(now)} 9:00: the PC was off or asleep, or Lunaris was closed.`, 'history'),
-    e(now - 4 * 3600, 'updates', 'Updated 14 packages, installed 1 package', 'linux-cachyos, mesa, vulkan-radeon, systemd, glibc, qt6-base and 9 more', 'advice'),
-    e(now - 4 * 3600 + 400, 'services', 'example-sync.service started failing', 'Lunaris noticed it at its next look; it may have failed a little earlier.', 'logs'),
+    e(now - 4 * 3600, 'updates', 'Updated 14 packages, installed 1 package', 'linux-cachyos, mesa, vulkan-radeon, systemd, glibc, qt6-base and 9 more', 'problems', 'tab=look'),
+    e(now - 4 * 3600 + 400, 'services', 'Example sync job started failing', 'Lunaris noticed it at its next look; it may have failed a little earlier.', 'logs'),
     e(at(1, 21), 'games', 'Played Example Racer for 2 h 10 min', 'The processor peaked at 78 °C. The graphics card peaked at 83 °C.', 'games', 'game=steam:1234'),
-    e(at(1, 14), 'crashes', 'example-browser crashed', 'It stopped with SIGSEGV.', 'logs'),
+    e(at(1, 14), 'crashes', 'example-browser crashed', 'It used memory that was not its own.', 'logs'),
     e(at(2, 12), 'apps', 'New app: Example Editor', '', 'apps'),
     e(at(2, 12) + 60, 'startup', 'Start-up entry added: Example Sync', 'It starts with the session.', 'startup'),
     e(at(3, 17), 'drive', 'Free space on the main drive fell by about 38 GB', 'Measured within one day on the drive that holds the system.', 'storage'),
     e(at(3, 8), 'temperature', 'The processor began to run warmer when idle', 'About 49 °C over the last week, against about 41 °C three weeks earlier.', 'history'),
     e(at(4, 19), 'actions', 'Moved to the trash: old-shader-cache', '2.40 GB moved. No space is freed until the trash is emptied.', 'cleanup'),
     e(at(5, 11), 'alerts', 'The processor is hot', 'An alert Lunaris raised.', 'history'),
-    e(at(7, 22), 'updates', 'Updated 3 packages', 'firefox, nss, ca-certificates', 'advice'),
+    e(at(5, 18), 'actions', "Unlocked the motherboard's fan speeds and voltages", '5 new fan readings and 8 new voltage readings appeared. It lasts until the next restart.', 'tools', 'at=unlock'),
+    e(at(8, 15), 'actions', 'Mounted a drive: Example backup', '', 'storage', 'at=mounts'),
+    e(at(7, 22), 'updates', 'Updated 3 packages', 'firefox, nss, ca-certificates', 'problems', 'tab=look'),
     e(at(9, 9), 'startup', 'Example Updater switched off at start-up', '', 'startup'),
     e(at(12, 20), 'games', 'Played Example Racer for 45 min', 'The processor peaked at 70 °C. The graphics card peaked at 76 °C.', 'games', 'game=steam:1234'),
     e(at(16, 13), 'apps', '7 apps gone', 'Alpha, Beta, Gamma, Delta, Epsilon, Zeta and 1 more', 'apps'),
     e(at(21, 10), 'drive', 'Free space on the main drive grew by about 21 GB', 'Measured within one day on the drive that holds the system.', 'storage'),
-    e(at(27, 18), 'crashes', 'example-game crashed', 'It stopped with SIGABRT.', 'logs'),
+    e(at(27, 18), 'crashes', 'example-game crashed', 'It stopped after an error.', 'logs'),
   ];
   // A busy day: a long package run day with many small events (shows the 12-row cap).
   for (let i = 0; i < 26; i += 1) out.push(e(at(6, 8) + i * 900, i % 5 === 0 ? 'alerts' : 'actions', i % 5 === 0 ? 'The drive is getting warm' : `Moved to the trash: cache-${i}`, i % 5 === 0 ? 'An alert Lunaris raised.' : '120 MB moved. No space is freed until the trash is emptied.', i % 5 === 0 ? 'history' : 'cleanup'));
@@ -955,8 +1155,10 @@ const mockSkyFacts = (v, now) => {
   const peaks = recent.flatMap((l) => [l.cpu_peak, l.gpu_peak]).filter((x) => x != null);
   return { weeks_30d: [...by.entries()].sort((a, b) => a[0] - b[0]).map(([start_s, hours]) => ({ start_s, hours })), hottest_30d: peaks.length ? Math.max(...peaks) : null };
 };
+// `?games=none`: no sessions; `?games=unseen`: a desktop on which Lunaris cannot see a fullscreen game.
+handlers.games_can_see = () => new URLSearchParams(location.search).get('games') !== 'unseen';
 handlers.games_list = () => {
-  if (new URLSearchParams(location.search).get('games') === 'none') return [];
+  if (new URLSearchParams(location.search).get('games')?.match(/none|unseen/)) return [];
   const now = Math.floor(Date.now() / 1000);
   const med = (a) => { const v = a.filter((x) => x != null).sort((x, y) => x - y); return v.length ? v[Math.floor(v.length / 2)] : null; };
   const by = {};
@@ -976,7 +1178,8 @@ handlers.games_list = () => {
 };
 // The overlay: `?overlay=foreign` (the owner's own file), `?overlay=unknown` (program not seen), `?overlay=odd`
 // (a program name Lunaris will not put in a file name), `?overlay=link` (the MangoHud folder is a link),
-// `?overlay=edited` (the owner edited Lunaris's file), `?overlay=everywhere`, `?overlay=configfile`.
+// `?overlay=edited` (the owner edited Lunaris's file), `?overlay=everywhere`, `?overlay=configfile`,
+// `?overlay=missing` (MangoHud is not installed).
 let mockOv = { mode: 'small', record: true, wrote: true };
 const mockOvKind = () => new URLSearchParams(location.search).get('overlay');
 const MOCK_REPLACES = "MangoHud uses this file instead of your MangoHud.conf for this game. Lunaris copied your current settings into it; later changes to MangoHud.conf won't reach this game until you press Refresh.";
@@ -990,6 +1193,7 @@ handlers.game_overlay_view = ({ key }) => {
   return {
     key, mode: state === 'ours' ? mockOv.mode : 'off', record: state === 'ours' ? mockOv.record : false, state,
     conf_name: known ? 'wine-Racer.conf' : null, path: known ? '~/.config/MangoHud/wine-Racer.conf' : null,
+    installed: kind !== 'missing',
     everywhere: kind === 'everywhere' ? 'MANGOHUD=1 is set in your session settings (environment.d), so MangoHud is probably loaded for every Vulkan game, Proton games included.' : null,
     config_file_note: kind === 'configfile' ? 'MANGOHUD_CONFIGFILE is set on this setup, so MangoHud reads that one file and ignores per-game files: the overlay settings here will have no effect.' : null,
     launch: 'mangohud %command%',
@@ -1090,6 +1294,7 @@ const mockServices = [
   { id: 'unit:example-fixer', units: ['example-fixer.timer', 'example-fixer.path'], label: 'example-fixer', enabled: true, locked: false, cost_ms: 2257 },
   { id: 'unit:example-notifier', units: ['example-notifier.service'], label: 'example-notifier', enabled: true, locked: false, cost_ms: null },
   ...[1, 2, 3].map((n) => ({ id: `unit:example-runner@${n}`, units: [`example-runner@${n}.service`], label: `example-runner@${n}`, enabled: true, locked: false, cost_ms: n === 1 ? 98 : null })),
+  { id: 'unit:example-relay', units: ['example-relay.service'], label: 'example-relay', enabled: true, locked: false, no_switch: 'It is set to start in a way that Lunaris could not put back, so it has no switch here.', cost_ms: null },
   { id: 'unit:example-watch', units: ['example-watch.path'], label: 'example-watch', enabled: false, locked: false, cost_ms: null },
   { id: 'unit:pipewire-example', units: ['pipewire-example.service', 'pipewire-example.socket'], label: 'pipewire-example', enabled: true, locked: true, system_wide: false, cost_ms: null },
   { id: 'unit:portal-example', units: ['portal-example.service'], label: 'portal-example', enabled: true, locked: false, system_wide: true, cost_ms: 425 },
@@ -1102,13 +1307,14 @@ handlers.startup_info = () => ({
     problem: null,
     can_edit: true,
     lines: [
-      { line_no: 12, name: 'example-bar', text: 'hl.exec_cmd("example-bar --flag value")', off: false },
-      { line_no: 31, name: 'example-daemon', text: "hl.exec_cmd(\"bash -c 'sleep 2; exec example-daemon --quiet'\")", off: false },
-      { line_no: 33, name: 'example-tool', text: 'hl.exec_cmd("sh -c \'[ -x \\"$HOME/bin/example-tool\\" ] && exec \\"$HOME/bin/example-tool\\"\'")', off: false },
-      { line_no: 34, name: 'example-old-thing', text: '-- hl.exec_cmd("example-old-thing")', off: true },
+      { line_no: 12, name: 'example-bar', what: null, text: 'hl.exec_cmd("example-bar --flag value")' },
+      { line_no: 31, name: 'example-daemon', what: null, text: "hl.exec_cmd(\"bash -c 'sleep 2; exec example-daemon --quiet'\")" },
+      { line_no: 33, name: 'example-tool', what: null, text: 'hl.exec_cmd("sh -c \'[ -x \\"$HOME/bin/example-tool\\" ] && exec \\"$HOME/bin/example-tool\\"\'")' },
+      { line_no: 36, name: 'wl-paste', what: 'passes copied text on to example-clips', text: "hl.exec_cmd(\"bash -c 'wl-paste --type text --watch example-clips store'\")" },
+      { line_no: 37, name: 'wl-paste', what: 'passes copied pictures on to example-clips', text: "hl.exec_cmd(\"bash -c 'wl-paste --type image --watch example-clips store'\")" },
     ],
   },
-  services: mockServices.map((r) => ({ system_wide: false, no_setting: false, ...structuredClone(r) })),
+  services: mockServices.map((r) => ({ system_wide: false, no_setting: false, no_switch: null, ...structuredClone(r) })),
   autostart: {
     honoured: false,
     entries: [
@@ -1127,9 +1333,8 @@ handlers.startup_switch_preview = ({ rowId, on }) => {
   const row = mockServices.find((r) => r.id === rowId);
   if (!row) throw new Error('That service is no longer listed.');
   const command = `systemctl --user ${on ? 'enable' : 'disable'} -- ${row.units.join(' ')}`;
-  const warning = !on && row.id === 'unit:example-runner@3' ? 'This one may not switch back on from here.' : null;
   mockStartupLast = { label: row.label, on };
-  return { token: `mock-st-${++mockStartupSeq}`, label: row.label, on, units: row.units, command, effect: 'This takes effect the next time you log in. It does not stop it now.', warning };
+  return { token: `mock-st-${++mockStartupSeq}`, label: row.label, on, units: row.units, command, effect: 'This takes effect the next time you log in. It does not stop it now.' };
 };
 handlers.startup_switch_confirm = ({ token }) => {
   if (!/^mock-st-/.test(token)) throw new Error('That request has expired. Switch it again.');
@@ -1228,27 +1433,33 @@ handlers.snap_create = async ({ description }) => {
 };
 
 // ---- Unlock more sensors (v2 task 4) ----
-// Each press of "Try it now" gives the next outcome so every one can be seen; `?unlock=works|nothing|refused|closed|badpw` fixes one.
+// Each press of "Try it now" gives the next outcome so every one can be seen; `?unlock=works|nothing|nochip|kept|unknown|refused|closed|badpw` fixes one.
 const mockFans = [{ label: 'CPU Fan', rpm: 1204 }, { label: 'Fan 2', rpm: 812 }, { label: 'Pump', rpm: 640 }, { label: 'Fan 10', rpm: 905 }];
 const mockVolts = [{ label: 'Vcore', volts: 1.008 }, { label: '+12V', volts: 12.096 }, { label: 'AVCC', volts: 3.328 }, { label: '+5V', volts: 5.04 }];
-const UNLOCK_ORDER = ['closed', 'badpw', 'refused', 'nothing', 'works'];
+const UNLOCK_ORDER = ['closed', 'badpw', 'refused', 'nochip', 'kept', 'unknown', 'nothing', 'works'];
 let mockUnlocked = false;
 let mockUnlockTries = 0;
 let mockUnlockStatus = { state: 'idle' };
 const mockOutcomes = {
   works: { kind: 'works', fans: 4, volts: 4 },
   nothing: { kind: 'nothing_found' },
-  refused: { kind: 'refused', message: "modprobe: ERROR: could not insert 'nct6775': No such device" },
+  nochip: { kind: 'no_chip' },
+  kept: { kind: 'chip_kept' },
+  unknown: { kind: 'board_unknown' },
+  refused: { kind: 'refused', message: "modprobe: ERROR: could not insert 'nct6775': Key was rejected by service" },
   closed: { kind: 'prompt_closed' },
   badpw: { kind: 'password_not_accepted' },
 };
+const mockNoFans = () => new URLSearchParams(location.search).has('nofans');
 handlers.unlock_info = () => ({
   fans: mockUnlocked ? mockFans.length : 0,
+  fans_still: 0,
   volts: mockUnlocked ? mockVolts.length : 0,
-  fans_locked: !mockUnlocked,
-  volts_locked: !mockUnlocked,
-  cpu_watts_locked: true,
-  board_permanent: 'echo nct6775 | sudo tee /etc/modules-load.d/lunaris-sensors.conf',
+  offer: mockUnlocked || mockNoFans() ? null : 'nct6775',
+  tried: false,
+  cpu_watts_locked: !mockNoFans(),
+  cpu_watts_absent: mockNoFans(),
+  board_permanent: mockUnlocked ? 'echo nct6775 | sudo tee /etc/modules-load.d/lunaris-sensors.conf' : null,
   board_undo: 'sudo rm /etc/modules-load.d/lunaris-sensors.conf',
   watts_permanent: "echo 'z /sys/class/powercap/intel-rapl:0/energy_uj 0444 root root -' | sudo tee /etc/tmpfiles.d/lunaris-power.conf && sudo systemd-tmpfiles --create /etc/tmpfiles.d/lunaris-power.conf",
   watts_undo: 'sudo rm /etc/tmpfiles.d/lunaris-power.conf',
@@ -1278,8 +1489,10 @@ function mockReading(t) {
   const cpuT = 38 + load * 0.45 + 1.5 * Math.sin(t / 9000);
   const gpuL = Math.max(0, busy * 70 * Math.max(0, Math.sin(t / 7000)) + 2);
   const pair = (avg, spread) => [Math.max(0, avg), Math.max(0, avg + spread)];
+  // A card that sleeps has no readings then, one that does not tell its load never has.
+  const gpu = (...p) => (!mockCard() || (mockCard() === 'asleep' && gpuL > 8) ? p : p.map(() => null));
   return [
-    pair(load, 18), pair(cpuT, 9), pair(gpuL, 22), pair(34 + gpuL * 0.5, 6), pair(18 + gpuL * 2.2, 40),
+    pair(load, 18), pair(cpuT, 9), ...gpu(pair(gpuL, 22), pair(34 + gpuL * 0.5, 6), pair(18 + gpuL * 2.2, 40)),
     pair(41 + busy * 22, 4), pair(2 + busy * 3, 1), pair(58 + (t % (6 * H_DAY)) / (6 * H_DAY) * 4, 0), pair(35 + busy * 9, 4),
     pair(80000 + busy * 3.5e6 * Math.abs(Math.sin(t / 5000)), 6e6), pair(20000 + busy * 4e5, 1e6), pair(3e5 + busy * 2e7, 9e7), pair(2e5 + busy * 1e7, 6e7),
     pair(1 + busy * 6, 3), pair(0.1 + busy * 2.5 * Math.max(0, Math.sin(t / 3000)), 4),
@@ -1318,7 +1531,7 @@ handlers.ready_to_play = () => {
   const now = Math.floor(Date.now() / 1000);
   if (new URLSearchParams(location.search).get('ready') === 'clear') return { findings: [], checked_at_s: now };
   if (new URLSearchParams(location.search).get('ready') === 'convert') {
-    return { checked_at_s: now, findings: [{ kind: 'job_convert', text: 'A drive conversion is copying your files (42% done), which reads and writes a lot on the drives. Games may load slower until it is paused or finished.', page: 'storage', page_arg: 'convert', action: 'pause_conversion' }] };
+    return { checked_at_s: now, findings: [{ kind: 'job_convert', text: 'A drive conversion is copying your files (42% done), which reads and writes a lot on the drives. Games may load slower until it is paused or finished.', page: 'tools', page_arg: 'convert', action: 'pause_conversion' }] };
   }
   return {
     checked_at_s: now,
@@ -1395,7 +1608,7 @@ const mockApps = [
   mockApp('personal:example-tool.desktop', 'Example Tool', 'personal', 214, 5, { basis: 'seen' }),
   mockApp('personal:example-flasher.desktop', 'Example Flasher', 'personal', 198, 220),
   mockApp('personal:example-gamelauncher.desktop', 'Example Game Launcher', 'personal', 301, null),
-  mockApp('personal:lunaris.desktop', 'Lunaris', 'personal', 180, 'running', { locked: 'Lunaris itself — use its uninstall script' }),
+  mockApp('personal:lunaris.desktop', 'Lunaris', 'personal', 180, 'running', { locked: 'Lunaris itself. Remove it the way you installed it' }),
   mockApp('game:1000001', 'Example Adventure', 'game', 54.2 * A_GB, 9, { basis: 'steam', locked: 'Managed by Steam — remove it there' }),
   mockApp('game:1000002', 'Example Puzzle', 'game', 524 * A_MB, null, { locked: 'Managed by Steam — remove it there' }),
   mockApp('game:1000003', 'Example Racer', 'game', 18.9 * A_GB, 400, { basis: 'steam', locked: 'Managed by Steam — remove it there' }),
@@ -1492,18 +1705,18 @@ const advAll = [
   { kind: 'apps_unused', text: '3 apps over 500 MB have not been used in 3 months, 4.1 GB in all.', why: 'Removing what you no longer use frees room. You see the whole list before anything is removed.', page: 'apps', page_arg: 'unused', button: 'Open Apps', can_hide_for_good: true, hide_days: 30 },
   { kind: 'temp_trend', text: 'The processor typically ran at 61 °C this week, against 51 °C in the first days Lunaris watched. Dust or a fan may be the cause.', why: 'A computer that runs warmer than it used to often needs its fans and vents cleaned.', page: 'history', page_arg: 'metric=cpu_temp', button: 'Open History', can_hide_for_good: true, hide_days: 30 },
   { kind: 'slow_start', text: 'Starting the PC takes about 41 seconds. The slowest item is example-sync, at about 12 seconds.', why: 'Things that start with the PC make you wait; Startup lets you switch some of them off.', page: 'startup', page_arg: null, button: 'Open Startup', can_hide_for_good: true, hide_days: 30 },
-  { kind: 'sensors_locked', text: 'Fan and voltage readings are locked on this computer.', why: 'Unlocking shows fan speeds and voltages. It asks for your password once, and lasts until the next restart.', page: 'settings', page_arg: 'unlock', button: 'Unlock more sensors', can_hide_for_good: true, hide_days: 30 },
+  { kind: 'sensors_locked', text: 'The fan and voltage readings are locked on this computer.', why: 'Loading a sensor driver may show what the board measures. It asks for your password once, and lasts until the next restart.', page: 'tools', page_arg: 'unlock', button: 'Unlock more sensors', can_hide_for_good: true, hide_days: 30 },
   { kind: 'snapshots', text: '64 snapshots are kept, and deleting the ones you do not need could free about 58.3 GB.', why: 'Snapshots take room on the drive. The Snapshots page lists them; nothing is deleted without you choosing.', page: 'snapshots', page_arg: null, button: 'Open Snapshots', can_hide_for_good: true, hide_days: 30 },
   { kind: 'updates_waiting', text: '11 updates are waiting. They have been waiting for about 16 days. The last system update was 19 days ago.', why: 'Updates carry security fixes. Lunaris never installs anything; the Apps page lists them and shows the command to run yourself.', page: 'apps', page_arg: null, button: 'Open Apps', copy: 'paru', can_hide_for_good: true, hide_days: 30 },
-  { kind: 'after_update', text: 'Since the update on 8 December 2026: 1 service is failing that was not failing before: example-sync.service. A program has crashed since: example-app.', why: 'Lunaris compared what fails now with what failed just before the update. It looks again only once after each update.', page: 'logs', page_arg: null, button: 'Open Logs', extra: { text: 'A snapshot was taken just before this update (number 41) and one just after (number 42). If something broke, you can go back to the earlier one.', page: 'snapshots', page_arg: null, button: 'Open Snapshots' }, can_hide_for_good: true, hide_days: 30 },
-  { kind: 'game_recap', text: 'Example Racer was played for 2 h 10 min. The processor averaged 61 °C and peaked at 74 °C. The graphics card averaged 70 °C and peaked at 86 °C. Memory in use peaked at 18.1 GB. The least free video memory was 1.2 GB. The graphics card reached 86 °C, above your 80 °C heads-up level.', why: 'These are the numbers Lunaris saw while the game was fullscreen. The last twenty sessions are listed on the History page.', page: 'games', page_arg: 'game=steam:1234', button: 'Open Games', can_hide_for_good: true, hide_days: 30 },
+  { kind: 'after_update', text: 'Since the update on 8 December 2026: 1 service is failing that was not failing before: example-sync.service. A program has crashed since: example-app.', why: 'Lunaris compared what fails now with what failed just before the update. It looks again only once after each update.', page: 'problems', page_arg: 'tab=logs', button: 'Look in the logs', extra: { text: 'A snapshot was taken just before this update (number 41) and one just after (number 42). If something broke, you can go back to the earlier one.', page: 'snapshots', page_arg: null, button: 'Open Snapshots' }, can_hide_for_good: true, hide_days: 30 },
+  { kind: 'game_recap', text: 'Example Racer was played for 2 h 10 min. The processor averaged 61 °C and peaked at 74 °C. The graphics card averaged 70 °C and peaked at 86 °C. Memory in use peaked at 18.1 GB. The least free video memory was 1.2 GB. The graphics card reached 86 °C, above its alert level of 80 °C.', why: 'These are the numbers Lunaris saw while the game was fullscreen. The sessions of the last year are on the Games page.', page: 'games', page_arg: 'game=steam:1234', button: 'Open Games', can_hide_for_good: true, hide_days: 30 },
   { kind: 'game_hotter', text: 'Example Racer has been running hotter lately: the graphics card averaged 77 °C over its last 3 sessions, against a usual 67 °C in the 8 before. A warmer room, dust, a fan that has slowed down, old thermal paste or different game settings can all do this; Lunaris cannot tell which.', why: 'Compared with the same game\'s own earlier sessions, so a game that is simply heavier does not count.', page: 'games', page_arg: 'game=steam:1234', button: 'Open Games', can_hide_for_good: true, hide_days: 30 },
   { kind: 'start_line', text: 'Lunaris does not start with the PC.', why: 'Nothing in your desktop\'s start-up lines, autostart folders or user services starts it. Add this line to your desktop\'s config yourself; Lunaris only shows it and never edits that file.', page: 'settings', page_arg: 'start', button: 'Open Settings', copy: 'hl.exec_cmd("~/.local/bin/lunaris --hidden")', can_hide_for_good: true, hide_days: 30 },
   { kind: 'battery_evening', text: 'Logitech MX Master 3S is at 28% and has been using about 31 points a day, so it will probably reach 10% tomorrow morning, around 8:15. Putting it on charge tonight means it does not stop working while you use it.', why: 'This is a guess from how fast the battery has been dropping lately, so "probably" and "about". Lunaris shows it once for each charge and does not notify.', page: 'history', page_arg: 'battery=hidpp_battery_0', button: 'See the charge history', can_hide_for_good: true, hide_days: 30 },
 ];
 if (['watch', 'risen'].includes(mockCounts.mode)) {
   const f = mockCountFiles()[0];
-  advAll.unshift({ kind: 'file_errors', text: `Samsung SSD 970 PRO 2TB: ${f.line} ${f.note}`, why: 'Some files there may be damaged. The command below checks every file on the drive. It only reads, changes nothing and may take a while. If it reports uncorrectable errors, the Logs page names the files. It counts damaged spots again, so the number can rise. When you have looked into it, press "I checked this drive" on the Drives page.', page: 'drives', page_arg: null, button: 'Open Drives', copy: f.command, can_hide_for_good: false, hide_days: 1 });
+  advAll.unshift({ kind: 'file_errors', text: `Samsung SSD 970 PRO 2TB: ${f.line} ${f.note}`, why: 'Some files there may be damaged. The command below checks every file on the drive. It only reads, changes nothing and may take a while. If it reports uncorrectable errors, the logs name the files. It counts damaged spots again, so the number can rise. When you have looked into it, press "I checked this drive" on the Drives page.', page: 'drives', page_arg: null, button: 'Open Drives', copy: f.command, can_hide_for_good: false, hide_days: 1 });
 }
 if (['fan', 'fans', 'fanrest'].includes(ADV_MODE)) {
   const again = 'the processor stays at 92 °C or more for a minute';
@@ -1511,7 +1724,10 @@ if (['fan', 'fans', 'fanrest'].includes(ADV_MODE)) {
   if (ADV_MODE === 'fans') Object.assign(advAll[0], { text: 'The fan "Fan 3" and 1 more read 0 while the processor is at 88 °C. Earlier they were turning.', why: 'Fans that have stopped can let a part overheat. Check that they are plugged in and turning. Lunaris does not know which parts these fans cool.', fans: [...advAll[0].fans, { id: 'nct6799/fan6', name: 'Fan 6', again }] });
   if (ADV_MODE === 'fanrest') Object.assign(advAll[0], { text: 'The fan "Fan 3" has stood still for 15 minutes or more in all, with the processor above 70 °C. Earlier it was turning.', why: 'Some fans rest on purpose until it gets warmer. If this one should be turning, check that it is plugged in. Lunaris does not know which part it cools.' });
 }
-const advLabels = { drive_full: 'A drive is getting full', file_errors: "Errors counted by a drive's file system", apps_unused: 'Apps you have not used in a while', temp_trend: 'Running warmer than before', slow_start: 'Slow start-up', sensors_locked: 'Fan and voltage readings are locked', snapshots: 'Many or large snapshots', updates_waiting: 'Updates have been waiting a while', after_update: 'What changed after an update', game_recap: 'A recap of a game session', game_hotter: 'A game running hotter than before', battery_evening: 'A wireless device will run out by tomorrow noon' };
+if (['remind', 'none'].includes(mockCheckMode)) {
+  advAll.unshift({ kind: 'files_check', text: mockCheckMode === 'none' ? 'Lunaris does not know when all the files on your main drive were last checked for damage.' : 'The files on your main drive were last checked for damage 34 days ago.', why: 'A check reads every file and finds a damaged one before you need it. You start it on the Drives page; it asks for your password.', page: 'drives', button: 'Open Drives', can_hide_for_good: true, hide_days: 30, severity: 1 });
+}
+const advLabels = { drive_full: 'A drive is getting full', files_check: 'The reminder to check your files for damage', file_errors: "Errors counted by a drive's file system", apps_unused: 'Apps you have not used in a while', temp_trend: 'Running warmer than before', slow_start: 'Slow start-up', sensors_locked: 'Fan and voltage readings are locked', snapshots: 'Many or large snapshots', updates_waiting: 'Updates have been waiting a while', after_update: 'What changed after an update', game_recap: 'A recap of a game session', game_hotter: 'A game running hotter than before', battery_evening: 'A wireless device will run out by tomorrow noon' };
 const advHidden = ADV_MODE === 'hidden' ? { slow_start: Math.floor(Date.now() / 1000) + 19 * 86400, snapshots: ADV_FOREVER } : {};
 function advCards() {
   const left = (c) => c.fans.filter((f) => !(`fan:${f.id}` in advHidden));
@@ -1521,7 +1737,7 @@ const advHelp = new Set(['drive_full', 'temp_trend', 'slow_start', 'updates_wait
 handlers.advice_list = () => [
   ...structuredClone(advCards()).map((c) => ({ ...c, help: advHelp.has(c.kind) })),
   // `?alarm=1` adds an alert at its "not good" level (the logo turns red), `?alarm=look` one at "worth a look".
-  ...(advAlarm() ? [{ kind: 'look_alert', text: 'Processor is running hot (97 °C)', why: 'A reading is over the level you set an alert for. It may pass by itself.', page: 'overview', page_arg: null, button: 'Open the Overview', can_hide_for_good: false, hide_days: 1, severity: advAlarm() === '1' ? 2 : 1 }] : []),
+  ...(advAlarm() ? [{ kind: 'look_alert', text: 'Processor is running hot (97 °C)', why: 'A reading is over its alert level. It may pass by itself.', page: 'overview', page_arg: null, button: 'Open the Overview', can_hide_for_good: false, hide_days: 1, severity: advAlarm() === '1' ? 2 : 1 }] : []),
 ];
 // ---- Fix-it assistant (version 5, stage 3) ----
 const mockGuides = {
@@ -1535,7 +1751,7 @@ const mockGuides = {
     { kind: 'copy_command', label: 'List what took longest', text: 'systemd-analyze blame --no-pager' },
     { kind: 'copy_command', label: 'Show what the start-up waited for', text: 'systemd-analyze critical-chain --no-pager' } ] },
   service_failed: { title: 'A background service failed', explanation: 'A service you switched on tried to run and stopped with an error, so whatever it was meant to do is not happening. Read why it stopped first. If you do not need it, switching it off stops it from failing at every login; you can switch it back on.', steps: [
-    { kind: 'open_page', label: 'Read why it stopped in Logs', page: 'logs' },
+    { kind: 'open_page', label: 'Read why it stopped in the logs', page: 'problems', arg: 'tab=logs' },
     { kind: 'copy_command', label: 'See its state and its last lines', text: 'systemctl --user status example-notifier.service' },
     { kind: 'do_action', label: 'Switch it off for the next login (you see a preview first)', action: 'switch_service_off', unit: 'example-notifier.service' } ] },
 };
@@ -1840,8 +2056,8 @@ handlers.convert_card = () => (mockCv && !['done', 'cancelled', 'abandoned'].inc
 // ---- Busy now (version 6): invented programs; Steam never closes politely, so "Force it to close" can be seen ----
 const busyProgs = [
   { key: '2000', name: 'Firefox', parts: 5, cpu_pct: 7.4, mem_bytes: 2.4e9, gpu: 3.1e8, read: 1.2e6, write: 2e5, has_window: true, mine: true, critical: false },
-  { key: '2200', name: 'Steam', parts: 3, cpu_pct: 3.1, mem_bytes: 9.1e8, gpu: 1.4e8, read: 6e5, write: 1e5, has_window: true, mine: true, critical: false },
-  { key: '2300', name: 'Example game', parts: 4, cpu_pct: 14.2, mem_bytes: 5.2e9, gpu: 6.6e9, read: 9e6, write: 4e5, has_window: true, mine: true, critical: false },
+  { key: '2200', name: 'Steam', parts: 3, cpu_pct: 3.1, mem_bytes: 9.1e8, gpu: 1.4e8, read: 6e5, write: 1e5, has_window: true, mine: true, critical: false, runs: ['2300'], also: ['Example overlay'] },
+  { key: '2300', name: 'Example game', game: true, parts: 4, cpu_pct: 14.2, mem_bytes: 5.2e9, gpu: 6.6e9, read: 9e6, write: 4e5, has_window: true, mine: true, critical: false, also: ['Notes', 'Syncthing', 'overlay.py'] },
   { key: '2400', name: 'Example video editor', parts: 3, cpu_pct: 0.6, mem_bytes: 6.1e9, gpu: 1.1e9, read: 0, write: 0, has_window: false, mine: true, critical: false },
   { key: '2102', name: 'Cargo', parts: 2, cpu_pct: 2.2, mem_bytes: 7.4e8, gpu: 0, read: 3.4e6, write: 8.8e6, has_window: false, mine: true, critical: false },
   { key: '1300', name: 'Hyprland', parts: 1, cpu_pct: 1.4, mem_bytes: 3.1e8, gpu: 9e7, read: 0, write: 0, has_window: false, mine: true, critical: true },
@@ -1852,7 +2068,7 @@ const busyProgs = [
   { key: '2700', name: 'Example wallpaper', parts: 1, cpu_pct: 0.3, mem_bytes: 9e7, gpu: 0, read: 0, write: 0, has_window: false, mine: true, critical: false },
   { key: '2701', name: 'Example wallpaper', parts: 1, cpu_pct: 0.3, mem_bytes: 9e7, gpu: 0, read: 0, write: 0, has_window: false, mine: true, critical: false },
   { key: '2500', name: 'Example idle helper', parts: 1, cpu_pct: 0.1, mem_bytes: 1.6e9, gpu: 0, read: 0, write: 0, has_window: false, mine: true, critical: false, service: true },
-  { key: '2100', name: 'Kitty', parts: 1, cpu_pct: 0.1, mem_bytes: 1.1e8, gpu: 2e7, read: 0, write: 0, has_window: true, mine: true, critical: false },
+  { key: '2100', name: 'Kitty', parts: 1, cpu_pct: 0.1, mem_bytes: 1.1e8, gpu: 2e7, read: 0, write: 0, has_window: true, mine: true, critical: false, terminal: true, jobs: ['cargo', 'render.py', 'ssh', 'rsync', 'htop', 'ncdu', 'Vim'] },
 ];
 const busyEnded = new Set();
 let busySeq = 0;
@@ -1863,6 +2079,9 @@ handlers.busy_list = () => {
     id: `mockb-${n}-${p.key}`, key: p.key, name: p.name, parts: p.parts, cpu_pct: j(p.cpu_pct), mem_bytes: Math.round(j(p.mem_bytes)),
     gpu_mem_bytes: Math.round(p.gpu), disk_read_bps: p.read == null ? null : Math.round(j(p.read)), disk_write_bps: p.write == null ? null : Math.round(j(p.write)),
     has_window: p.has_window, mine: p.mine, critical: p.critical, own: !!p.own, service: !!p.service, known_app: !!p.known || p.has_window === true || p.name === 'Example video editor', fingerprint: `fp${p.key}`, part_names: [p.name.toLowerCase(), 'helper'].slice(0, p.parts > 1 ? 2 : 1),
+    game: !!p.game, carries: busyProgs.filter((g) => p.runs?.includes(g.key) && !busyEnded.has(g.key)).map((g) => ({ name: g.name, game: true, app: true, ends: false }))
+      .concat((p.jobs ?? []).map((name) => ({ name, game: false, app: name === 'Vim', ends: false }))),
+    also: (p.also ?? []).map((name) => ({ name, game: false, app: false, ends: true })), inside: null, terminal: !!p.terminal,
   }));
 };
 {
@@ -1896,6 +2115,14 @@ handlers.news_way_back = () => {
 };
 handlers.news_open = () => {};
 
+// ---- Quit: `?tray=none` for a desktop without a tray, `?close=keep|quit` once the question was answered, `?quit=copy` while a drive is copied ----
+handlers.tray_there = () => new URLSearchParams(location.search).get('tray') !== 'none';
+handlers.quit_note = () => (new URLSearchParams(location.search).get('quit') === 'copy' ? 'A drive conversion is copying your files (43% done). Quitting pauses it: nothing is deleted, and Continue on the Extra tools page goes on with it.' : null);
+handlers.quit_app = () => {};
+handlers.close_dialog_up = () => {};
+handlers.close_answer = () => {};
+handlers.set_close_keeps = () => {};
+
 // ---- Version 6, looks: quick jump's "Mute alerts for 1 hour" ----
 handlers.mute_alerts = () => {
   const t = new Date(Date.now() + 3600000);
@@ -1905,4 +2132,60 @@ handlers.mute_alerts = () => {
 handlers.set_mini_view = ({ view }) => {
   if (view !== 'moon' && view !== 'dials') throw new Error(`unknown mini view: ${view}`);
   mockConfig.mini_view = view;
+};
+
+// ---- Merged pages (version 12) ----
+// History, Messages: `?messages=none` for an empty list, `?messages=fail` for one that cannot be read, `?messages=many` for a full one.
+handlers.messages_list = async () => {
+  const q = new URLSearchParams(location.search).get('messages');
+  if (q === 'fail') throw new Error('mock');
+  if (q === 'none') return { since: null, messages: [] };
+  const now = Math.floor(Date.now() / 1000);
+  const at = (days, hour, min = 0) => { const d = new Date((now - days * 86400) * 1000); d.setHours(hour, min, 0, 0); return Math.floor(d.getTime() / 1000); };
+  const m = (t, kind, level, title, body, page, arg = null, shown = 'yes') => ({ t, kind, level, title, body, page, arg, shown });
+  const hot = 'The graphics card is hot';
+  const list = [
+    m(now - 25 * 60, 'CpuHot', 'notice', 'The processor is warm', 'It has been at 88 °C or more for five minutes.', 'history', 'metric=cpu_temp'),
+    m(now - 70 * 60, 'Crash', 'notice', 'A program crashed: Example Browser', 'It stopped unexpectedly. The Problems page has the details.', 'problems', 'tab=logs'),
+    m(now - 95 * 60, 'GpuHot', 'notice', hot, 'It reached 90 °C.', 'history', 'metric=gpu_temp', 'game'),
+    m(now - 118 * 60, 'GpuHot', 'notice', hot, 'It reached 91 °C.', 'history', 'metric=gpu_temp', 'game'),
+    m(now - 131 * 60, 'GpuHot', 'notice', hot, 'It reached 89 °C.', 'history', 'metric=gpu_temp'),
+    m(now - 150 * 60, 'GpuHot', 'notice', hot, 'It reached 90 °C.', 'history', 'metric=gpu_temp'),
+    m(at(1, 23, 40), 'AfterUpdate', 'notice', 'A service fails since the update: example-sync', 'It was not failing before the update. The Problems page has the details.', 'problems', 'tab=look', 'quiet'),
+    m(at(1, 23, 12), 'DiskFull', 'alarm', 'Main drive is 96% full', '79.8 GB is left.', 'storage', null, 'yes'),
+    m(at(1, 17, 5), 'Battery', 'notice', 'Example Mouse is at 12%', 'It has about a day left.', 'history', 'battery=mouse', 'muted'),
+    m(at(1, 16, 30), 'Battery', 'notice', 'Example Headset is at 15%', null, 'history', 'battery=headset', 'muted'),
+    m(at(3, 9, 20), 'Health', 'alarm', 'Example SSD 1TB: Back up now', 'The drive reports damaged spots. The Drives page says more.', 'drives'),
+    m(at(3, 8, 2), 'Updates', 'notice', '34 updates are waiting', 'The newest snapshot is from yesterday.', 'apps'),
+    m(at(6, 20, 15), 'CpuHot', null, 'The processor is hot', null, 'history'),
+    m(at(6, 14, 1), 'Crash', null, 'A program crashed: example-game', null, 'logs'),
+    m(at(9, 11, 47), 'DriveHot', null, 'The drive is getting warm', null, 'history'),
+  ];
+  if (q === 'many') for (let i = 0; list.length < 500; i += 1) list.push(m(at(10 + Math.floor(i / 20), 22 - (i % 20)), 'CpuHot', i % 7 ? 'notice' : 'alarm', `Example message ${i % 13}`, 'An example of a longer line that says what was measured and what it means for this computer.', 'history'));
+  return { since: at(24, 12), messages: list.sort((a, b) => b.t - a.t) };
+};
+
+// ---- Version 12, f-update: `?restart`; `?left=none|unread`; `?firmware=none|nolist|old|unknown|absent|slow` ----
+const mockX = (k) => new URLSearchParams(location.search).get(k);
+handlers.restart_view = () => (mockX('restart') == null ? null : ['Restart the PC to finish the update of the kernel, the graphics driver, systemd and 2 more.', 'Until then, new games and programs that use the graphics card may fail to start, and newly plugged-in devices and some drives may not work.']);
+handlers.left_files = () => {
+  const now = Math.floor(Date.now() / 1000);
+  const file = (path, owner, advice, days = 3) => ({ path, at_s: now - days * 86400, kind: path.endsWith('.pacsave') ? 'saved' : 'new', owner, what: path.endsWith('.pacsave') ? 'Your earlier settings, set aside when an app was removed or stopped using this file' : "The new version's settings; yours are still in use", advice, keep_yours: false });
+  const files = mockX('left') ? [] : [
+    file('/etc/pacman.conf.pacnew', 'pacman', 'Keep yours, and copy over any new option you want. The new one does not have your own choices.'),
+    file('/etc/locale.gen.pacnew', 'glibc', 'Keep yours: it holds the languages you switched on.'),
+    file('/etc/example-app/example.conf.pacsave', null, 'Nothing is done with it. Keep it until you are sure you do not want those settings.', 40),
+  ];
+  return { files, unread: mockX('left') !== 'none', command: "DIFFPROG='diff -u --color=auto' pacdiff --sudo --backup --find" };
+};
+handlers.left_file_diff = () => ({ state: 'lines', kind: 'new', cut: false, lines: [{ mark: ' ', text: '[options]' }, { mark: '-', text: '#ParallelDownloads = 5' }, { mark: '+', text: 'ParallelDownloads = 8' }, { mark: ' ', text: 'CheckSpace' }] });
+handlers.firmware_view = () => {
+  const q = mockX('firmware');
+  if (q === 'slow') return new Promise(() => {});
+  const at = Math.floor(Date.now() / 1000) - (q === 'old' ? 45 : 5) * 86400;
+  if (q === 'absent') return null;
+  if (q === 'nolist') return { state: 'no_list', items: [], list_at: null, old: false };
+  if (q === 'unknown') return { state: 'not_known', items: [], list_at: null, old: false };
+  const items = q ? [] : [{ device: 'Example SSD 1TB', installed: '2B4QFXM7', new: '3B4QFXM7', what: 'NVM Express solid state drive', urgency: 'high' }];
+  return { state: 'ok', items, list_at: at, old: q === 'old' };
 };

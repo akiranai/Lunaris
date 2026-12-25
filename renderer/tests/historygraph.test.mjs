@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { METRICS, GROUPS, toggle, linear, valueRange, valueTicks, segments, linePath, bandPath, nearestIndex, pointAt, axisRange, axisTicks, whenText, dateText, clock, summaryLines, index } from '../js/lib/historygraph.js';
+import { METRICS, GROUPS, toggle, linear, valueRange, valueTicks, segments, linePath, bandPath, nearestIndex, pointAt, axisRange, axisTicks, whenText, dateText, clock, summaryLines, index, emptyText, EMPTY_TEXT } from '../js/lib/historygraph.js';
 
 const utc = () => 0;
 const pt = (t, v0) => ({ t, v: METRICS.map((_, i) => (i === 0 ? [v0, v0 + 1] : null)) });
@@ -142,4 +142,12 @@ test('the three plain lines', () => {
   assert.match(summaryLines({ days: 4, hottest: null, busiest_hour: null, comparison: null })[2], /No temperature readings/);
   assert.match(summaryLines({ days: 0.2, hottest: null, busiest_hour: null, comparison: null })[2], /under a day/);
   assert.deepEqual(summaryLines(null), ['', '', '']);
+});
+
+test('a graph without a line says why: a card that tells no load, or a young history', () => {
+  const pts = [pt(0, 5), pt(60, 6)];
+  assert.equal(emptyText(pts, ['cpu_load', 'gpu_load']), '');
+  assert.equal(emptyText(pts, ['gpu_load']), 'There are no readings of graphics load in this time.');
+  assert.equal(emptyText(pts, ['gpu_load', 'gpu_temp']), 'There are no readings of these in this time.');
+  assert.equal(emptyText(pts.slice(1), ['cpu_load']), EMPTY_TEXT);
 });

@@ -1,14 +1,15 @@
-// Advice: plain cards about things Lunaris noticed. It never acts, never notifies.
+// Problems, "Worth a look": plain cards about things Lunaris noticed. It never acts, never notifies.
 // Each card says what was noticed, why it matters, and offers the page that can act,
 // "Not now" (hidden for 30 days) and "Don't suggest this" (hidden for good).
 // Everything from the backend goes in with textContent only.
 import { call } from '../api.js';
-import { adviceList } from '../lib/advicelist.js';
-import { hashFor } from '../lib/pagearg.js';
+import { adviceList, cardKey, actionsKey } from '../lib/advicelist.js';
+import { addressFor } from '../lib/route.js';
+import { keepRows, setText } from '../lib/keeprows.js';
 import { copyField } from '../lib/copyfield.js';
 import { confirm } from '../lib/dialog.js';
 import { restButtons } from '../lib/fanview.js';
-import { openFix, FIX_BUTTON } from './advice-fix.js';
+import { openFix, closeFix, FIX_BUTTON } from './advice-fix.js';
 
 let S = null;
 
@@ -20,34 +21,61 @@ function h(tag, cls, text) {
 }
 
 export function unmount() {
-  if (S) { S.alive = false; S.off?.(); }
+  if (S) { S.alive = false; S.off?.(); closeFix(); }
   S = null;
 }
+
+/** Another tab is open now: a guide does not stay over it. */
+export const hidden = closeFix;
+
+/** What stands on a card now, by card: its parts, and what its buttons and its line to copy were made from. */
+const shown = new WeakMap();
 
 function cardEl(c, me) {
   const card = h('article', 'panel adv-card');
   card.dataset.kind = c.kind;
-  const body = h('div', 'adv-body');
-  body.append(h('p', 'adv-text', c.text), h('p', 'adv-why muted', c.why));
-  if (c.copy) body.append(copyField(c.copy));
-  if (c.extra) body.append(h('p', 'adv-text adv-extra', c.extra.text));
-  card.append(body);
-  const row = h('div', 'adv-actions');
-  const open = h('a', 'btn adv-open', c.button);
-  open.href = hashFor(c.page, c.page_arg);
-  row.append(open);
+  const at = { body: h('div', 'adv-body'), text: h('p', 'adv-text'), why: h('p', 'adv-why muted'), copy: null, line: null, extra: h('p', 'adv-text adv-extra'), row: h('div', 'adv-actions'), actions: null };
+  at.body.append(at.text, at.why, at.extra);
+  card.append(at.body, at.row);
+  shown.set(card, at);
+  fillCard(card, c, me);
+  return card;
+}
+
+/** Brings a card up to date in place: its words as they are now, its buttons only when they are other ones. */
+function fillCard(card, c, me) {
+  const at = shown.get(card);
+  setText(at.text, c.text);
+  setText(at.why, c.why);
+  if (at.line !== (c.copy ?? null)) {
+    at.copy?.remove();
+    at.copy = c.copy ? copyField(c.copy) : null;
+    if (at.copy) at.why.after(at.copy);
+    at.line = c.copy ?? null;
+  }
+  setText(at.extra, c.extra?.text ?? '');
+  at.extra.hidden = !c.extra;
+  const key = actionsKey(c);
+  if (key !== at.actions) {
+    const held = at.row.contains(document.activeElement) ? document.activeElement.textContent : null;
+    at.row.replaceChildren(...actionButtons(c, me));
+    at.actions = key;
+    if (held != null) ([...at.row.children].find((b) => b.textContent === held) ?? at.row.firstChild).focus();
+  }
+  at.row.querySelector('.adv-go').href = addressFor(c.page, c.page_arg);
+  if (c.extra) at.row.querySelector('.adv-go-extra').href = addressFor(c.extra.page, c.extra.page_arg);
+}
+
+function actionButtons(c, me) {
+  const out = [h('a', 'btn adv-open adv-go', c.button)];
   if (c.help) {
     const fix = h('button', 'btn adv-open adv-fix', FIX_BUTTON);
     fix.type = 'button';
     fix.title = 'A guided fix: what Lunaris saw and the steps, each one a click. Nothing runs by itself.';
     fix.addEventListener('click', () => openFix(c.kind));
-    row.append(fix);
+    out.push(fix);
   }
-  if (c.extra) {
-    const more = h('a', 'btn adv-open', c.extra.button);
-    more.href = hashFor(c.extra.page, c.extra.page_arg);
-    row.append(more);
-  }
+  if (c.extra) out.push(h('a', 'btn adv-open adv-go-extra', c.extra.button));
   const days = c.hide_days === 1 ? 'a day' : `${c.hide_days} days`;
   const notNow = c.can_hide_for_good ? `Hides this suggestion for ${days}.` : `Hides this for ${days}. It comes back at once if it gets worse.`;
   // A waiting drive conversion is not a suggestion that can be hidden: it is the owner's own unfinished job.
@@ -66,27 +94,28 @@ function cardEl(c, me) {
       try {
         await call('advice_hide', { kind: c.kind, forGood, fan: fan?.id ?? null });
         await load(me);
+        b.disabled = false; // the card may still be there: its buttons are only built again when they are other ones
       } catch (e) {
         b.disabled = false;
         me.error.textContent = String(e);
         me.error.hidden = false;
       }
     });
-    row.append(b);
+    out.push(b);
   }
-  card.append(row);
-  return card;
+  return out;
 }
 
 function draw(me, cards) {
-  // The list is read often; the cards are only rebuilt when something in it changed.
+  // The list is read often; nothing is touched while it says the same.
   const key = JSON.stringify(cards);
   me.error.hidden = true;
   if (key === me.key) return;
   me.key = key;
-  me.grid.replaceChildren(...cards.map((c) => cardEl(c, me)));
+  // A card stays the same card while its numbers change: it keeps the keyboard and selected text.
+  keepRows(me.grid, cards.map((c) => [cardKey(c), () => cardEl(c, me), (el) => fillCard(el, c, me)]));
   me.empty.hidden = cards.length > 0;
-  me.sub.textContent = cards.length === 0 ? '' : `${cards.length} thing${cards.length === 1 ? '' : 's'} worth a look. Nothing here changes by itself.`;
+  setText(me.sub, cards.length === 0 ? '' : `${cards.length} thing${cards.length === 1 ? '' : 's'} worth a look. Nothing here changes by itself.`);
 }
 
 async function load(me) {
@@ -94,7 +123,7 @@ async function load(me) {
     await adviceList(call).refresh();
   } catch (e) {
     if (!me.alive) return;
-    me.error.textContent = 'Advice could not be read just now.';
+    me.error.textContent = 'The suggestions could not be read just now.';
     me.error.hidden = false;
   }
 }
@@ -102,7 +131,6 @@ async function load(me) {
 export async function mount(el) {
   unmount();
   const root = h('div', 'advice');
-  root.append(h('h1', null, 'Advice'));
   const sub = h('p', 'muted adv-sub');
   const error = h('p', 'adv-error');
   error.setAttribute('role', 'alert');
@@ -110,6 +138,9 @@ export async function mount(el) {
   const grid = h('div', 'adv-grid');
   const empty = h('div', 'adv-empty');
   empty.append(h('p', 'adv-empty-main', 'Nothing needs your attention.'), h('p', 'adv-empty-sub muted', 'Lunaris keeps looking. If it notices something, it will be listed here.'));
+  const logs = h('a', 'btn adv-open adv-empty-logs', 'Check the logs');
+  logs.href = addressFor('problems', 'tab=logs');
+  empty.append(logs);
   empty.hidden = true;
   root.append(sub, error, grid, empty);
   el.append(root);

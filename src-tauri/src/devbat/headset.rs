@@ -96,6 +96,7 @@ fn seen(d: &Value) -> Option<Seen> {
             model,
             maker,
             usb: Some(usb),
+            own: None,
         }),
     })
 }

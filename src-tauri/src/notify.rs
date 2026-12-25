@@ -15,19 +15,23 @@ pub struct Look {
 }
 
 pub trait Notifier: Send + Sync {
-    fn notify(&self, title: &str, body: &str, critical: bool);
+    /// `silent`: the desktop is asked for no sound of its own. Returns whether the notification service took it.
+    fn notify(&self, title: &str, body: &str, critical: bool, silent: bool) -> bool;
 }
 
 /// The desktop notification service, under the name "Lunaris".
 pub struct DesktopNotifier;
 
 impl Notifier for DesktopNotifier {
-    fn notify(&self, title: &str, body: &str, critical: bool) {
+    fn notify(&self, title: &str, body: &str, critical: bool, silent: bool) -> bool {
         let mut n = notify_rust::Notification::new();
         n.appname("Lunaris").summary(title).body(body);
         n.urgency(if critical { notify_rust::Urgency::Critical } else { notify_rust::Urgency::Normal });
+        if silent {
+            n.hint(notify_rust::Hint::SuppressSound(true));
+        }
         // No notification service running is not worth an error.
-        let _ = n.show();
+        n.show().is_ok()
     }
 }
 
@@ -38,7 +42,7 @@ pub fn sound_for(kind: Kind) -> Option<&'static str> {
         Kind::CpuHot | Kind::GpuHot | Kind::DriveHot => Some("heat"),
         Kind::MemoryFull => Some("memory"),
         Kind::Crash | Kind::AfterUpdate => None,
-        Kind::Health => Some("health"),
+        Kind::Health | Kind::LaptopBattery => Some("health"),
     }
 }
 
@@ -72,15 +76,17 @@ pub fn bundled_sounds_dir(paths: &Paths) -> PathBuf {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn deliver(ev: &AlertEvent, cfg: &Config, state: &State, now_s: i64, out: &dyn Notifier, runner: &dyn Runner, paths: &Paths, bundled: &Path) {
+/// `quiet`: in the quiet hours nothing makes a sound, and news of a failing drive stays on the screen until seen.
+/// Returns whether the notification appeared.
+pub fn deliver(ev: &AlertEvent, cfg: &Config, state: &State, now_s: i64, quiet: bool, out: &dyn Notifier, runner: &dyn Runner, paths: &Paths, bundled: &Path) -> bool {
     if state.muted_until(now_s).is_some() {
-        return;
+        return false;
     }
     let alarm = ev.level == Level::Alarm;
-    out.notify(&ev.title, &ev.body, alarm);
+    let shown = out.notify(&ev.title, &ev.body, alarm || (quiet && ev.kind == Kind::Health), quiet);
     // A drive getting worse always has its sound, also when it is "keep an eye on it".
-    if !(alarm || ev.kind == Kind::Health) || !cfg.sounds_enabled {
-        return;
+    if !(alarm || ev.kind == Kind::Health) || !cfg.sounds_enabled || quiet {
+        return shown;
     }
     if let Some(name) = sound_for(ev.kind) {
         let path = sound_path(name, paths, bundled);
@@ -88,6 +94,7 @@ pub fn deliver(ev: &AlertEvent, cfg: &Config, state: &State, now_s: i64, out: &d
         // A missing pw-play means silent alerts, not an error.
         let _ = runner.run(&argv);
     }
+    shown
 }
 
 #[cfg(test)]
@@ -99,8 +106,9 @@ mod tests {
     #[derive(Default)]
     struct Rec(Mutex<Vec<(String, String, bool)>>);
     impl Notifier for Rec {
-        fn notify(&self, t: &str, b: &str, c: bool) {
+        fn notify(&self, t: &str, b: &str, c: bool, _: bool) -> bool {
             self.0.lock().unwrap().push((t.into(), b.into(), c));
+            true
         }
     }
 
@@ -111,7 +119,7 @@ mod tests {
     fn run(e: &AlertEvent, cfg: &Config, st: &State, now: i64, paths: &Paths) -> (Rec, FakeRunner) {
         let rec = Rec::default();
         let fr = FakeRunner::new().reply(&["pw-play"], 0, b"", b"");
-        deliver(e, cfg, st, now, &rec, &fr, paths, Path::new("/bundled"));
+        deliver(e, cfg, st, now, false, &rec, &fr, paths, Path::new("/bundled"));
         (rec, fr)
     }
 
@@ -196,7 +204,7 @@ mod tests {
         let (_d, p) = paths();
         let rec = Rec::default();
         let fr = FakeRunner::new(); // every call fails with NotFound
-        deliver(&ev(Kind::DiskFull, Level::Alarm), &Config::default(), &State::default(), 5, &rec, &fr, &p, Path::new("/b"));
+        deliver(&ev(Kind::DiskFull, Level::Alarm), &Config::default(), &State::default(), 5, false, &rec, &fr, &p, Path::new("/b"));
         assert_eq!(rec.0.lock().unwrap().len(), 1);
         assert_eq!(fr.calls().len(), 1);
     }

@@ -1,0 +1,104 @@
+# A build runner as a service of the owner: a script that starts scripts that start the program and its jobs.
+[7000] parent=1200 mem=3
+is=Example-runner
+comm=bash
+exe=/usr/bin/bash
+args=/bin/bash | /home/maren/runner/run.sh
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-example\x2drunner.slice/example-runner@one.service
+[7001] parent=7000 mem=3
+is=Example-runner
+comm=bash
+exe=/usr/bin/bash
+args=/bin/bash | /home/maren/runner/run-helper.sh
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-example\x2drunner.slice/example-runner@one.service
+[7002] parent=7001 mem=90
+is=Example-runner
+comm=Runner.Listener
+exe=/home/maren/runner/bin/Runner.Listener
+args=/home/maren/runner/bin/Runner.Listener | run
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-example\x2drunner.slice/example-runner@one.service
+[7003] parent=7002 mem=3
+is=Example-runner
+comm=bash
+exe=/usr/bin/bash
+args=/usr/bin/bash | -e | /home/maren/runner/_work/_temp/1f2e.sh
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-example\x2drunner.slice/example-runner@one.service
+[7004] parent=7003 mem=300 cpu=40
+is=Example-runner
+comm=cargo
+exe=/usr/bin/cargo
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-example\x2drunner.slice/example-runner@one.service
+# scripts nobody runs as a service
+[7100] parent=1300 mem=20
+is=sync_all.py
+comm=python3
+exe=/usr/bin/python3.14
+args=python3 | /home/maren/tools/sync_all.py | --token | abc
+[7101] parent=1300 mem=20
+is=Python script
+comm=python3
+exe=/usr/bin/python3.14
+args=python3 | /home/maren/Letter to Holt.py
+# a tool that npm runs: npm writes the command line into its own title
+[7110] parent=1300 mem=70
+is=npm
+comm=npm exec exampl
+exe=/usr/bin/node
+args=npm exec example-tool@1.2 --key abc | | 
+# one Flatpak app, whose helper was started by the Flatpak service and has a group of its own
+[7200] parent=1300 mem=3
+is=Chat
+comm=bwrap
+exe=/usr/bin/bwrap
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.example.Chat-7200.scope
+[7201] parent=7200 mem=300
+is=Chat
+comm=chat
+exe=/app/bin/chat
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.example.Chat-7200.scope
+[7210] parent=1200 mem=9
+is=Flatpak-portal
+comm=flatpak-portal
+exe=/usr/lib/flatpak-portal
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/flatpak-portal.service
+[7211] parent=7210 mem=80
+is=Chat
+comm=chat
+exe=/app/bin/chat
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.example.Chat-7211.scope
+# an AppImage: its file is mounted, and a part of it was left below the service manager
+[7300] parent=1300 mem=100
+is=Example Notes
+comm=notes
+exe=/tmp/.mount_NotesAb12Cd/usr/bin/notes
+env=APPIMAGE=/home/maren/Apps/Example_Notes-2.1.0-x86_64.AppImage
+[7301] parent=1200 mem=50
+is=Example Notes
+comm=notes-helper
+exe=/tmp/.mount_NotesAb12Cd/usr/bin/notes-helper
+env=APPIMAGE=/home/maren/Apps/Example_Notes-2.1.0-x86_64.AppImage
+# Electron and Java apps
+[7400] parent=1300 mem=200
+is=Example-board
+comm=electron
+exe=/usr/lib/electron39/electron
+args=/usr/lib/electron39/electron | /usr/lib/example-board/resources/app.asar
+[7410] parent=1300 mem=400
+is=mapper.jar
+comm=java
+exe=/usr/lib/jvm/java-21-openjdk/bin/java
+args=java | -Xmx2G | -jar | /opt/example/mapper.jar | /home/maren/secret
+# the kernel's own
+[30] parent=2 uid=0
+is=-
+comm=kworker/0:1
+group=/
+[31] parent=2 uid=0
+is=-
+comm=nvme-wq
+group=/
+# a browser the desktop knows, with its threads' names
+[7500] parent=1300 mem=500
+is=Zen
+comm=zen-bin
+exe=/opt/zen-browser-bin/zen-bin

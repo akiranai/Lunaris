@@ -7,6 +7,7 @@ use crate::paths::Paths;
 use crate::sample::gpu::GpuKind;
 use crate::sample::Sample;
 use crate::sampler::Sampler;
+use crate::startup::autostart;
 use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{CheckmarkItem, MenuItem, StandardItem, SubMenu};
 use std::path::Path;
@@ -28,7 +29,7 @@ pub fn menu_lines(s: &Sample) -> Vec<String> {
     let mut out = Vec::new();
     out.extend(load_line("Processor", Some(s.cpu.load_pct), s.cpu.temp_c));
     if let Some(g) = s.gpus.iter().find(|g| g.kind == GpuKind::Discrete) {
-        out.extend(load_line("Graphics card", g.load_pct, g.temp_c));
+        out.extend(if g.asleep { Some("Graphics card  asleep".into()) } else { load_line("Graphics card", g.load_pct, g.temp_c) });
     }
     if s.mem.total_kb > 0 {
         let gb = |kb: u64| kb as f64 / (1024.0 * 1024.0);
@@ -48,8 +49,38 @@ fn autostart_file(p: &Paths) -> std::path::PathBuf {
     p.autostart_dir.join("lunaris.desktop")
 }
 
+/// The entry is there, not switched off, and the program it names is there.
 pub fn autostart_enabled(p: &Paths) -> bool {
-    autostart_file(p).is_file()
+    let Some(text) = autostart::read_entry(&autostart_file(p)) else { return false };
+    autostart::key_of(&text, "Hidden").as_deref() != Some("true") && autostart::key_of(&text, "Exec").is_some_and(|x| autostart::program_is_there(&x))
+}
+
+/// Run once when Lunaris starts. A version before 0.2 wrote "…/lunaris (deleted)" when an update had just replaced the
+/// running program: that line, as Lunaris writes it, names the same place again when a program is there. Any other line
+/// that starts nothing is the owner's to change (its drive may only be away) and is shown as off. True when it was.
+pub fn repair_autostart(p: &Paths) -> bool {
+    let file = autostart_file(p);
+    if file.is_symlink() {
+        return false;
+    }
+    let Some(text) = autostart::read_entry(&file).filter(|t| autostart::key_of(t, "Hidden").as_deref() != Some("true")) else { return false };
+    let Some(old) = autostart::key_of(&text, "Exec").filter(|x| !autostart::program_is_there(x)) else { return false };
+    let Some(exe) = autostart::program_of(&old).filter(|(_, rest)| rest == "--hidden").and_then(|(program, _)| Some(std::path::PathBuf::from(program.strip_suffix(" (deleted)")?))) else { return false };
+    if exe.file_name().is_none_or(|n| n != "lunaris") || !exe.is_file() {
+        return false;
+    }
+    let line = |l: &str| if l.split_once('=').is_some_and(|(k, v)| k.trim() == "Exec" && v.trim() == old) { exec_line(&exe) } else { l.to_string() };
+    write_entry(p, &text.lines().map(line).collect::<Vec<_>>()).is_ok()
+}
+
+fn exec_line(exe: &Path) -> String {
+    format!("Exec={} --hidden", exec_word(&crate::procs::clean_exe(exe)))
+}
+
+fn write_entry(p: &Paths, lines: &[String]) -> std::io::Result<()> {
+    let tmp = p.autostart_dir.join("lunaris.desktop.tmp");
+    std::fs::write(&tmp, lines.join("\n") + "\n")?;
+    std::fs::rename(&tmp, autostart_file(p))
 }
 
 /// The program path as a desktop-entry `Exec` word: quoted when it holds
@@ -88,11 +119,8 @@ pub fn set_autostart(p: &Paths, on: bool, exe: &Path) -> anyhow::Result<()> {
         anyhow::bail!("the program path contains a control character");
     }
     std::fs::create_dir_all(&p.autostart_dir)?;
-    let exec = format!("Exec={} --hidden", exec_word(exe));
-    let body: Vec<String> = AUTOSTART_TEMPLATE.lines().map(|l| if l.starts_with("Exec=") { exec.clone() } else { l.to_string() }).collect();
-    let tmp = p.autostart_dir.join("lunaris.desktop.tmp");
-    std::fs::write(&tmp, body.join("\n") + "\n")?;
-    std::fs::rename(&tmp, file)?;
+    let body: Vec<String> = AUTOSTART_TEMPLATE.lines().map(|l| if l.starts_with("Exec=") { exec_line(exe) } else { l.to_string() }).collect();
+    write_entry(p, &body)?;
     Ok(())
 }
 
@@ -119,7 +147,7 @@ const TRAY_WARN_PNG: &[u8] = include_bytes!("../../packaging/icons/tray-warn.png
 // ---- the tray item ----
 
 /// The pages in the order of the window's sidebar (`NAV_GROUPS` in renderer/js/lib/route.js; a test compares them).
-const PAGES: [(&str, &str); 15] = [("overview", "Overview"), ("history", "History"), ("network", "Network"), ("busy", "Busy now"), ("games", "Games"), ("changes", "What changed"), ("logs", "Logs"), ("advice", "Advice"), ("storage", "Storage"), ("drives", "Drives"), ("cleanup", "Clean up"), ("snapshots", "Snapshots"), ("apps", "Apps"), ("startup", "Startup"), ("settings", "Settings")];
+const PAGES: [(&str, &str); 14] = [("overview", "Overview"), ("problems", "Problems"), ("history", "History"), ("network", "Network"), ("busy", "Busy now"), ("games", "Games"), ("storage", "Storage"), ("drives", "Drives"), ("cleanup", "Clean up"), ("snapshots", "Snapshots"), ("apps", "Apps"), ("startup", "Startup"), ("tools", "Extra tools"), ("settings", "Settings")];
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ToggleAction {
@@ -157,6 +185,14 @@ pub struct TrayState {
 struct LunarisTray {
     app: AppHandle,
     state: TrayState,
+}
+
+impl LunarisTray {
+    fn note_tray(&self, there: bool) {
+        if let Some(t) = self.app.try_state::<Arc<crate::traylook::Tray>>() {
+            t.note(Some(there), std::time::Instant::now());
+        }
+    }
 }
 
 /// The wording of the mute item.
@@ -234,7 +270,7 @@ fn menu_items(st: &TrayState) -> Vec<MenuItem<LunarisTray>> {
         .into(),
     );
     m.push(MenuItem::Separator);
-    m.push(StandardItem { label: "Quit".into(), icon_name: "application-exit".into(), activate: Box::new(|t: &mut LunarisTray| crate::request_quit(&t.app)), ..Default::default() }.into());
+    m.push(StandardItem { label: "Quit".into(), icon_name: "application-exit".into(), activate: Box::new(|t: &mut LunarisTray| crate::commands_quit::quit_or_ask(&t.app)), ..Default::default() }.into());
     m
 }
 
@@ -259,6 +295,22 @@ impl ksni::Tray for LunarisTray {
     }
     fn menu(&self) -> Vec<MenuItem<Self>> {
         menu_items(&self.state)
+    }
+    // The bar went away or came back: noted for closing the window; nothing is shown or hidden for it.
+    fn watcher_online(&self) {
+        // What keeps the icons is there again; whether anything shows them is a question of its own, asked once a bar
+        // that starts had the time to say so.
+        let app = self.app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(3));
+            if let Some(t) = app.try_state::<Arc<crate::traylook::Tray>>() {
+                t.note(crate::traylook::look(&crate::runner::RealRunner), std::time::Instant::now());
+            }
+        });
+    }
+    fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
+        self.note_tray(false);
+        true
     }
 }
 
@@ -339,7 +391,7 @@ mod tests {
     use crate::sample::{CpuView, LockedView, MemView, Rates, Rates2};
 
     fn gpu(kind: GpuKind, load: f32, temp: f32) -> Gpu {
-        Gpu { name: "Card".into(), kind, load_pct: Some(load), temp_c: Some(temp), watts: None, clock_mhz: None, vram_used_mb: None, vram_total_mb: None, volts: None, power_limit_w: None }
+        Gpu { name: "Card".into(), kind, load_pct: Some(load), temp_c: Some(temp), watts: None, clock_mhz: None, vram_used_mb: None, vram_total_mb: None, volts: None, power_limit_w: None, asleep: false, missing: None }
     }
 
     fn sample(gpus: Vec<Gpu>) -> Sample {
@@ -375,6 +427,8 @@ mod tests {
         let lines = menu_lines(&sample(vec![gpu(GpuKind::Integrated, 90.0, 80.0)]));
         assert_eq!(lines.len(), 3);
         assert!(lines.iter().all(|l| !l.starts_with("Graphics card")));
+        let asleep = Gpu { load_pct: None, temp_c: None, asleep: true, ..gpu(GpuKind::Discrete, 0.0, 0.0) };
+        assert_eq!(menu_lines(&sample(vec![asleep]))[1], "Graphics card  asleep");
     }
 
     // ---- putting the icon up ----
@@ -497,7 +551,7 @@ mod tests {
             let list = &line[line.find("pages: [").unwrap() + 8..];
             sidebar.extend(list[..list.find(']').unwrap()].split(',').map(|p| p.trim().trim_matches('\'').to_string()));
         }
-        assert_eq!(sidebar.len(), 15);
+        assert_eq!(sidebar.len(), 14);
         assert_eq!(PAGES.iter().map(|p| p.0.to_string()).collect::<Vec<_>>(), sidebar);
     }
 
@@ -526,7 +580,7 @@ mod tests {
         let sub = items.iter().find_map(|i| if let MenuItem::SubMenu(s) = i { Some(s) } else { None }).unwrap();
         let labels: Vec<String> = sub.submenu.iter().map(|i| if let MenuItem::Standard(s) = i { s.label.clone() } else { panic!("only plain items") }).collect();
         assert_eq!(labels, PAGES.iter().map(|p| p.1.to_string()).collect::<Vec<_>>());
-        assert_eq!(labels.len(), 15);
+        assert_eq!(labels.len(), 14);
         // No page sits loose in the top level any more.
         let top = skeleton(&items);
         assert!(top.iter().all(|l| !PAGES.iter().any(|p| l == p.1)), "{top:?}");
@@ -619,8 +673,10 @@ mod tests {
     fn autostart_creates_missing_directory() {
         let dir = tempfile::tempdir().unwrap();
         let p = Paths::under(dir.path());
+        let exe = dir.path().join("lunaris");
+        std::fs::write(&exe, "").unwrap();
         assert!(!p.autostart_dir.exists());
-        set_autostart(&p, true, Path::new("/usr/bin/lunaris")).unwrap();
+        set_autostart(&p, true, &exe).unwrap();
         assert!(autostart_enabled(&p));
         assert!(!p.autostart_dir.join("lunaris.desktop.tmp").exists());
     }
@@ -629,10 +685,12 @@ mod tests {
     fn autostart_off_leaves_other_files_alone() {
         let dir = tempfile::tempdir().unwrap();
         let p = Paths::under(dir.path());
+        let exe = dir.path().join("lunaris");
+        std::fs::write(&exe, "").unwrap();
         std::fs::create_dir_all(&p.autostart_dir).unwrap();
         std::fs::write(p.autostart_dir.join("other.desktop"), "x").unwrap();
-        set_autostart(&p, true, Path::new("/usr/bin/lunaris")).unwrap();
-        set_autostart(&p, false, Path::new("/usr/bin/lunaris")).unwrap();
+        set_autostart(&p, true, &exe).unwrap();
+        set_autostart(&p, false, &exe).unwrap();
         assert!(p.autostart_dir.join("other.desktop").exists());
         assert!(!autostart_enabled(&p));
     }
@@ -641,15 +699,85 @@ mod tests {
     fn autostart_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let p = Paths::under(dir.path());
+        let exe = dir.path().join("lunaris");
+        std::fs::write(&exe, "").unwrap();
         assert!(!autostart_enabled(&p));
-        set_autostart(&p, true, Path::new("/usr/bin/lunaris")).unwrap();
+        set_autostart(&p, true, &exe).unwrap();
         assert!(autostart_enabled(&p));
         let text = std::fs::read_to_string(p.autostart_dir.join("lunaris.desktop")).unwrap();
-        assert!(text.contains("Exec=/usr/bin/lunaris --hidden\n"));
+        assert!(text.contains(&format!("Exec={} --hidden\n", exe.display())));
         assert!(text.starts_with("[Desktop Entry]"));
-        set_autostart(&p, false, Path::new("/usr/bin/lunaris")).unwrap();
+        set_autostart(&p, false, &exe).unwrap();
         assert!(!autostart_enabled(&p));
-        set_autostart(&p, false, Path::new("/usr/bin/lunaris")).unwrap();
+        set_autostart(&p, false, &exe).unwrap();
+    }
+
+    #[test]
+    fn autostart_written_after_an_update_replaced_the_running_program_names_the_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Paths::under(dir.path());
+        // What the kernel answers for a program whose file was replaced while it runs.
+        set_autostart(&p, true, Path::new("/usr/bin/lunaris (deleted)")).unwrap();
+        let text = std::fs::read_to_string(p.autostart_dir.join("lunaris.desktop")).unwrap();
+        assert!(text.contains("Exec=/usr/bin/lunaris --hidden\n"), "{text}");
+    }
+
+    /// A copy of the program in a temp folder, and an entry with this `Exec` line.
+    fn pc_with(exec: &dyn Fn(&Path) -> String) -> (tempfile::TempDir, Paths, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Paths::under(dir.path());
+        let exe = dir.path().join("my apps/lunaris");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "").unwrap();
+        std::fs::create_dir_all(&p.autostart_dir).unwrap();
+        std::fs::write(autostart_file(&p), format!("[Desktop Entry]\nName=Lunaris\nExec={}\nX-Mine=kept\n", exec(&exe))).unwrap();
+        (dir, p, exe)
+    }
+
+    fn entry(p: &Paths) -> String {
+        std::fs::read_to_string(autostart_file(p)).unwrap()
+    }
+
+    #[test]
+    fn the_line_an_older_version_wrote_after_an_update_is_put_right() {
+        let (_d, p, exe) = pc_with(&|e| format!("\"{} (deleted)\" --hidden", e.display()));
+        let before = entry(&p);
+        assert!(!autostart_enabled(&p), "{before}");
+        assert!(repair_autostart(&p));
+        assert!(autostart_enabled(&p));
+        assert_eq!(entry(&p), before.replace(" (deleted)", ""), "only that");
+        assert!(entry(&p).contains(&format!("Exec=\"{}\" --hidden\n", exe.display())));
+        assert!(!repair_autostart(&p), "nothing left to do");
+    }
+
+    #[test]
+    fn every_other_line_that_starts_nothing_stays_as_it_is_and_is_shown_as_off() {
+        // The first is on a drive that is not there right now: it will be again.
+        type Exec<'a> = &'a dyn Fn(&Path) -> String;
+        let exec: [(Exec, bool); 9] = [
+            (&|_| "/mnt/usb/lunaris --hidden".into(), false),
+            (&|_| "\"/mnt/usb/my apps/lunaris (deleted)\" --hidden".into(), false),
+            (&|e| format!("\"{} (deleted)\" --hidden --more", e.display()), false),
+            (&|e| format!("\"{} (deleted)\"", e.display()), false),
+            (&|e| format!("\"{} (deleted)\" --hidden\nHidden=true", e.display()), false),
+            (&|e| format!("\"{}/other (deleted)\" --hidden", e.parent().unwrap().display()), false),
+            (&|_| "lunaris --hidden".into(), true),
+            (&|_| "env A=1 /mnt/usb/lunaris --hidden".into(), true),
+            (&|e| format!("\"{}\" --hidden", e.display()), true),
+        ];
+        for (n, (exec, on)) in exec.iter().enumerate() {
+            let (_d, p, exe) = pc_with(exec);
+            std::fs::write(exe.with_file_name("other"), "").unwrap();
+            let before = entry(&p);
+            assert_eq!(autostart_enabled(&p), *on, "{n}");
+            assert!(!repair_autostart(&p) && entry(&p) == before, "{n}");
+        }
+        // Never through a link, and nothing is made where there was nothing.
+        let (d, p, _) = pc_with(&|e| format!("\"{} (deleted)\" --hidden", e.display()));
+        std::fs::rename(autostart_file(&p), d.path().join("mine.desktop")).unwrap();
+        assert!(!repair_autostart(&p) && !autostart_file(&p).exists());
+        std::os::unix::fs::symlink(d.path().join("mine.desktop"), autostart_file(&p)).unwrap();
+        assert!(!repair_autostart(&p) && autostart_file(&p).is_symlink());
     }
 
     #[test]

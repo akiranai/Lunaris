@@ -167,7 +167,7 @@ fn readings_are_ignored_while_no_session_is_open() {
 #[test]
 fn a_sample_gives_the_hottest_card_and_the_free_video_memory_of_the_biggest() {
     use crate::sample::gpu::{Gpu, GpuKind};
-    let gpu = |t: f32, used: u64, total: u64| Gpu { name: "g".into(), kind: GpuKind::Discrete, load_pct: None, temp_c: Some(t), watts: None, clock_mhz: None, vram_used_mb: Some(used), vram_total_mb: Some(total), volts: None, power_limit_w: None };
+    let gpu = |t: f32, used: u64, total: u64| Gpu { name: "g".into(), kind: GpuKind::Discrete, load_pct: None, temp_c: Some(t), watts: None, clock_mhz: None, vram_used_mb: Some(used), vram_total_mb: Some(total), volts: None, power_limit_w: None, asleep: false, missing: None };
     use crate::sample::{CpuView, MemView, Rates, Rates2, Sample};
     let s = Sample {
         t_ms: 0,
@@ -184,8 +184,20 @@ fn a_sample_gives_the_hottest_card_and_the_free_video_memory_of_the_biggest() {
         volts: vec![],
         uptime_secs: 0,
     };
+    let mut s = s;
     let r = reading_of(&s);
     assert_eq!((r.cpu_temp, r.gpu_temp, r.mem_used_kb, r.vram_free_mb), (Some(55.0), Some(70.0), Some(9_000_000), Some(20_000)));
+    // The big card sleeps: the built-in chip's 412 MB are not "the free video memory".
+    let asleep = |g: &Gpu| Gpu { asleep: true, temp_c: None, vram_used_mb: None, vram_total_mb: None, ..g.clone() };
+    let big = s.gpus[1].clone();
+    s.gpus[0].kind = GpuKind::Integrated;
+    s.gpus[1] = asleep(&big);
+    assert_eq!((reading_of(&s).gpu_temp, reading_of(&s).vram_free_mb), (Some(50.0), None));
+    // The game runs on the big card, and the built-in chip or a second separate card sleeps beside it.
+    for kind in [GpuKind::Integrated, GpuKind::Discrete] {
+        s.gpus = vec![Gpu { kind, ..asleep(&big) }, big.clone()];
+        assert_eq!(reading_of(&s).vram_free_mb, Some(20_000), "{kind:?}");
+    }
 }
 
 // ---- the file ----
@@ -226,7 +238,7 @@ fn the_recap_is_plain_numbers_and_judges_only_over_the_owners_level() {
     assert_eq!(calm, "Example Racer was played for 2 h 10 min. The processor averaged 61 °C and peaked at 74 °C. The graphics card averaged 70 °C and peaked at 86 °C. Memory in use peaked at 18.1 GB. The least free video memory was 1.2 GB.");
     assert!(!calm.contains("above"), "no judgement without a level that was passed");
     let hot = recap_text(&r, Some(95.0), Some(80.0));
-    assert!(hot.ends_with("The graphics card reached 86 °C, above your 80 °C heads-up level."), "{hot}");
+    assert!(hot.ends_with("The graphics card reached 86 °C, above its alert level of 80 °C."), "{hot}");
     assert!(!hot.contains("The processor reached"));
     let bare = recap_text(&Record { name: "X".into(), duration_s: 400, ..Default::default() }, None, None);
     assert_eq!(bare, "X was played for 7 min.");
@@ -418,6 +430,25 @@ fn a_fresh_look_that_cannot_run_changes_nothing_and_never_waits_on_a_password_wi
     assert_eq!(r3.calls.load(Ordering::SeqCst), 1, "no hyprctl: off for good");
 }
 
+#[test]
+fn the_page_hears_whether_games_can_be_seen_on_this_desktop() {
+    // Hyprland answers: yes, and one failed look later does not take it back.
+    let (_d, g, r, _) = rig(vec![out("[]"), Ok(Output { status: 1, stdout: vec![], stderr: vec![] })]);
+    assert_eq!(g.can_see(T0), Some(true), "it looks when nobody has looked yet");
+    g.probe(T0 + 60);
+    assert_eq!(g.can_see(T0 + 61), Some(true));
+    assert_eq!(r.calls.load(Ordering::SeqCst), 2, "a known answer needs no look of its own");
+    // No Hyprland on this PC, and Hyprland's tools there but another desktop running.
+    let (_d, g, _, _) = rig(vec![Err(std::io::Error::from(std::io::ErrorKind::NotFound))]);
+    assert_eq!(g.can_see(T0), Some(false));
+    let (_d, g, _, _) = rig(vec![Ok(Output { status: 1, stdout: vec![], stderr: vec![] })]);
+    assert_eq!(g.can_see(T0), Some(false));
+    // A password window is open: no look is made, so it is not known.
+    let d = tempfile::tempdir().unwrap();
+    let g = Games::new(Hypr::new(vec![out("[]")]), d.path().join(FILE), Vec::new, |_| {}).with_gate_busy(|| true);
+    assert_eq!(g.can_see(T0), None);
+}
+
 // ---- the start check ----
 
 #[test]
@@ -427,7 +458,7 @@ fn the_start_check_runs_once_when_a_session_opens_and_ends_up_in_the_recap() {
     let calls = Arc::new(AtomicUsize::new(0));
     let c = calls.clone();
     let g = Arc::new(
-        Games::new(runner.clone(), d.path().join(FILE), Vec::new, |_| {}).with_start_check(move || {
+        Games::new(runner.clone(), d.path().join(FILE), Vec::new, |_| {}).with_start_check(move |_| {
             c.fetch_add(1, Ordering::SeqCst);
             Some(vec!["Memory is under real pressure.".to_string(), "The processor is already at 72 °C.".to_string()])
         }),
@@ -473,7 +504,7 @@ fn the_start_check_is_made_with_no_lock_held_and_a_check_that_cannot_run_is_left
     let s = slot.clone();
     let seen_open = Arc::new(AtomicBool::new(false));
     let so = seen_open.clone();
-    let g = Arc::new(Games::new(runner, d.path().join(FILE), Vec::new, |_| {}).with_start_check(move || {
+    let g = Arc::new(Games::new(runner, d.path().join(FILE), Vec::new, |_| {}).with_start_check(move |_| {
         // Asking the games module itself from inside the check must not hang: nothing is locked meanwhile.
         so.store(s.lock().unwrap().as_ref().is_some_and(|g| g.is_open() && g.recent().is_empty()), Ordering::SeqCst);
         None
@@ -503,7 +534,7 @@ fn the_hub_hears_a_game_opened_before_the_start_check_runs() {
                 h1.store(true, Ordering::SeqCst);
             }
         })
-        .with_start_check(move || {
+        .with_start_check(move |_| {
             hf.store(h2.load(Ordering::SeqCst), Ordering::SeqCst);
             Some(vec![])
         }),
@@ -777,6 +808,27 @@ fn a_pending_read_loaded_from_the_file_is_read_when_no_game_is_open() {
     assert_eq!(l.fps_s, Some(20), "400 samples at 50 ms");
     assert!(!log.exists());
     assert!(std::fs::read_to_string(paths.state_dir.join(PENDING_FILE)).unwrap().trim() == "[]", "the list is emptied once read");
+}
+
+#[test]
+fn the_other_lists_learn_what_a_game_is_called_while_it_runs_and_afterwards() {
+    let d = tempfile::tempdir().unwrap();
+    proc_of(d.path(), 4003, "/usr/lib/wine/wine64-preloader", b"Z:\\g\\Racer.exe\0", b"SteamAppId=777\0");
+    let (o, g) = overlay_rig(&d, vec![out(GAME_JSON), out("[]")]);
+    let sorted = || {
+        let mut v = g.known_names();
+        v.sort();
+        v
+    };
+    assert!(sorted().is_empty());
+    g.tick(T0);
+    g.wait_idle();
+    let both = vec![("racer".to_string(), "Example Racer".to_string()), ("steam:777".into(), "Example Racer".into())];
+    assert_eq!(sorted(), both, "the session is still open");
+    // Another game with the same program file: the file no longer says which one it is.
+    o.exes.learn("title:other", "wine-Racer", T0);
+    g.lines.lock().unwrap().push(summary::Line { key: "title:other".into(), name: "Other Racer".into(), start_s: 1, duration_s: 600, ..Default::default() });
+    assert_eq!(sorted(), both[1..]);
 }
 
 #[test]

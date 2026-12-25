@@ -1,27 +1,33 @@
 import { call } from '../api.js';
 import { miniRuleCheck } from '../lib/minirule.js';
-import { openUnlock, closeUnlock } from './unlock.js';
 import { pageArg } from '../lib/pagearg.js';
 import { confirm } from '../lib/dialog.js';
 import { setSavedReduceMotion } from '../lib/motion.js';
+import { askQuit } from '../lib/quit.js';
+import { QUIT_SENTENCE, startNote, closeSwitch } from '../lib/quitmodel.js';
 import { SETTINGS_SECTIONS } from '../lib/settings-sections.js';
 import { SKY_STYLES, skyStyle } from '../lib/sky-model.js';
-import { SETTINGS_ON } from '../lib/askmodel.js';
+import { SETTINGS_ON, shortNames } from '../lib/askmodel.js';
+import { backToAutomatic, chosen, heatRows, readHeat } from '../lib/heatlevels.js';
+import { QUIET_SENTENCE, quietNote, readTime } from '../lib/quietmodel.js';
 
 // Every value from the backend (folder names, log text) is inserted with textContent only.
 
 const ALERTS = [
   { key: 'disk', name: 'Drive space', unit: '% full', test: 'disk', tip: 'Warns when a drive is getting full.' },
   { key: 'memory', name: 'Memory', unit: '% used', test: 'memory', tip: 'Warns when the computer is running out of memory.' },
-  { key: 'cpu_temp', name: 'Processor heat', unit: '°C', test: 'heat', tip: 'Warns when the processor stays hot.' },
-  { key: 'gpu_temp', name: 'Graphics card heat', unit: '°C', tip: 'Warns when the graphics card stays hot.' },
-  { key: 'drive_temp', name: 'Drive heat', unit: '°C', tip: 'Warns when a drive stays hot.' },
+  { key: 'cpu_temp', name: 'Processor heat', unit: '°C', heat: true, test: 'heat', tip: 'Warns when the processor stays hot.' },
+  { key: 'gpu_temp', name: 'Graphics card heat', unit: '°C', heat: true, tip: 'Warns when the graphics card stays hot.' },
+  { key: 'drive_temp', name: 'Drive heat', unit: '°C', heat: true, tip: 'Warns when a drive stays hot.' },
 ];
 
 let cfg = null;
 let info = { builtin_protected: [], version: '' };
 // Claude's remembered answers (version 7): how many are kept; the row shows only when some are.
 let askKept = { remembered: 0, note: null };
+// The computer runs on a battery of its own: only then is there a switch for its warning.
+let laptop = false;
+let tray = null; // false: this desktop certainly has no tray for the icon
 let root = null;
 let saveTimer = null;
 
@@ -80,6 +86,27 @@ async function save(next, { rerender = false } = {}) {
 
 const edit = (fn, opts) => { const next = structuredClone(cfg); fn(next); return save(next, opts); };
 
+/** The line under a heat level: where it comes from, and the way back from one's own. The returned function brings it up to date in place. */
+function heatLine(a) {
+  const line = h('p', 'muted set-note heat-line');
+  return () => {
+    const row = heatRows()?.[a.key];
+    line.replaceChildren(h('span', null, row?.text ?? ''));
+    if (row && !row.automatic) {
+      const back = button('Back to automatic', 'btn set-small', async () => {
+        await edit((c) => { c.alerts[a.key] = backToAutomatic(c.alerts[a.key], row); });
+        await readHeat(call);
+        render();
+      });
+      back.setAttribute('aria-label', `${a.name}: back to automatic`);
+      line.append(back);
+    }
+    line.title = row?.automatic ? 'Also tells you when it gets hot without more work to do. The same mild heat is told every four hours at most.' : '';
+    line.hidden = !row?.text;
+    return line;
+  };
+}
+
 function alertsPanel() {
   const p = h('section', 'panel set-panel');
   p.dataset.section = 'alerts';
@@ -88,6 +115,8 @@ function alertsPanel() {
   grid.append(h('span'), h('span'), h('span', 'muted set-head', 'Worth a look at'), h('span', 'muted set-head', 'Not good at'), h('span'));
   for (const a of ALERTS) {
     const t = cfg.alerts[a.key];
+    // Heat: the levels in use, which follow the part unless the owner set their own.
+    const row = heatRows()?.[a.key];
     const name = h('span', 'alert-name', a.name);
     name.title = a.tip;
     const on = toggle(`${a.name} alerts`, t.enabled, (v) => edit((c) => { c.alerts[a.key].enabled = v; }));
@@ -97,19 +126,22 @@ function alertsPanel() {
       const i = h('input', 'log-input num');
       i.type = 'number';
       i.step = 'any';
-      i.value = t[prop];
+      i.value = (row ?? t)[prop];
       i.setAttribute('aria-label', `${a.name}: ${prop === 'notice' ? 'worth a look at' : 'not good at'}`);
       i.addEventListener('change', () => {
         const v = Number(i.value);
         if (i.value.trim() === '' || !Number.isFinite(v)) { showError('Please type a number.'); render(); return; }
-        edit((c) => { c.alerts[a.key][prop] = v; });
+        if (!a.heat) { edit((c) => { c.alerts[a.key][prop] = v; }); return; }
+        edit((c) => { c.alerts[a.key] = chosen(c.alerts[a.key], prop, v); }).then(() => readHeat(call)).then(() => say?.());
       });
       wrap.append(i, h('span', 'muted unit', a.unit));
       return wrap;
     };
     const test = a.test ? button('Test', 'btn set-small', () => call('test_alert', { kind: a.test }).catch((e) => showError(String(e)))) : h('span');
     if (a.test) test.title = `Plays the ${a.name.toLowerCase()} alert sound and shows a sample message.`;
+    const say = a.heat && row ? heatLine(a) : null;
     grid.append(name, on, field('notice'), field('alarm'), test);
+    if (say) grid.append(say());
   }
   // The drive-health alert has no number to set: it speaks when a drive's verdict gets worse.
   const hn = h('span', 'alert-name', 'Drive health');
@@ -121,6 +153,11 @@ function alertsPanel() {
   grid.append(hn, hnote, htest);
   p.append(grid);
   p.append(toggle('Tell me when a program crashes', cfg.alerts.crash_enabled, (v) => edit((c) => { c.alerts.crash_enabled = v; })));
+  if (laptop) {
+    const line = h('div');
+    line.append(toggle('Tell me when the laptop battery is low (at 15% and at 5%)', cfg.alerts.battery_enabled, (v) => edit((c) => { c.alerts.battery_enabled = v; })));
+    p.append(line);
+  }
   return p;
 }
 
@@ -140,6 +177,40 @@ function soundPanel() {
   r.addEventListener('change', () => edit((c) => { c.sound_volume = Number(r.value) / 100; }));
   row.append(lab, r, val);
   p.append(row);
+  return p;
+}
+
+function quietPanel() {
+  const p = h('section', 'panel set-panel');
+  p.dataset.section = 'quiet';
+  p.append(h('h3', null, 'Quiet hours'));
+  const quiet = cfg.quiet ?? { enabled: false, from: '23:00', to: '08:00' };
+  const note = h('p', 'set-note quiet-note');
+  const tell = () => {
+    const text = quietNote(cfg.quiet ?? quiet);
+    note.textContent = text ?? '';
+    note.hidden = !text;
+  };
+  p.append(toggle('Keep quiet between these times', quiet.enabled, (v) => edit((c) => { c.quiet = { ...quiet, ...c.quiet, enabled: v }; }).then(tell)));
+  const row = h('div', 'quiet-times');
+  for (const [key, label] of [['from', 'From'], ['to', 'To']]) {
+    const wrap = h('label', 'quiet-time', label);
+    const i = h('input', 'log-input num');
+    i.type = 'text';
+    i.inputMode = 'numeric';
+    i.maxLength = 5;
+    i.value = quiet[key];
+    i.addEventListener('change', () => {
+      const t = readTime(i.value);
+      if (!t) { showError('Please type a time like 23:00.'); i.value = cfg.quiet?.[key] ?? quiet[key]; return; }
+      i.value = t;
+      edit((c) => { c.quiet = { ...quiet, ...c.quiet, [key]: t }; }).then(tell);
+    });
+    wrap.append(i);
+    row.append(wrap);
+  }
+  tell();
+  p.append(row, note, h('p', 'muted set-note', QUIET_SENTENCE));
   return p;
 }
 
@@ -220,7 +291,7 @@ function startPanel() {
   p.dataset.section = 'start';
   p.append(h('h3', null, 'Start with the PC'));
   const holder = h('div');
-  p.append(holder, h('p', 'muted set-note', 'Lunaris starts quietly in the tray when you sign in. The window stays closed until you open it.'));
+  p.append(holder, h('p', 'muted set-note start-note', startNote(tray, cfg.close_keeps_running)));
   call('get_autostart').then((on) => {
     holder.append(toggle('Start Lunaris when I sign in', !!on, async (v) => {
       try { await call('set_autostart', { on: v }); showError(''); savedTick(); } catch (e) { showError(String(e)); }
@@ -274,11 +345,25 @@ function startLineRow() {
 }
 
 /** The window-rule line to copy: the format of the desktop's own config, or both when it was not found. */
+function quitPanel() {
+  const p = h('section', 'panel set-panel');
+  p.dataset.section = 'quit';
+  p.append(h('h3', null, 'Quit'));
+  const s = closeSwitch(tray, cfg.close_keeps_running);
+  if (s) {
+    p.append(toggle(s.label, s.on, async (v) => {
+      try { await call('set_close_keeps', { keep: v }); cfg.close_keeps_running = v; showError(''); savedTick(); root.querySelector('.start-note').textContent = startNote(tray, v); } catch (e) { showError(String(e)); }
+    }), h('p', 'muted set-note', s.note));
+  }
+  p.append(h('p', 'muted set-note', QUIT_SENTENCE), button('Quit Lunaris…', 'btn', () => askQuit()));
+  return p;
+}
+
 function miniPanel() {
   const p = h('section', 'panel set-panel');
   p.dataset.section = 'mini';
   p.append(h('h3', null, 'Mini mode'));
-  p.append(h('p', 'muted set-note', 'A small window with the four dials, or one moon (right-click it to choose). Open it from the tray menu, the button on the Overview, or Ctrl+M. It never opens by itself.'));
+  p.append(h('p', 'muted set-note', `A small window with the four dials, or one moon (right-click it to choose). Open it from ${tray === false ? '' : 'the tray menu, '}the button on the Overview, or Ctrl+M. It never opens by itself.`));
   p.append(button('Open the small window', 'btn', () => call('toggle_mini').catch((e) => showError(String(e)))));
   // What the desktop's config already has, next to the button (filled in below).
   const check = h('p', 'set-note mini-rule-check');
@@ -298,84 +383,15 @@ function miniPanel() {
   return p;
 }
 
-let reportDialog = null;
-
-/** Shows the whole report exactly as it would be saved; "Save…" lets the system ask where. Everything goes in as text. */
-async function openReport(panel) {
-  const note = panel.querySelector('.report-note');
-  note.textContent = '';
-  let pre;
-  try {
-    pre = await call('report_preview');
-  } catch (e) {
-    note.textContent = String(e?.message ?? e);
-    return;
-  }
-  const dlg = h('dialog', 'dialog report-dialog');
-  dlg.setAttribute('aria-labelledby', 'report-title');
-  const title = h('h2', null, 'Your health report');
-  title.id = 'report-title';
-  const intro = h('p', 'muted set-note', 'This is exactly what would be saved. Nothing has been written yet. Serial numbers, network addresses, the computer\'s name and your user name are left out.');
-  const text = h('pre', 'report-text', pre.text);
-  text.tabIndex = 0;
-  const status = h('p', 'set-error report-status');
-  status.hidden = true;
-  const foot = h('div', 'dialog-foot report-foot');
-  const save = button('Save…', 'btn', async () => {
-    status.hidden = true;
-    save.disabled = true;
-    try {
-      // The program opens the system's save window itself; only the token goes in.
-      const done = await call('report_save', { token: pre.token });
-      if (!done.saved) { // cancelled: nothing written, the preview stays good
-        status.textContent = done.note || 'Nothing was saved.';
-        status.hidden = false;
-        save.disabled = false;
-        return;
-      }
-      note.textContent = done.note ? `Saved to ${done.path}. ${done.note}` : `Saved to ${done.path}.`;
-      dlg.close();
-    } catch (e) {
-      // The preview was used up; the owner opens it again.
-      status.textContent = `${String(e?.message ?? e)} Close this window and open the report again to save it.`;
-      status.hidden = false;
-    }
-  });
-  const close = button('Close', 'btn', () => dlg.close());
-  foot.append(close, save);
-  dlg.append(title, intro, text, status, foot);
-  dlg.addEventListener('click', (ev) => { if (ev.target === dlg) dlg.close(); });
-  dlg.addEventListener('close', () => { dlg.remove(); if (reportDialog === dlg) reportDialog = null; });
-  reportDialog?.close();
-  reportDialog = dlg;
-  panel.append(dlg);
-  dlg.showModal();
-  save.focus();
-}
-
-function reportPanel() {
-  const p = h('section', 'panel set-panel');
-  p.dataset.section = 'report';
-  p.append(h('h3', null, 'Health report'));
-  p.append(h('p', 'muted set-note', 'A plain text summary of your drives, temperatures, memory and more, to share when asking for help. You see all of it before anything is saved, and the file is only written where you choose.'));
-  p.append(button('Save a health report…', 'btn', () => openReport(p)));
-  p.append(h('p', 'muted set-note report-note'));
-  return p;
-}
-
 const HEADSETS_LABEL = 'Ask wireless headsets for their battery (with HeadsetControl)';
 
-function sensorsPanel() {
+/** Only when the tool is there: without it the switch would do nothing. */
+function headsetPanel() {
   const p = h('section', 'panel set-panel');
-  p.dataset.section = 'sensors';
-  p.append(h('h3', null, 'Unlock more sensors'));
-  p.append(h('p', 'muted set-note', 'Fan speeds, motherboard voltages and processor power use are not readable on every computer. This helper shows what can be done, and tries the board\'s sensor driver until the next restart if you ask it to.'));
-  p.append(button('Unlock more sensors…', 'btn', () => openUnlock()));
-  // Only when the tool is there: without it the switch would do nothing.
-  if (info.headset_tool) {
-    p.append(toggle(HEADSETS_LABEL, cfg.ask_headsets ?? true, (v) => edit((c) => { c.ask_headsets = v; })));
-    p.append(h('p', 'muted set-note', 'Every five minutes. Lunaris only asks how full the battery is; it changes nothing on the headset.'));
-  }
+  p.dataset.section = 'headsets';
+  p.append(h('h3', null, 'Wireless headsets'));
+  p.append(toggle(HEADSETS_LABEL, cfg.ask_headsets ?? true, (v) => edit((c) => { c.ask_headsets = v; })));
+  p.append(h('p', 'muted set-note', 'Every five minutes. Lunaris only asks how full the battery is; it changes nothing on the headset.'));
   return p;
 }
 
@@ -438,7 +454,7 @@ function ignoredPanel() {
   p.dataset.section = 'ignored';
   p.append(h('h3', null, 'Ignored log messages'));
   if (!cfg.ignored_log_keys.length) {
-    p.append(h('p', 'muted set-note', 'Nothing is ignored. Messages you choose to ignore on the Logs page appear here.'));
+    p.append(h('p', 'muted set-note', 'Nothing is ignored. Messages you choose to ignore on the Problems page appear here.'));
     p.append(...rememberedRows());
     return p;
   }
@@ -467,6 +483,7 @@ function rememberedRows() {
   if (askKept.available === true) rows.push(h('p', 'muted set-note', SETTINGS_ON));
   else if (askKept.available === false && askKept.reason) rows.push(h('p', 'muted set-note', askKept.reason));
   if (askKept.note) rows.push(h('p', 'muted set-note', askKept.note));
+  rows.push(...allowedRows());
   const n = askKept.remembered;
   if (!n) return rows;
   rows.push(h('p', 'muted set-note', `Lunaris remembers ${n} of Claude's ${n === 1 ? 'answer' : 'answers'}.`));
@@ -486,6 +503,26 @@ function rememberedRows() {
     } catch (e) { showError(String(e)); }
   }));
   return rows;
+}
+
+/** The add-ons of Claude Code's own the owner allowed beside a question, each with a way to take it back. */
+function allowedRows() {
+  const names = askKept.allowed?.addons ?? [];
+  if (!names.length) return [];
+  const list = h('ul', 'prot-list');
+  shortNames(names).forEach((short, i) => {
+    const li = h('li', 'prot-row');
+    li.append(h('span', 'prot-path', short), button('Stop allowing', 'btn set-small', async () => {
+      let trouble = '';
+      try { await call('ask_stop_allowing', { name: names[i] }); } catch (e) { trouble = String(e); }
+      try { askKept = await call('ask_status'); } catch { /* the list stays as it was */ }
+      if (!trouble) savedTick();
+      render();
+      if (trouble) showError(trouble);
+    }));
+    list.append(li);
+  });
+  return [h('p', 'muted set-note', 'You allowed these add-ons of Claude Code. Lunaris cannot see what they do.'), list];
 }
 
 /** Advice the owner hid, each with a way to bring it back. */
@@ -561,21 +598,17 @@ function render() {
     wrap.append(box);
   }
   const cols = h('div', 'set-cols');
-  cols.append(alertsPanel(), soundPanel(), motionPanel(), startPanel(), miniPanel(), sensorsPanel(), reportPanel(), protectedPanel(), ignoredPanel(), hiddenPanel(), aboutPanel());
+  cols.append(alertsPanel(), soundPanel(), quietPanel(), motionPanel(), startPanel(), quitPanel(), miniPanel(), ...(info.headset_tool ? [headsetPanel()] : []), protectedPanel(), ignoredPanel(), hiddenPanel(), aboutPanel());
   wrap.append(err, cols);
   root.replaceChildren(wrap);
 }
 
 export async function mount(el) {
   root = el;
-  [cfg, info, askKept] = await Promise.all([call('get_config'), call('get_settings_info'), call('ask_status').catch(() => ({ remembered: 0, note: null }))]);
+  let now;
+  [cfg, info, askKept, now, tray] = await Promise.all([call('get_config'), call('get_settings_info'), call('ask_status').catch(() => ({ remembered: 0, note: null })), call('get_latest').catch(() => null), call('tray_there').catch(() => null), readHeat(call)]);
+  laptop = !!now?.batteries?.some((b) => b.own);
   render();
-  // The Advice card for locked sensors opens this page with the unlock window.
-  // It is used once: the address is cleaned, so a reload does not open the window again.
-  if (pageArg().has('unlock')) {
-    history.replaceState(null, '', '#settings');
-    openUnlock();
-  }
   // The search (Ctrl+K) opens a section: scroll to it and let its edge light up for a moment.
   const at = pageArg().get('at');
   const section = SETTINGS_SECTIONS.some((x) => x.id === at) ? root.querySelector(`[data-section="${at}"]`) : null;
@@ -586,16 +619,7 @@ export async function mount(el) {
   }
 }
 
-/** Quick jump's "Save a health report": the section's own button, on the open page. */
-export function saveReport() {
-  const panel = root?.querySelector('[data-section="report"]');
-  if (panel) openReport(panel);
-}
-
 export function unmount() {
-  closeUnlock();
-  reportDialog?.close();
-  reportDialog = null;
   clearTimeout(saveTimer);
   root = null;
   cfg = null;

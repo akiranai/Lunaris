@@ -72,7 +72,7 @@ pub struct AfterFact {
     pub snapshot: Option<(u64, u64, String)>,
 }
 
-/// The most recent game session that ended within a day, and the owner's heads-up levels for judging it.
+/// The most recent game session that ended within a day, and the alert levels for judging it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GameFact {
     pub record: crate::games::Record,
@@ -206,8 +206,6 @@ pub struct Facts<'a> {
     pub pressure: Option<&'a PressureFact>,
     /// What the fans have been doing (None when no fan is readable).
     pub fans: Option<&'a fanwatch::FanFact>,
-    /// Whether the board's sensor driver exists and is not loaded yet (so unlocking fans and voltages could help).
-    pub board_driver: bool,
     /// Some alert is at its "not good" level (not just "worth a look").
     pub alert_alarm: bool,
     /// The older "worth a look" items (alerts, crashes, low batteries, leftovers).
@@ -228,6 +226,15 @@ pub struct Facts<'a> {
     pub baseline: Option<&'a crate::tempbase::Fact>,
     /// Wireless devices projected to reach 10 per cent before tomorrow noon, this evening (version 5).
     pub battery: Option<&'a [crate::batterylog::Evening]>,
+    // ---- Version 12: restart, settings files left by updates, firmware ----
+    /// Parts that still wait for a restart.
+    pub restart: Option<&'a crate::updates::restart::Need>,
+    /// New versions' settings files waiting, when one of them asks for a look.
+    pub settings_files: Option<usize>,
+    /// Devices a firmware update waits for.
+    pub firmware: Option<&'a [String]>,
+    /// The files on the main drive were not checked for a month (see `scrub`).
+    pub files_due: Option<&'a crate::scrub::Due>,
 }
 
 /// All the cards, in the order of the spec's table, minus what the owner hid. Which older lines
@@ -239,6 +246,7 @@ pub fn cards(f: &Facts, hidden: &hide::Hidden, now_s: i64) -> Vec<Card> {
         rules::cleanable(f),
         rules::drive_verdict(f),
         rules::file_errors(f),
+        rules::files_check(f, now_s),
         rules::apps_unused(f, now_s),
         rules::log_errors(f),
         rules::slow_start(f),
@@ -260,6 +268,9 @@ pub fn cards(f: &Facts, hidden: &hide::Hidden, now_s: i64) -> Vec<Card> {
         rules::game_slower(f),
         rules::crash_loop(f),
         rules::battery_evening(f),
+        rules::restart_needed(f),
+        rules::settings_files(f),
+        rules::firmware_update(f),
     ]
     .into_iter()
     .flatten()
@@ -281,9 +292,14 @@ fn look_card(l: &Look, f: &Facts, visible: &[Card]) -> Option<Card> {
             if l.id.strip_prefix("alert:DiskFull:").is_some_and(|mount| said("drive_full", mount)) {
                 return None;
             }
-            ("look_alert", "A reading is over the level you set an alert for. It may pass by itself.", if f.alert_alarm { 2 } else { 1 })
+            let why = match l.id.strip_prefix("alert:LaptopBattery:") {
+                Some(crate::lowbattery::ON_CHARGER) => "The computer switches off when it is empty. It is plugged in but not charging. The charger may be too weak.",
+                Some(_) => "The computer switches off when it is empty. Plug in the charger.",
+                None => "A reading is over its alert level. It may pass by itself.",
+            };
+            ("look_alert", why, if f.alert_alarm { 2 } else { 1 })
         }
-        "crash" => ("look_crash", "A program stopped unexpectedly. The Logs page has the details.", 1),
+        "crash" => ("look_crash", "A program stopped unexpectedly. The logs have the details.", 1),
         "battery" => ("look_battery", "A wireless device will stop working when its battery runs out.", 1),
         "leftovers" => {
             if visible.iter().any(|c| c.kind == "cleanable") {
@@ -299,13 +315,13 @@ fn look_card(l: &Look, f: &Facts, visible: &[Card]) -> Option<Card> {
         }
         _ => ("look_other", "Lunaris noticed this.", 1),
     };
-    let (page, button): (&'static str, &'static str) = match l.page.as_str() {
-        "cleanup" => ("cleanup", "Open Clean up"),
-        "logs" => ("logs", "Open Logs"),
-        "drives" => ("drives", "Open Drives"),
-        _ => ("overview", "Open the Overview"),
+    let (page, arg, button): (&'static str, Option<&str>, &'static str) = match l.page.as_str() {
+        "cleanup" => ("cleanup", None, "Open Clean up"),
+        "problems" => ("problems", Some("tab=logs"), "Look in the logs"),
+        "drives" => ("drives", None, "Open Drives"),
+        _ => ("overview", None, "Open the Overview"),
     };
-    Some(Card { kind, text: l.text.clone(), why: why.to_string(), page, page_arg: None, button, copy: None, extra: None, can_hide_for_good: !hide::safety(kind), hide_days: (hide::not_now_s(kind) / hide::DAY_S) as u32, severity, covers: Vec::new(), help: false, fans: Vec::new() })
+    Some(Card { kind, text: l.text.clone(), why: why.to_string(), page, page_arg: arg.map(str::to_string), button, copy: None, extra: None, can_hide_for_good: !hide::safety(kind), hide_days: (hide::not_now_s(kind, severity) / hide::DAY_S) as u32, severity, covers: Vec::new(), help: false, fans: Vec::new() })
 }
 
 /// Cached facts older than this are treated as missing.
@@ -446,7 +462,6 @@ pub struct Gathered {
     pub start_line: Option<StartLineFact>,
     pub pressure: Option<PressureFact>,
     pub fans: Option<fanwatch::FanFact>,
-    pub board_driver: bool,
     pub alert_alarm: bool,
     pub looks: Vec<Look>,
     pub updates: Option<crate::updates::UpdateFact>,
@@ -458,6 +473,11 @@ pub struct Gathered {
     pub crashes: Option<Vec<(String, String)>>,
     pub baseline: Option<crate::tempbase::Fact>,
     pub battery: Option<Vec<crate::batterylog::Evening>>,
+    // ---- Version 12: restart, settings files, firmware ----
+    pub restart: Option<crate::updates::restart::Need>,
+    pub settings_files: Option<usize>,
+    pub firmware: Option<Vec<String>>,
+    pub files_due: Option<crate::scrub::Due>,
 }
 
 impl Gathered {
@@ -477,17 +497,20 @@ impl Gathered {
             start_line: self.start_line.as_ref(),
             pressure: self.pressure.as_ref(),
             fans: self.fans.as_ref(),
-            board_driver: self.board_driver,
             alert_alarm: self.alert_alarm,
             looks: &self.looks,
             updates: self.updates.as_ref(),
             after: self.after.as_ref(),
             game: self.game.as_ref(),
             game_hot: self.game_hot.as_ref(),
+            files_due: self.files_due.as_ref(),
             game_slow: self.game_slow.as_ref(),
             crashes: self.crashes.as_deref(),
             baseline: self.baseline.as_ref(),
             battery: self.battery.as_deref(),
+            restart: self.restart.as_ref(),
+            settings_files: self.settings_files,
+            firmware: self.firmware.as_deref(),
         }
     }
 }
@@ -517,7 +540,6 @@ pub struct Sources<'a> {
     pub swap_top: Vec<String>,
     /// The fan tracker's conclusions (None when there is no tracker or no fan is readable).
     pub fans: Option<fanwatch::FanFact>,
-    pub board_driver: bool,
     pub alert_alarm: bool,
     pub looks: Vec<Look>,
     pub updates: Option<crate::updates::UpdateFact>,
@@ -559,21 +581,9 @@ fn history_fact(h: &History, levels: (Option<f64>, Option<f64>), now_s: i64) -> 
     })
 }
 
-/// Whether the board's sensor driver exists on this system and is not loaded yet (cheap file checks only).
-pub fn board_driver_available(root: &std::path::Path) -> bool {
-    let module = crate::elevate::BOARD_SENSOR_MODULE;
-    if root.join("sys/module").join(module).exists() {
-        return false;
-    }
-    let Some(release) = std::fs::read_to_string(root.join("proc/sys/kernel/osrelease")).ok().map(|r| r.trim().to_string()).filter(|r| !r.is_empty() && !r.contains('/')) else { return false };
-    ["usr/lib/modules", "lib/modules"].iter().any(|base| {
-        std::fs::read_dir(root.join(base).join(&release).join("kernel/drivers/hwmon")).is_ok_and(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with(module)))
-    })
-}
-
 /// Reads only memory and cheap files; takes no `Runner`, so it cannot run a command.
 pub fn gather(src: Sources, now_s: i64) -> Gathered {
-    let mut g = Gathered { game: src.game, fans: src.fans, looks: src.looks, updates: src.updates, board_driver: src.board_driver, alert_alarm: src.alert_alarm, cleanable: src.cleanable, ..Default::default() };
+    let mut g = Gathered { game: src.game, fans: src.fans, looks: src.looks, updates: src.updates, alert_alarm: src.alert_alarm, cleanable: src.cleanable, ..Default::default() };
     if let Some(c) = src.start_line.filter(|c| c.found.is_none()) {
         let line = src.exe.as_deref().zip(src.format).and_then(|(exe, fmt)| autostart_line(fmt, exe, &src.home));
         g.start_line = Some(StartLineFact { line, includes_unread: c.includes_unread });
@@ -715,7 +725,9 @@ pub fn detect_format(paths: &crate::paths::Paths) -> Option<AutoFormat> {
 pub(crate) fn gather_now(app: &tauri::AppHandle, shared: &crate::hub::Shared, now_s: i64) -> Gathered {
     use std::sync::Arc;
     use tauri::Manager;
-    let cfg = shared.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut cfg = shared.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let sample = app.try_state::<Arc<crate::sampler::Sampler>>().and_then(|s| s.latest());
+    cfg.alerts = crate::heat::in_use_now(&shared.heat, sample.as_ref(), &cfg.alerts);
     let apps = app.try_state::<Arc<AppsCache>>();
     let history = app.try_state::<Arc<History>>();
     let seen = app.try_state::<Arc<Seen>>();
@@ -729,7 +741,7 @@ pub(crate) fn gather_now(app: &tauri::AppHandle, shared: &crate::hub::Shared, no
     };
     let quiet = lock(&shared.state).fans_left_alone.clone();
     let src = Sources {
-        sample: app.try_state::<Arc<crate::sampler::Sampler>>().and_then(|s| s.latest()),
+        sample,
         config: &cfg,
         verdicts: app.try_state::<Arc<crate::health::Reader>>().map(|r| r.latest()).unwrap_or_default(),
         apps: apps.as_deref().map(|a| &**a),
@@ -746,11 +758,10 @@ pub(crate) fn gather_now(app: &tauri::AppHandle, shared: &crate::hub::Shared, no
         })),
         pressure_days: history.as_deref().map_or(0, |h| summary::pressure_days(&h.range(Span::Week), now_s, 7)),
         swap_top: Vec::new(),
-        exe: std::env::current_exe().ok(),
+        exe: crate::paths::own_program(),
         home: shared.paths.home.clone(),
         format,
         fans: app.try_state::<Arc<fanwatch::FanWatch>>().map(|w| w.fact(now_s).without(&quiet)),
-        board_driver: board_driver_available(std::path::Path::new("/")),
         alert_alarm,
         looks,
         updates: app.try_state::<Arc<crate::updates::Updates>>().and_then(|u| u.fact(now_s)),
@@ -760,7 +771,7 @@ pub(crate) fn gather_now(app: &tauri::AppHandle, shared: &crate::hub::Shared, no
     let mut src = src;
     if src.pressure_days >= PRESSURE_DAYS {
         // Only when the card could show, and then at most every ten minutes.
-        let look = || crate::sample::swap::top_swapped(std::path::Path::new("/proc"), unsafe { libc::getuid() }, 3).programs.into_iter().map(|p| p.name).collect();
+        let look = || crate::sample::swap::top_swapped(std::path::Path::new("/proc"), unsafe { libc::getuid() }, 3, crate::procs::Names::real()).programs.into_iter().map(|p| p.name).collect();
         src.swap_top = seen.as_deref().map_or_else(look, |s| s.swap_top(now_s, look));
     }
     let mut g = gather(src, now_s);
@@ -774,6 +785,12 @@ pub(crate) fn gather_now(app: &tauri::AppHandle, shared: &crate::hub::Shared, no
     }
     g.baseline = app.try_state::<Arc<crate::tempbase::TempBase>>().map(|t| t.fact(now_s));
     g.battery = app.try_state::<Arc<crate::batterylog::BatteryLog>>().map(|b| b.evening(now_s)).filter(|v| !v.is_empty());
+    // ---- Version 12: from cheap files and from the last looks; no command is run here ----
+    g.restart = app.try_state::<Arc<crate::updates::restart::RestartWatch>>().and_then(|w| w.need(now_s));
+    g.settings_files = app.try_state::<Arc<crate::updates::leftfiles::LeftFiles>>().and_then(|l| l.waiting());
+    g.firmware = app.try_state::<Arc<crate::updates::firmware::Firmware>>().map(|f| f.waiting(now_s)).filter(|v| !v.is_empty());
+    let installed_at = shared.state.lock().unwrap_or_else(|e| e.into_inner()).installed_at;
+    g.files_due = app.try_state::<Arc<crate::scrub::Checks>>().and_then(|c| c.due(installed_at, now_s));
     g
 }
 

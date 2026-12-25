@@ -98,7 +98,7 @@ test('one session is centred and nothing measured is an empty chart', () => {
 });
 
 // ---- the overlay and the frame rate (stage 3) ----
-import { fpsDetail, slowerText, overlayModel, previewWords, fpsChartModel, OVERLAY_MODES, OVERLAY_INTRO, RECORD_HELP, LOW_LABEL } from '../js/lib/gamesmodel.js';
+import { fpsDetail, slowerText, overlayModel, previewWords, fpsChartModel, OVERLAY_MODES, overlayIntro, gamesNote, RECORD_HELP, LOW_LABEL } from '../js/lib/gamesmodel.js';
 
 test('a session with frame data says the rate and the slowest 1 %, and one without says nothing', () => {
   assert.equal(fpsDetail({ fps_avg: 71.6, fps_low1: 48.2 }), '72 frames per second on average, Low (slowest 1 % of samples) 48');
@@ -165,10 +165,29 @@ test('the frame-rate chart is one line of the sessions that have it', () => {
 });
 
 test('the intro and the recording help say what the file does to MangoHud.conf and how long frames are measured', () => {
-  assert.match(OVERLAY_INTRO, /MangoHud uses this file instead of your MangoHud\.conf for this game\. Lunaris copied your current settings into it; later changes to MangoHud\.conf won't reach this game until you press Refresh\./);
-  assert.doesNotMatch(OVERLAY_INTRO, /never touched\.$/);
+  assert.match(overlayIntro(true), /MangoHud uses this file instead of your MangoHud\.conf for this game\. Lunaris copied your current settings into it; later changes to MangoHud\.conf won't reach this game until you press Refresh\./);
+  assert.doesNotMatch(overlayIntro(true), /never touched\.$/);
   assert.match(RECORD_HELP, /frame rate is measured for the first 4 hours of a session/i);
   assert.equal(LOW_LABEL, 'Low (slowest 1 % of samples)');
+});
+
+test('MangoHud is only called installed when it was found', () => {
+  assert.match(overlayIntro(true), /It uses MangoHud, which is installed on this PC\. For each game/);
+  assert.match(overlayIntro(false), /did not find it on this PC: until it is installed, the choices here have no effect\. For each game/);
+  assert.match(overlayIntro(undefined), /It uses MangoHud, a separate program\. For each game/);
+  assert.doesNotMatch(overlayIntro(false) + overlayIntro(undefined), /installed on this PC/);
+});
+
+test('the Games page promises only what this desktop can do', () => {
+  // Hyprland (and not known yet): sessions are kept; what is urgent is still told during a game.
+  for (const v of [true, null, undefined]) {
+    assert.match(gamesNote(v), /notes a game while it is fullscreen/);
+    assert.match(gamesNote(v), /can wait are held until you stop playing\. What cannot wait is still told at once: a part that is too hot/);
+    assert.doesNotMatch(gamesNote(v), /never shows/);
+  }
+  assert.match(gamesNote(false), /cannot see fullscreen games on this desktop yet/);
+  assert.match(gamesNote(false), /an alert can appear while you play/);
+  assert.match(gamesNote(false), /What still works: the alerts/);
 });
 
 test('the panel for a link folder, an odd program name, an edited file, a refresh and the config-file note', () => {

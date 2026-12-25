@@ -97,15 +97,17 @@ impl Sampler {
         }
     }
 
-    /// One round: read the machine, send to the window if visible, record.
+    /// One round: read the machine, record, send to the window if visible.
     /// A panic anywhere in it is caught; returns false if that happened.
     fn round(&self, collector: &mut Collector, emit: &impl Fn(&Sample)) -> bool {
         catch_unwind(AssertUnwindSafe(|| {
             let sample = collector.collect(now_ms());
-            if self.visible.load(Ordering::Relaxed) {
-                emit(&sample);
-            }
+            let shown = self.visible.load(Ordering::Relaxed).then(|| sample.clone());
             self.record(sample);
+            // Last, so that what the window asks for with a reading (the alerts that hold) knows that reading too.
+            if let Some(s) = shown {
+                emit(&s);
+            }
         }))
         .is_ok()
     }
@@ -205,13 +207,13 @@ mod tests {
         let first = AtomicBool::new(true);
         let emit = |_: &Sample| {
             if first.swap(false, Ordering::SeqCst) {
-                panic!("reader blew up");
+                panic!("window blew up");
             }
+            // The alerts know a reading before the window hears of it.
+            assert!(s.latest().is_some());
         };
         assert!(!s.round(&mut c, &emit));
-        assert!(s.latest().is_none());
         assert!(s.round(&mut c, &emit));
-        assert!(s.latest().is_some());
     }
 
     #[test]

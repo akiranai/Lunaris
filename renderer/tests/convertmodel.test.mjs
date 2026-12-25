@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { INTRO, STEPS, stepper, fraction, progressLine, confirmFor, commandList, ticks, blockers, allTicked, signature, pollMs, sizeLine } from '../js/lib/convert-model.js';
+import { INTRO, STEPS, stepper, fraction, progressLine, confirmFor, commandList, ticks, blockers, allTicked, signature, pollMs, sizeLine, underWay } from '../js/lib/convert-model.js';
 
 test('there are nine steps and the stepper marks done, now and to come', () => {
   assert.equal(STEPS.length, 9);
@@ -85,4 +85,11 @@ test('the signature ignores progress and the poll rate follows the work', () => 
 
 test('the drive line names label, drive, format and size', () => {
   assert.equal(sizeLine({ label: 'Games', drive: 'Test SSD', fs_type: 'ntfs', size_bytes: 1024 ** 4 }), '“Games” · Test SSD · ntfs · 1.00 TB');
+});
+
+test('a conversion under way says at which step it stands; without one there is nothing to say', () => {
+  assert.equal(underWay({ step: 5, text: 'x' }), 'A conversion is under way. Step 5 of 9: Copy.');
+  assert.equal(underWay({ step: 7, text: 'x' }), 'A conversion is under way. Step 7 of 9: Erase.');
+  assert.equal(underWay(null), '');
+  assert.equal(underWay({ step: 12 }), '');
 });

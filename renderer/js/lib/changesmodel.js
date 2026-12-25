@@ -1,6 +1,8 @@
 // "What changed": the events grouped by day, the kind filter, and the "Something feels off since..." window.
 // Pure: no DOM, no clock of its own (the caller passes `nowS` and, in tests, a zone offset function).
 
+import { addressFor } from './route.js';
+
 export const DAY = 86400;
 export const FEEL_DAYS = 3;
 /** Rows shown for one day before "Show all" (a 30-day list stays light even on a busy PC). */
@@ -15,11 +17,11 @@ export const KINDS = [
   { id: 'apps', label: 'Apps', one: 'app change', many: 'app changes', tone: 'ok' },
   { id: 'startup', label: 'Start-up', one: 'start-up change', many: 'start-up changes', tone: 'ok' },
   { id: 'actions', label: 'Lunaris actions', one: 'action by Lunaris', many: 'actions by Lunaris', tone: 'ok' },
-  { id: 'alerts', label: 'Alerts', one: 'alert', many: 'alerts', tone: 'warn' },
+  { id: 'alerts', label: 'Alerts', one: 'alert', many: 'alerts', tone: 'warm' },
   { id: 'crashes', label: 'Crashes', one: 'crash', many: 'crashes', tone: 'hot' },
   { id: 'services', label: 'Failing services', one: 'service that started failing', many: 'services that started failing', tone: 'hot' },
-  { id: 'drive', label: 'Drive space', one: 'free-space step', many: 'free-space steps', tone: 'warn' },
-  { id: 'temperature', label: 'Temperature', one: 'temperature drift', many: 'temperature drifts', tone: 'warn' },
+  { id: 'drive', label: 'Drive space', one: 'free-space step', many: 'free-space steps', tone: 'warm' },
+  { id: 'temperature', label: 'Temperature', one: 'temperature drift', many: 'temperature drifts', tone: 'warm' },
   { id: 'games', label: 'Games', one: 'game session', many: 'game sessions', tone: 'ok' },
   { id: 'power', label: 'Off periods', one: 'off period', many: 'off periods', tone: 'ok' },
 ];
@@ -108,8 +110,7 @@ export function groupByDay(events, nowS, open = new Set(), off) {
 
 /** The address a click on an event opens. */
 export function targetHash(ev) {
-  const page = String(ev.page || 'overview');
-  return ev.arg ? `#${page}?${ev.arg}` : `#${page}`;
+  return addressFor(String(ev.page || 'overview'), ev.arg);
 }
 
 /**

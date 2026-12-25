@@ -1,0 +1,27 @@
+# gamescope as the whole desktop, with two programs between it and Steam that only start the next one.
+[1401] parent=1200 mem=100
+is=-
+comm=gamescope-wl
+exe=/usr/bin/gamescope
+[1402] parent=1401 mem=2
+is=-
+comm=dbus-run-sessio
+exe=/usr/bin/dbus-run-session
+[1403] parent=1402 mem=20
+is=-
+comm=session.py
+exe=/usr/bin/python3.14
+args=python3 | /usr/lib/example/session.py
+[5010] parent=1403 mem=300
+is=Steam
+comm=steam
+exe=/home/maren/.local/share/Steam/ubuntu12_32/steam
+[5021] parent=5010 mem=1
+is=-
+comm=reaper
+exe=/home/maren/.local/share/Steam/ubuntu12_32/reaper
+args=/home/maren/.local/share/Steam/ubuntu12_32/reaper | SteamLaunch | AppId=1000002 | -- | /games/steamapps/common/Example Farm/farm
+[5030] parent=5021 mem=700
+is=Farm
+comm=farm
+exe=/games/steamapps/common/Example Farm/farm

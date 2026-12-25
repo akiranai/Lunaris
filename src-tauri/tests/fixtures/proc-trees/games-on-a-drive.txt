@@ -1,0 +1,38 @@
+# Two games from Heroic on another drive, in one Wine folder, with a tool the owner's Windows folders hold.
+[6000] parent=1300 mem=300
+is=Heroic
+comm=heroic
+exe=/opt/Heroic/heroic
+[6002] parent=6000 mem=3
+is=-
+comm=pv-adverb
+exe=/home/maren/.local/share/umu/steamrt3/pressure-vessel/bin/pv-adverb
+[6003] parent=6002 mem=900
+is=Skies
+comm=Skies.exe
+exe=/home/maren/.config/heroic/tools/proton/GE-Proton/files/bin/wine64-preloader
+args=Z:\mnt\games\Example Skies\bin\Skies.exe
+env=WINEPREFIX=/home/maren/Games/Heroic/Prefixes/default | PROTONPATH=/x
+[6004] parent=6002 mem=3900
+is=Seas
+comm=Seas.exe
+exe=/home/maren/.config/heroic/tools/proton/GE-Proton/files/bin/wine64-preloader
+args=Z:\mnt\games\Example Seas\Seas.exe
+env=WINEPREFIX=/home/maren/Games/Heroic/Prefixes/default | PROTONPATH=/x
+[6005] parent=6002 mem=40
+is=Overlay
+comm=Overlay.exe
+exe=/home/maren/.config/heroic/tools/proton/GE-Proton/files/bin/wine64-preloader
+args=C:\users\maren\AppData\Local\Example Overlay\Overlay.exe
+env=WINEPREFIX=/home/maren/Games/Heroic/Prefixes/default | PROTONPATH=/x
+[6006] parent=6002 mem=30
+is=Voice
+comm=Voice.exe
+exe=/home/maren/.config/heroic/tools/proton/GE-Proton/files/bin/wine64-preloader
+args=C:\users\maren\AppData\Local\Example Voice\Voice.exe
+env=WINEPREFIX=/home/maren/Games/Heroic/Prefixes/default | PROTONPATH=/x
+[6007] parent=6002 mem=9
+is=-
+comm=wineserver
+exe=/home/maren/.config/heroic/tools/proton/GE-Proton/files/bin/wineserver
+env=WINEPREFIX=/home/maren/Games/Heroic/Prefixes/default | PROTONPATH=/x

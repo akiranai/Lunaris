@@ -503,6 +503,7 @@ fn each_line(source: &str, raw: &str, ctx: &ScrubCtx, whole: bool, scrub: &dyn F
     let mut m = Message { before: String::with_capacity(raw.len()), after: String::with_capacity(raw.len()), hidden };
     let (mut prev, mut tail) = (String::new(), String::new());
     let (mut command, mut in_key) = (false, false);
+    let names_a_file = |l: &str| super::private::names_a_damaged_file(l).is_some();
     for p in &pieces {
         let (joined, _) = p.readings();
         if command {
@@ -524,8 +525,8 @@ fn each_line(source: &str, raw: &str, ctx: &ScrubCtx, whole: bool, scrub: &dyn F
         let failed = read.is_none();
         let (line, mut after, open) = read.unwrap_or_else(|| (joined, UNREADABLE.to_string(), in_key));
         in_key = open;
-        command = (line.contains("COMMAND=") || line.contains("(command continued)")) && (whole || p.end != "\n");
-        if command && !p.end.is_empty() && !after.contains(ARGUMENTS) && !failed {
+        command = (line.contains("COMMAND=") || line.contains("(command continued)") || names_a_file(&line)) && (whole || p.end != "\n");
+        if command && !names_a_file(&line) && !p.end.is_empty() && !after.contains(ARGUMENTS) && !failed {
             after = format!("{} {ARGUMENTS}", after.trim_end());
         }
         if !failed {

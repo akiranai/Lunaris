@@ -117,11 +117,14 @@ function desktopGroup(d) {
   }
   if (!d.problem && !d.lines.length) sec.append(h('p', 'muted', 'No launch lines were found in the config.'));
   for (const l of d.lines) {
-    const r = h('div', `panel su-row${l.off ? ' su-off' : ''}`);
+    const r = h('div', 'panel su-row');
     const main = h('div', 'su-main');
     main.append(h('span', 'su-name', l.name));
-    if (l.off) main.append(h('span', 'su-tag', 'switched off in the config'));
-    main.append(h('code', 'su-line', l.text));
+    if (l.what) main.append(h('span', 'su-what', l.what));
+    // The line itself can hold private words, so it opens on request only.
+    const more = h('details', 'su-more');
+    more.append(h('summary', 'su-sub muted', `Line ${l.line_no} of the config`), h('code', 'su-line', l.text));
+    main.append(more);
     r.append(main);
     if (d.can_edit) {
       const b = button('Open in editor', 'btn btn-tiny');
@@ -147,7 +150,7 @@ function switchEl(label, checked, disabled, onChange) {
 }
 
 function servicesGroup(me, rows) {
-  const sec = group('Your background services', 'Started by the service manager when you log in. A switch changes the next login only; nothing is stopped now and nothing is deleted.');
+  const sec = group('Your background services', 'Started in the background when you log in. A switch changes the next login only; nothing is stopped now and nothing is deleted.');
   if (!rows.length) sec.append(h('p', 'muted', 'No background services of your own were found.'));
   for (const u of rows) {
     const r = h('div', `panel su-row${u.enabled ? '' : ' su-off'}`);
@@ -162,8 +165,8 @@ function servicesGroup(me, rows) {
       r.append(h('span', 'su-lock muted', '🔒 needed by the desktop'));
     } else if (u.system_wide) {
       r.append(h('span', 'su-lock muted', 'switched on by the system'));
-    } else if (u.no_setting) {
-      r.append(h('span', 'su-lock muted', 'This service has no start-up setting, so switching it on would do nothing.'));
+    } else if (u.no_setting || u.no_switch) {
+      main.append(h('span', 'su-why muted', u.no_switch ?? 'This service has no start-up setting, so switching it on would do nothing.'));
     } else {
       r.append(switchEl(`${u.label} on or off`, u.enabled, me.busy, (box) => change(me, u.id, box)));
     }
@@ -226,7 +229,6 @@ function dialogBody(p) {
   const ul = h('ul', 'su-dlg-units');
   for (const u of p.units) ul.append(h('li', null, u));
   body.append(ul, h('p', 'muted', 'Lunaris will run exactly this:'), h('code', 'log-cmd su-cmd', p.command), h('p', 'su-effect', p.effect));
-  if (p.warning) body.append(h('p', 'su-warn', p.warning));
   return body;
 }
 

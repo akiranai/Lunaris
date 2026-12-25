@@ -10,9 +10,11 @@ const commandsRs = readFileSync(join(root, 'src-tauri/src/commands.rs'), 'utf8')
 const commandsV5Rs = readFileSync(join(root, 'src-tauri/src/commands_v5.rs'), 'utf8');
 const commandsConvertRs = readFileSync(join(root, 'src-tauri/src/commands_convert.rs'), 'utf8');
 const commandsV7Rs = readFileSync(join(root, 'src-tauri/src/commands_v7.rs'), 'utf8');
+const commandsQuitRs = readFileSync(join(root, 'src-tauri/src/commands_quit.rs'), 'utf8');
 const mockJs = readFileSync(join(root, 'renderer/js/mock.js'), 'utf8');
 
-const registered = new Set([...libRs.matchAll(/commands(?:_v5|_v7|_convert)?::([a-z0-9_]+)/g)].map((m) => m[1]));
+const registered = new Set([...libRs.matchAll(/commands(?:_v5|_v7|_convert|_quit)?::([a-z0-9_]+)/g)].map((m) => m[1]));
+
 
 function jsFiles(dir) {
   return readdirSync(dir).flatMap((n) => {
@@ -64,7 +66,7 @@ function calls() {
 }
 
 test('every command in commands.rs is in the handler list in lib.rs', () => {
-  const names = [...(commandsRs + commandsV5Rs + commandsConvertRs + commandsV7Rs).matchAll(/#\[tauri::command[^\]]*\]\s*(?:pub\s+)?(?:async\s+)?fn\s+([a-z0-9_]+)/g)].map((m) => m[1]);
+  const names = [...(commandsRs + commandsV5Rs + commandsConvertRs + commandsV7Rs + commandsQuitRs).matchAll(/#\[tauri::command[^\]]*\]\s*(?:pub\s+)?(?:async\s+)?fn\s+([a-z0-9_]+)/g)].map((m) => m[1]);
   assert.ok(names.length > 40);
   for (const n of names) assert.ok(registered.has(n), `${n} is not registered in lib.rs`);
 });

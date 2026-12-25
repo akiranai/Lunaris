@@ -141,3 +141,30 @@ test('only the page area scrolls in the wide layout: the shell is exactly the wi
   assert.equal(computed(SHELL, 1, 'height', null), '100%');
   assert.equal(computed(SHELL, 0, 'height', null), '100%');
 });
+
+// ---- very wide windows ----
+
+const WIDE = '@media (min-width: 2200px)';
+const VERY_WIDE = '@media (min-width: 2800px)';
+
+test('a very wide window: the lists run in columns instead of one row across the screen', () => {
+  const cols = (cls, media) => computed([...SHELL, el('div', [cls])], SHELL.length, 'grid-template-columns', media) ?? '';
+  for (const [cls, media] of [['adv-grid', WIDE], ['chg-body', WIDE], ['games-body', WIDE], ['ap-top', WIDE], ['dx-list', WIDE], ['st-mount-list', WIDE], ['net', VERY_WIDE], ['busy-tables', VERY_WIDE], ['big-rows', VERY_WIDE], ['dup-groups', VERY_WIDE]]) {
+    assert.match(cols(cls, media), /^repeat\((2|auto-fi(ll|t)), minmax\(/, `.${cls} has columns (${media})`);
+    // Smaller windows keep the one list they had.
+    assert.equal(cols(cls, null), '', `.${cls} has no columns in a smaller window`);
+  }
+});
+
+test('Busy now: the second list appears at the width where the stylesheet puts two side by side', () => {
+  const busy = readFileSync(new URL('../js/pages/busy.js', import.meta.url), 'utf8');
+  const q = busy.match(/matchMedia\('([^']+)'\)/)?.[1];
+  assert.equal(`@media ${q}`, VERY_WIDE);
+});
+
+test('Busy now: a program name is one piece; its small labels go under it when there is no room beside it', () => {
+  const who = [...SHELL, el('table', ['busy-table']), el('tbody', ['busy-row']), el('tr'), el('td', ['c-name']), el('div', ['busy-who'])];
+  assert.equal(computed(who, who.length - 1, 'display', null), 'flex');
+  assert.equal(computed(who, who.length - 1, 'flex-wrap', null), 'wrap');
+  assert.match(readFileSync(new URL('../js/pages/busy.js', import.meta.url), 'utf8'), /tags\.append\(parts, chip\);[\s\S]{0,80}who\.append\(nm, tags\)/);
+});

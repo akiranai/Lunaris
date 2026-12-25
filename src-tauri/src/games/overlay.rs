@@ -216,6 +216,8 @@ pub struct View {
     /// The settings file's name and its place (home as `~`), when the program is known.
     pub conf_name: Option<String>,
     pub path: Option<String>,
+    /// The MangoHud program was found on this PC.
+    pub installed: bool,
     /// Set when MangoHud is already switched on for every game (the reason, in words).
     pub everywhere: Option<String>,
     /// Set when MANGOHUD_CONFIGFILE makes MangoHud ignore per-game files.
@@ -633,6 +635,13 @@ impl Overlay {
         }
     }
 
+    /// The `mangohud` program in the usual places or on the session's search path (a look at the file only).
+    fn installed(&self) -> bool {
+        let own = (self.env)("PATH").unwrap_or_default();
+        let usual = ["usr/bin", "usr/local/bin"].map(|d| self.etc_root.join(d));
+        std::env::split_paths(&own).filter(|d| d.is_absolute()).chain(usual).any(|d| d.join("mangohud").is_file())
+    }
+
     pub fn view(&self, key: &str) -> View {
         let file = self.file_state(key);
         let st = match &file {
@@ -654,7 +663,7 @@ impl Overlay {
         };
         // What the owner chose is only shown as set while the file is ours; otherwise it is Off.
         let shown = if matches!(file, File::Ours { .. }) { st } else { Setting::default() };
-        View { key: key.to_string(), mode: shown.mode, record: shown.record, state: file.state(), conf_name, path, everywhere: self.everywhere(), config_file_note: self.config_file_note(), launch: LAUNCH, launch_where: STEAM_WHERE, gamescope_note: GAMESCOPE_NOTE, name_hint: NAME_HINT, replaces: REPLACES_NOTE, changed, note }
+        View { key: key.to_string(), mode: shown.mode, record: shown.record, state: file.state(), conf_name, path, installed: self.installed(), everywhere: self.everywhere(), config_file_note: self.config_file_note(), launch: LAUNCH, launch_where: STEAM_WHERE, gamescope_note: GAMESCOPE_NOTE, name_hint: NAME_HINT, replaces: REPLACES_NOTE, changed, note }
     }
 
     // ---- preview and write ----

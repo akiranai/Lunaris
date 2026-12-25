@@ -18,7 +18,7 @@ pub const ADDRESS: &str = "[address removed]";
 /// `l` (one line, no line end) without the private parts this file knows. `source` is the program that wrote the
 /// line, or "" when only the line itself can tell.
 pub fn cut_line(l: &str, source: &str) -> String {
-    let t = cut_commands(l);
+    let t = cut_commands(names_a_damaged_file(l).as_deref().unwrap_or(l));
     let t = cut_secrets(&cut_spoken(&t));
     let t = cut_typed_names(&t);
     let t = cut_inner_paths(&t);
@@ -26,6 +26,14 @@ pub fn cut_line(l: &str, source: &str) -> String {
     let t = cut_folders(&cut_files(&t));
     let t = cut_network_names(&t, source);
     cut_bluetooth(&t)
+}
+
+/// The kernel's sentence on a damaged file without the file's name, or None for any other line. The name is relative to a
+/// part of the file system and may hold anything, a bracket or a line break too, so all of the rest goes.
+pub(super) fn names_a_damaged_file(l: &str) -> Option<String> {
+    let (at, start) = (l.find(" error at logical ")?, "(path: ");
+    let name = at + l[at..].find(start)? + start.len();
+    l[..at].contains("BTRFS").then(|| format!("{}[path removed])", &l[..name]))
 }
 
 struct Patterns {

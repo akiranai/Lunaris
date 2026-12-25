@@ -4,7 +4,7 @@
 //! and a short look at the processes. Nothing here changes anything, and nothing here can raise a
 //! notification, play a sound or show a window (a test reads this source to keep it that way).
 
-use crate::procs::{self, By};
+use crate::procs::{self, By, Names};
 use crate::sample::pressure::Level;
 use crate::sample::Sample;
 use crate::size::bytes as size;
@@ -100,7 +100,7 @@ pub fn check(s: &Snapshot) -> Vec<Finding> {
                 ConvStep::CopyBack => "copying your files back",
             };
             let how_far = pct.map(|p| format!(" ({p}% done)")).unwrap_or_default();
-            let mut x = f("job_convert", format!("A drive conversion is {what}{how_far}, which reads and writes a lot on the drives. Games may load slower until it is paused or finished."), "storage");
+            let mut x = f("job_convert", format!("A drive conversion is {what}{how_far}, which reads and writes a lot on the drives. Games may load slower until it is paused or finished."), "tools");
             x.page_arg = Some("convert".into());
             x.action = Some("pause_conversion");
             out.push(x);
@@ -177,17 +177,40 @@ pub struct Programs {
     pub runners: Vec<(String, f32)>,
 }
 
-pub fn programs(root: &Path, my_uid: u32, wait: &dyn Fn()) -> Programs {
-    let before = procs::snapshot(root);
+/// Why the look is made. A game that is just starting is not in its own way; any other one may be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Starting {
+    /// The owner asks, before a game.
+    No,
+    /// A game just opened its window, which belongs to this process (when the desktop says so). What is found is written down.
+    Game(Option<u32>),
+}
+
+pub fn programs(root: &Path, my_uid: u32, names: &Names, starting: Starting, wait: &dyn Fn()) -> Programs {
+    let before = names.snapshot(root);
     wait();
-    let now = procs::snapshot(root);
-    let usable = |p: &procs::ProgramUse| !p.critical && !NOT_IN_THE_WAY.contains(&p.name.as_str());
-    let by_cpu = procs::top(&before, &now, By::Cpu, my_uid, 25);
-    let by_mem = procs::top(&before, &now, By::Memory, my_uid, 25);
+    let now = names.snapshot(root);
+    let this = match starting {
+        Starting::Game(Some(pid)) => now.root_of(pid),
+        _ => None,
+    };
+    // The game that is starting, and what it runs in or with, are not in its way. A window that names no process may be any game's.
+    let starts = |p: &procs::ProgramUse| match (this, p.key.parse()) {
+        (Some(g), Ok(key)) => now.runs_with(key, g),
+        _ => starting != Starting::No && (p.game || p.carries.iter().any(|c| c.game)),
+    };
+    let usable = |p: &procs::ProgramUse| !p.critical && !starts(p) && !NOT_IN_THE_WAY.contains(&p.name.as_str());
+    // What is written down holds no name of a file.
+    let name = |p: &procs::ProgramUse| p.kept_name.clone().filter(|_| starting != Starting::No).unwrap_or_else(|| p.name.clone());
+    let by_cpu = names.top(&before, &now, By::Cpu, my_uid, 25);
+    let by_mem = names.top(&before, &now, By::Memory, my_uid, 25);
     let mut runners: Vec<(String, f32)> = Vec::new();
+    // A runner that is told as one is not told a second time as a busy program.
+    let mut told: Vec<(String, String)> = Vec::new();
     for p in by_cpu.iter().filter(|p| p.cpu_pct >= 1.0) {
         let unit = p.pids.first().and_then(|pid| std::fs::read_to_string(root.join(pid.to_string()).join("cgroup")).ok()).and_then(|t| runner_unit_in_cgroup(&t));
         if let Some(u) = unit {
+            told.push((p.key.clone(), u.clone()));
             match runners.iter_mut().find(|r| r.0 == u) {
                 Some(r) => r.1 += p.cpu_pct,
                 None => runners.push((u, p.cpu_pct)),
@@ -195,7 +218,8 @@ pub fn programs(root: &Path, my_uid: u32, wait: &dyn Fn()) -> Programs {
         }
     }
     runners.retain(|r| r.1 >= 5.0);
-    Programs { mem: by_mem.iter().filter(|p| usable(p)).map(|p| (p.name.clone(), p.mem_bytes)).collect(), cpu: by_cpu.iter().filter(|p| usable(p)).map(|p| (p.name.clone(), p.cpu_pct)).collect(), runners }
+    let is_told = |p: &procs::ProgramUse| told.iter().any(|t| t.0 == p.key && runners.iter().any(|r| r.0 == t.1));
+    Programs { mem: by_mem.iter().filter(|p| usable(p)).map(|p| (name(p), p.mem_bytes)).collect(), cpu: by_cpu.iter().filter(|p| usable(p) && !is_told(p)).map(|p| (name(p), p.cpu_pct)).collect(), runners }
 }
 
 /// What the caller already knows without reading anything.
@@ -203,10 +227,11 @@ pub struct Known<'a> {
     pub sample: Option<&'a Sample>,
     pub drive_limit_pct: Option<f64>,
     pub jobs: Vec<Job>,
+    pub starting: Starting,
 }
 
-pub fn collect(known: &Known, proc_root: &Path, my_uid: u32, wait: &dyn Fn()) -> Snapshot {
-    let Programs { mem: top_mem, cpu: top_cpu, runners } = programs(proc_root, my_uid, wait);
+pub fn collect(known: &Known, proc_root: &Path, my_uid: u32, names: &Names, wait: &dyn Fn()) -> Snapshot {
+    let Programs { mem: top_mem, cpu: top_cpu, runners } = programs(proc_root, my_uid, names, known.starting, wait);
     let main_drive = known.sample.and_then(|s| s.drives.iter().find(|d| d.mount == Path::new("/"))).and_then(|d| Some(DriveSpace { used_pct: d.used_pct()?, free_bytes: d.avail_bytes, limit_pct: known.drive_limit_pct }));
     Snapshot { top_mem, top_cpu, pressure: known.sample.map(|s| s.mem.pressure_level), jobs: known.jobs.clone(), runners, main_drive, hottest: known.sample.and_then(hottest_of) }
 }

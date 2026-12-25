@@ -15,9 +15,11 @@ pub mod pergame;
 pub mod summary;
 
 use crate::runner::Runner;
+use crate::sample::gpu::GpuKind;
 use crate::sample::Sample;
 use crate::worker::{self, Flight};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -213,7 +215,9 @@ pub struct Reading {
     pub vram_free_mb: Option<u64>,
 }
 
-/// The reading in a sample: the hottest graphics card, and the free video memory of the one with the most.
+/// The reading in a sample: the hottest graphics card, and the free video memory of the one with the most. While the
+/// only separate card sleeps there is none: the little a built-in chip has would pass for it. A card that sleeps
+/// beside a separate one that is awake is not the one the game runs on.
 pub fn reading_of(s: &Sample) -> Reading {
     let gpu_temp = s.gpus.iter().filter_map(|g| g.temp_c).fold(None, |a: Option<f32>, t| Some(a.map_or(t, |x| x.max(t))));
     let big = s.gpus.iter().filter(|g| g.vram_total_mb.is_some_and(|t| t > 0)).max_by_key(|g| g.vram_total_mb);
@@ -221,7 +225,7 @@ pub fn reading_of(s: &Sample) -> Reading {
         cpu_temp: s.cpu.temp_c,
         gpu_temp,
         mem_used_kb: Some(s.mem.used_kb).filter(|m| *m > 0),
-        vram_free_mb: big.and_then(|g| Some(g.vram_total_mb?.saturating_sub(g.vram_used_mb?))),
+        vram_free_mb: big.filter(|b| b.kind == GpuKind::Discrete || !s.gpus.iter().any(|g| g.asleep && g.kind == GpuKind::Discrete)).and_then(|g| Some(g.vram_total_mb?.saturating_sub(g.vram_used_mb?))),
     }
 }
 
@@ -459,11 +463,11 @@ pub fn recap_text(r: &Record, cpu_limit: Option<f64>, gpu_limit: Option<f64>) ->
             t.push_str(&format!(" When you started: {}", lines.join(" ")));
         }
     }
-    // A judgement only when a temperature went over the level the owner set for a heads-up.
+    // A judgement only when a temperature went over its alert level.
     for (label, peak, limit) in [("processor", r.cpu_peak, cpu_limit), ("graphics card", r.gpu_peak, gpu_limit)] {
         if let (Some(p), Some(l)) = (peak, limit) {
             if p as f64 > l {
-                t.push_str(&format!(" The {label} reached {p:.0} °C, above your {l:.0} °C heads-up level."));
+                t.push_str(&format!(" The {label} reached {p:.0} °C, above its alert level of {l:.0} °C."));
             }
         }
     }
@@ -475,7 +479,8 @@ pub fn recap_text(r: &Record, cpu_limit: Option<f64>, gpu_limit: Option<f64>) ->
 type NamesFn = Arc<dyn Fn() -> Vec<KnownGame> + Send + Sync>;
 type OpenFn = Arc<dyn Fn(bool) + Send + Sync>;
 /// Run once on the worker when a session opens: the plain lines of the start check (None when it could not run).
-type StartCheckFn = Arc<dyn Fn() -> Option<Vec<String>> + Send + Sync>;
+/// Gets the process of the game's window, when it is known.
+type StartCheckFn = Arc<dyn Fn(Option<u32>) -> Option<Vec<String>> + Send + Sync>;
 
 /// A finished session whose frame log is waiting to be read.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -536,6 +541,8 @@ pub struct Games {
     /// When the last look was made (any outcome); the hub asks for a fresh one before a quiet notice.
     last_probe_s: AtomicI64,
     off: AtomicBool,
+    /// A look has succeeded since the start: this desktop can say which window is fullscreen.
+    seen_ok: AtomicBool,
     gate_busy: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
@@ -554,7 +561,7 @@ impl Games {
             }
             migrated
         });
-        Games { lines: Arc::new(Mutex::new(lines)), lines_path, runner, names: Arc::new(names), on_open: Arc::new(on_open), start_check: Arc::new(|| None), path, tracker: Mutex::new(Tracker::default()), records: Mutex::new(records), pace: Mutex::new(Pace::default()), overlay: None, frames_pending: Mutex::new(load_pending(&pending_path, now)), pending_path, flight: Arc::new(AtomicBool::new(false)), last_probe_s: AtomicI64::new(i64::MIN), off: AtomicBool::new(false), gate_busy: Arc::new(|| false) }
+        Games { lines: Arc::new(Mutex::new(lines)), lines_path, runner, names: Arc::new(names), on_open: Arc::new(on_open), start_check: Arc::new(|_| None), path, tracker: Mutex::new(Tracker::default()), records: Mutex::new(records), pace: Mutex::new(Pace::default()), overlay: None, frames_pending: Mutex::new(load_pending(&pending_path, now)), pending_path, flight: Arc::new(AtomicBool::new(false)), last_probe_s: AtomicI64::new(i64::MIN), off: AtomicBool::new(false), seen_ok: AtomicBool::new(false), gate_busy: Arc::new(|| false) }
     }
 
     pub fn with_gate_busy(mut self, f: impl Fn() -> bool + Send + Sync + 'static) -> Games {
@@ -564,7 +571,7 @@ impl Games {
 
     /// The check made once when a session opens, kept with the session for its recap. It runs on the probe
     /// worker with no lock held, never on the sampler thread.
-    pub fn with_start_check(mut self, f: impl Fn() -> Option<Vec<String>> + Send + Sync + 'static) -> Games {
+    pub fn with_start_check(mut self, f: impl Fn(Option<u32>) -> Option<Vec<String>> + Send + Sync + 'static) -> Games {
         self.start_check = Arc::new(f);
         self
     }
@@ -592,6 +599,21 @@ impl Games {
 
     pub fn recent(&self) -> Vec<Record> {
         self.records.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// What the played games are called here, for the app's other lists: under `steam:<number>`, and under the file
+    /// name of the game's program in lower case (left out when two games share it).
+    pub fn known_names(&self) -> Vec<(String, String)> {
+        // Oldest first and the open session last: the newest name stays.
+        let open = { let t = self.tracker.lock().unwrap_or_else(|e| e.into_inner()); t.open_id().and_then(|id| t.final_key(&id)) };
+        let by_key: HashMap<String, String> = self.summaries().into_iter().map(|l| (l.key, l.name)).chain(open).filter(|(_, n)| !n.trim().is_empty() && n != UNNAMED).collect();
+        let mut by_program: HashMap<String, Option<String>> = HashMap::new();
+        for (key, stem) in self.overlay.iter().flat_map(|o| o.exes.programs()) {
+            let Some(name) = by_key.get(&key) else { continue };
+            by_program.entry(stem.strip_prefix("wine-").unwrap_or(&stem).to_lowercase()).and_modify(|n| if n.as_ref() != Some(name) { *n = None }).or_insert_with(|| Some(name.clone()));
+        }
+        let programs: Vec<(String, String)> = by_program.into_iter().filter_map(|(k, n)| Some((k, n?))).collect();
+        by_key.into_iter().filter(|(k, _)| k.starts_with("steam:")).chain(programs).collect()
     }
 
     /// The newest session that ended within a day (for the recap card).
@@ -664,6 +686,19 @@ impl Games {
         self.probe(now_s);
     }
 
+    /// Whether a fullscreen game can be seen on this desktop (only Hyprland says so). Looks once when nobody has yet;
+    /// `None` when that cannot be done just now. Runs on the caller's worker.
+    pub fn can_see(&self, now_s: i64) -> Option<bool> {
+        if !self.seen_ok.load(Ordering::Relaxed) {
+            self.refresh_if_stale(now_s, PROBE_EVERY_S);
+        }
+        if self.seen_ok.load(Ordering::Relaxed) {
+            Some(true)
+        } else {
+            (self.off.load(Ordering::Relaxed) || self.last_probe_s.load(Ordering::SeqCst) != i64::MIN).then_some(false)
+        }
+    }
+
     /// One look (called on the worker).
     pub fn probe(&self, now_s: i64) {
         let cmd = |what: &str| self.runner.run(&[HYPRCTL.to_string(), what.into(), "-j".into()]);
@@ -680,6 +715,9 @@ impl Games {
             }),
             Ok(_) => None,
         };
+        if seen.is_some() {
+            self.seen_ok.store(true, Ordering::Relaxed);
+        }
         {
             let mut p = self.pace.lock().unwrap_or_else(|e| e.into_inner());
             p.fails = if seen.is_some() { 0 } else { p.fails.saturating_add(1) };
@@ -774,7 +812,8 @@ impl Games {
             }
         }
         if let Some(id) = opened {
-            if let Some(lines) = (self.start_check)() {
+            let pid = self.tracker.lock().unwrap_or_else(|e| e.into_inner()).look_at(&id).and_then(|l| u32::try_from(l.0).ok());
+            if let Some(lines) = (self.start_check)(pid) {
                 self.tracker.lock().unwrap_or_else(|e| e.into_inner()).set_start_check(&id, lines);
             }
         }

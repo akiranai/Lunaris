@@ -9,6 +9,7 @@ import { buildMark } from './lib/mark.js';
 import { miniDials, worstState, moonView, moonPath, miniView } from './lib/minimodel.js';
 import { startMotion, setSavedReduceMotion } from './lib/motion.js';
 import { startContextMenu } from './ctxmenu.js';
+import { followHeat, heatRows, withHeat } from './lib/heatlevels.js';
 
 // The browser's own right-click menu never shows here either (only copying a reading applies).
 startContextMenu();
@@ -49,7 +50,7 @@ const moon = {
   part: moonBox.querySelector('.mini-moon-part'),
 };
 const put = (el, text) => { if (el.textContent !== text) el.textContent = text; };
-function drawMoon(s) {
+function drawMoon(s, limits) {
   const v = moonView(s, limits);
   // Unknown load: no lit part and a dim rim (see the stylesheet), never an "idle" moon.
   const unknown = v.load == null;
@@ -63,13 +64,14 @@ function drawMoon(s) {
   if (moon.art.getAttribute('aria-label') !== v.label) moon.art.setAttribute('aria-label', v.label);
 }
 
-let limits = {};
+let alerts = {};
 let view = 'dials';
 let last = null;
 function draw(s) {
   if (!s) return;
   last = s;
-  if (view === 'moon') drawMoon(s);
+  const limits = withHeat(alerts, heatRows());
+  if (view === 'moon') drawMoon(s, limits);
   else for (const spec of miniDials(s, limits)) dial(cellFor(spec).art, spec);
   const state = worstState(s, limits);
   if (card.dataset.state !== state) card.dataset.state = state;
@@ -109,9 +111,12 @@ document.addEventListener('lunaris-mini-view', (e) => {
 startMotion();
 call('get_theme').then((t) => applyTheme(t)).catch(() => {});
 listen('theme', (t) => applyTheme(t));
-call('get_config').then((c) => { limits = c?.alerts ?? {}; setSavedReduceMotion(c?.reduce_motion ?? null); setView(c?.mini_view); }).catch(() => {});
+call('get_config').then((c) => { alerts = c?.alerts ?? {}; setSavedReduceMotion(c?.reduce_motion ?? null); setView(c?.mini_view); }).catch(() => {});
 call('get_latest').then(draw).catch(() => {});
-listen('sample', draw);
+listen('sample', (s) => {
+  draw(s);
+  followHeat(call, () => draw(last));
+});
 
 document.getElementById('mini-close').addEventListener('click', () => call('close_mini').catch(() => {}));
 document.addEventListener('dblclick', (e) => {

@@ -56,7 +56,7 @@ fn the_fixture_check_sorts_into_piles() {
     let now = DAY + 18 * 3600;
     let (view, findings) = check(&runner, &env(d.path(), DAY - 3600), Range::Today, &ignore_list(), now, &off0);
     let ids: Vec<(String, Pile)> = view.findings.iter().map(|f| (f.id.clone(), f.pile)).collect();
-    assert_eq!(view.counts, Counts { attention: 0, look: 2, harmless: 4, unsure: 2 }, "{ids:?}");
+    assert_eq!(view.counts, Counts { attention: 0, look: 1, harmless: 5, unsure: 2 }, "{ids:?}");
     assert_eq!(view.ignored, 1);
     assert!(view.readable && !view.capped);
     assert_eq!(view.findings.len(), 8);
@@ -442,4 +442,175 @@ fn a_hung_task_is_worth_a_look_and_names_storage() {
     let h = &v.findings[0];
     assert_eq!((h.id.as_str(), h.pile, h.count), ("hung_task", Pile::Look, 1));
     assert!(h.card.what.contains("drive") || h.card.impact.contains("drive"), "{}", h.card.what);
+}
+
+#[test]
+fn two_services_of_one_kind_that_failed_once_each_did_not_fail_twice() {
+    let told = |units: [&str; 2]| {
+        let lines: Vec<(i64, String)> = units.iter().enumerate().flat_map(|(i, u)| {
+            let at = i as i64 * 60_000_000;
+            [(at, format!("{u}: Main process exited, code=exited, status=1/FAILURE")), (at + 1, format!("{u}: Failed with result 'exit-code'.")), (at + 2, format!("Failed to start {u} - Example backup."))]
+        }).collect();
+        let data: String = lines.iter().map(|(t, m)| format!("{}\n", serde_json::json!({"__CURSOR": format!("c{t}"), "__REALTIME_TIMESTAMP": (DAY * 1_000_000 + t).to_string(), "PRIORITY": "4", "SYSLOG_IDENTIFIER": "systemd", "_TRANSPORT": "journal", "MESSAGE": m}))).collect();
+        let r = FakeRunner::new().reply(&["journalctl"], 0, data.as_bytes(), b"").reply(&["coredumpctl"], 0, b"[]", b"").reply(&["systemctl"], 0, b"[]", b"");
+        let (v, _) = super::check(&r, &env(Path::new("/nonexistent"), DAY - 3600), Range::ThisBoot, &[], DAY + 7200, &off0);
+        let f = v.findings.iter().find(|f| f.id == "service_failed").unwrap();
+        (f.pile, f.card.facts.iter().any(|l| l.contains("failed 2 times")))
+    };
+    assert_eq!(told(["backup@1.service", "backup@2.service"]), (Pile::Look, false));
+    assert_eq!(told(["backup@1.service", "backup@1.service"]), (Pile::Attention, true));
+}
+
+#[test]
+fn a_row_tells_the_gravest_of_its_lines() {
+    let line = |t: i64, p: u8, m: &str| format!("{}\n", serde_json::json!({"__CURSOR": format!("c{t}"), "__REALTIME_TIMESTAMP": (DAY * 1_000_000 + t).to_string(), "PRIORITY": p.to_string(), "SYSLOG_IDENTIFIER": "example-app", "MESSAGE": m}));
+    let data = [line(9, 4, "the example went well enough"), line(5, 4, "the example is odd 2"), line(4, 2, "the example is odd 1")].concat();
+    let r = FakeRunner::new().reply(&["journalctl"], 0, data.as_bytes(), b"").reply(&["coredumpctl"], 0, b"[]", b"").reply(&["systemctl"], 0, b"[]", b"");
+    let (v, _) = check(&r, &env(Path::new("/nonexistent"), DAY - 3600), Range::ThisBoot, &[], DAY + 7200, &off0);
+    let mut told: Vec<(u64, u8)> = v.findings.iter().map(|f| (f.count, f.priority)).collect();
+    told.sort_unstable();
+    assert_eq!(told, [(1, 4), (2, 2)]);
+}
+
+// ---- a damaged file that was replaced since ----
+
+const REPLACED: &str = " Another file is at that place now. If the old one was moved, or an old snapshot holds it, that copy is still damaged.";
+
+/// A made-up mounted subvolume (a temp folder) with two files, on a made-up encrypted drive that stays in the computer.
+struct Mounted {
+    dir: tempfile::TempDir,
+    mounts: String,
+}
+
+impl Mounted {
+    fn new() -> Mounted {
+        let dir = tempfile::tempdir().unwrap();
+        for d in ["top/srv", "block/dm-0/dm", "block/dm-0/slaves/nvme0n1p2", "block/nvme0n1/nvme0n1p2"] {
+            std::fs::create_dir_all(dir.path().join(d)).unwrap();
+        }
+        std::fs::write(dir.path().join("block/dm-0/dm/name"), "example-root\n").unwrap();
+        for f in ["srv/a.bin", "srv/b.bin"] {
+            std::fs::write(dir.path().join("top").join(f), "x").unwrap();
+        }
+        let mounts = format!("36 1 0:30 /@ {} rw - btrfs /dev/mapper/example-root rw,subvolid=256,subvol=/@\n", dir.path().join("top").display());
+        Mounted { dir, mounts }
+    }
+
+    fn inode(&self, path: &str) -> u64 {
+        std::os::unix::fs::MetadataExt::ino(&std::fs::symlink_metadata(self.dir.path().join("top").join(path)).unwrap())
+    }
+
+    /// For how many files the card says that another one is there now, from scrub lines (root, inode, path) at DAY. The
+    /// finding needs attention whatever it says.
+    fn told(&self, files: &[(u64, u64, &str)], range: Range, boot_s: i64) -> usize {
+        std::fs::write(self.dir.path().join("mountinfo"), &self.mounts).unwrap();
+        let j: String = files.iter().enumerate().map(|(i, (root, inode, path))| {
+            let m = format!("BTRFS warning (device dm-0): scrub: checksum error at logical 4096 on dev /dev/mapper/example-root, physical 654321 root {root} inode {inode} offset 0 length 4096 links 1 (path: {path})");
+            format!("{}\n", serde_json::json!({"__CURSOR": format!("c{i}"), "__REALTIME_TIMESTAMP": (DAY * 1_000_000 - i as i64).to_string(), "PRIORITY": "4", "SYSLOG_IDENTIFIER": "kernel", "_TRANSPORT": "kernel", "MESSAGE": m}))
+        }).collect();
+        let env = CheckEnv { usb_root: "/nonexistent".into(), mountinfo: self.dir.path().join("mountinfo"), block_root: self.dir.path().join("block"), drives: Vec::new(), home: "/home/maren".into(), boot_s };
+        let (v, _) = check(&fake(j.as_bytes()), &env, range, &[], DAY + 7200, &off0);
+        assert_eq!(v.findings.iter().map(|f| (f.id.as_str(), f.pile)).collect::<Vec<_>>(), [("fs_error", Pile::Attention)]);
+        v.findings[0].card.facts.iter().filter(|l| l.contains(REPLACED)).count()
+    }
+
+    fn now(&self, files: &[(u64, u64, &str)]) -> usize {
+        self.told(files, Range::ThisBoot, DAY - 3600)
+    }
+}
+
+#[test]
+fn a_damaged_file_that_was_replaced_since_says_so_and_still_needs_attention() {
+    let m = Mounted::new();
+    let (a, b) = (m.inode("srv/a.bin"), m.inode("srv/b.bin"));
+    let was = a + b;
+    assert_eq!(m.now(&[(1318, was, "srv/a.bin"), (256, was, "srv/a.bin")]), 1);
+    // The same file is still there, or only a snapshot had it.
+    assert_eq!(m.now(&[(1318, a, "srv/a.bin"), (256, a, "srv/a.bin")]), 0);
+    assert_eq!(m.now(&[(1318, was, "srv/a.bin")]), 0);
+    // Two files: each says it for itself.
+    assert_eq!(m.now(&[(256, was, "srv/a.bin"), (256, b, "srv/b.bin")]), 1);
+    // A file with two names, of which one still leads to it.
+    assert_eq!(m.now(&[(256, b, "srv/a.bin"), (256, b, "srv/b.bin")]), 0);
+}
+
+#[test]
+fn a_place_that_cannot_be_looked_at_says_nothing() {
+    let mut m = Mounted::new();
+    let was = m.inode("srv/a.bin") + 1000;
+    symlink(m.dir.path().join("top/srv"), m.dir.path().join("top/link")).unwrap();
+    symlink("a.bin", m.dir.path().join("top/srv/a-link")).unwrap();
+    assert_eq!(m.now(&[(256, was, "srv/a.bin")]), 1);
+    // Gone, a folder, through a link, a link, up and out.
+    for path in ["srv/gone.bin", "srv", "link/a.bin", "srv/a-link", "srv/../srv/a.bin", "/srv/a.bin", "srv/a.bin/x"] {
+        assert_eq!(m.now(&[(256, was, path)]), 0, "{path}");
+    }
+    // Something else is mounted over it, or over a folder above it.
+    let alone = m.mounts.clone();
+    for over in [m.dir.path().join("top"), m.dir.path().to_path_buf()] {
+        m.mounts = format!("{alone}40 36 0:41 / {} rw - tmpfs tmpfs rw\n", over.display());
+        assert_eq!(m.now(&[(256, was, "srv/a.bin")]), 0, "{}", over.display());
+    }
+    // Another file system on the way: `/proc` is one.
+    m.mounts = "36 1 0:30 /@ / rw - btrfs /dev/mapper/example-root rw,subvolid=256,subvol=/@\n".into();
+    assert_eq!(m.now(&[(256, was, "proc/version")]), 0);
+}
+
+#[test]
+fn a_replaced_file_is_only_told_of_this_start_up_and_of_a_drive_that_stays() {
+    let m = Mounted::new();
+    let file = [(256, m.inode("srv/a.bin") + 1000, "srv/a.bin")];
+    assert_eq!((m.told(&file, Range::Today, DAY - 60), m.told(&file, Range::ThisBoot, 0)), (1, 1));
+    // The name `dm-0` can have been another drive's before this start-up.
+    for (range, boot_s) in [(Range::PreviousBoot, DAY - 60), (Range::Today, DAY + 300), (Range::Today, 0)] {
+        assert_eq!(m.told(&file, range, boot_s), 0, "{range:?} {boot_s}");
+    }
+    // On a USB drive it can be another one since: names are given again.
+    let block = m.dir.path().join("block");
+    std::fs::remove_dir_all(block.join("nvme0n1")).unwrap();
+    let real = m.dir.path().join("devices/usb6/6-1/nvme0n1");
+    std::fs::create_dir_all(real.join("nvme0n1p2")).unwrap();
+    symlink(&real, block.join("nvme0n1")).unwrap();
+    assert_eq!(m.now(&file), 0);
+}
+
+#[test]
+fn a_busy_firewall_is_one_row_that_says_how_many_and_shows_no_address() {
+    let mut lines: Vec<(i64, String)> = (0..1234).map(|i| (i * 1000, format!("[UFW BLOCK] IN=eno1 OUT= MAC=01:00:5e:00:00:fb:02:11:22:33:44:55:08:00 SRC=192.168.1.{} DST=224.0.0.251 LEN=72 PROTO=UDP", i % 200))).collect();
+    lines.push((9_000_000, "filter_IN_public_REJECT: IN=eno1 OUT= MAC= SRC=192.168.1.20 DST=192.168.1.5 PROTO=TCP".into()));
+    lines.push((9_100_000, "[UFW AUDIT] IN=eno1 OUT= MAC= SRC=192.168.1.20 DST=192.168.1.5 PROTO=TCP".into()));
+    lines.push((9_200_000, "[UFW ALLOW] IN=eno1 OUT= MAC= SRC=192.168.1.20 DST=192.168.1.5 PROTO=TCP".into()));
+    let lines: Vec<(i64, &str)> = lines.iter().map(|(t, m)| (*t, m.as_str())).collect();
+    let v = lines_check(&lines, &[], DAY + 60);
+    let fw = v.findings.iter().find(|f| f.id == "firewall_block").unwrap();
+    assert_eq!((fw.title.as_str(), fw.card.title.as_str(), fw.count), ("The firewall blocked 1,235 connection attempts", "The firewall blocked 1,235 connection attempts", 1235));
+    assert_eq!((fw.pile, fw.reason.as_deref()), (Pile::Harmless, Some("That is its job.")));
+    // No address on the row or its card; "Show in the log" still opens the lines.
+    assert!(fw.sample.is_empty() && fw.card.samples.is_empty());
+    let said = serde_json::to_string(&fw.card).unwrap();
+    assert!(!said.contains("192.168.") && !said.contains("SRC="), "{said}");
+    assert!(fw.card.facts.iter().any(|l| l.contains("Show in the log")), "{:?}", fw.card.facts);
+    // ufw notes three a minute and no more, so the number is what the log holds, not all there was.
+    assert!(fw.card.facts.iter().any(|l| l.starts_with("There may have been more")), "{:?}", fw.card.facts);
+    assert!(!fw.last_cursor.is_empty());
+    // What it only wrote down, or let through, is not counted as blocked.
+    assert_eq!(v.findings.iter().find(|f| f.id == "firewall_noted").map(|f| f.count), Some(1));
+    assert_eq!(v.counts.unsure, 1);
+    // What this computer itself was kept from is another matter, with a row of its own.
+    let out = lines_check(&[(0, "[UFW BLOCK] IN=eno1 OUT= MAC= SRC=192.168.1.20 DST=192.168.1.5 PROTO=TCP"), (1000, "[UFW BLOCK] IN= OUT=eno1 SRC=192.168.1.5 DST=192.0.2.7 PROTO=TCP SPT=40000 DPT=443")], &[], DAY + 60);
+    assert_eq!(out.findings.iter().map(|f| (f.id.as_str(), f.pile, f.count)).collect::<Vec<_>>(), [("firewall_out", Pile::Look, 1), ("firewall_block", Pile::Harmless, 1)]);
+    let said = serde_json::to_string(&out.findings).unwrap();
+    assert!(!said.contains("192.0.2.7") && !said.contains("SRC=192"), "no address there either: {said}");
+    let one = lines_check(&[(0, "[UFW BLOCK] IN=eno1 OUT= MAC= SRC=192.168.1.20 DST=192.168.1.5 PROTO=TCP")], &[], DAY + 60);
+    assert_eq!(one.findings[0].title, "The firewall blocked 1 connection attempt");
+}
+
+#[test]
+fn what_belongs_to_a_finding_is_said_in_words_that_fit_it() {
+    let gpu = lines_check(&[(0, "amdgpu 0000:03:00.0: amdgpu: [gfxhub] page fault (src_id:0 ring:24 vmid:4 pasid:32778)"), (100, "amdgpu 0000:03:00.0: amdgpu:   in page starting at address 0x0000800100200000 from client 0x1b (UTCL2)")], &[], DAY + 3 * 3600);
+    assert_eq!(gpu.findings.len(), 1, "{:?}", titles(&gpu));
+    let facts = &gpu.findings[0].card.facts;
+    assert!(facts.iter().any(|l| l.contains("1 more line ") && !l.contains("chain of function calls")), "{facts:?}");
+    let w = lines_check(&[(0, GPU_WARN), (100, "Call Trace:"), (200, " kthread+0xfd/0x130")], &[], DAY + 3 * 3600);
+    assert!(w.findings[0].card.facts.iter().any(|l| l.contains("2 more lines (such as the list of programs")), "{:?}", w.findings[0].card.facts);
 }

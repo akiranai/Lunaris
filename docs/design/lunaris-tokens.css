@@ -37,7 +37,7 @@
   --font-mono: ui-monospace, "DM Mono", monospace; /* Commands and logs */
   --serif-weight: 600; /* Weight for serif titles */
   --fs: 1; /* Text scale; 1.1 from 1700px wide, 1.22 from 2200px */
-  --page-max: 2400px; /* Widest the content grows */
+  --page-max: 3600px; /* Widest the content grows */
   --pad: clamp(18px, 2.8vw, 40px); /* Page padding, grows with the window */
   --warn: #f2a65a; /* Warning: amber */
   --alarm: #f2646a; /* Alarm: red */

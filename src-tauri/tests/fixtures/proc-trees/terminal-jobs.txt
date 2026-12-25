@@ -1,0 +1,89 @@
+# A terminal with work in it: a build, a login elsewhere, scripts (one with a private name), a subshell, a command run as
+# somebody else, and tmux: its window hangs in the terminal, its work does not.
+[10] parent=1300 mem=100
+is=Kitty
+comm=kitty
+exe=/usr/bin/kitty
+[11] parent=10 mem=5
+is=Kitten
+comm=kitten
+exe=/usr/bin/kitten
+args=kitten | __atexit__
+[12] parent=10 mem=5
+is=-
+comm=zsh
+exe=/usr/bin/zsh
+args=/usr/bin/zsh
+[13] parent=12 mem=60
+is=Cargo
+comm=cargo
+exe=/usr/bin/cargo
+[14] parent=13 mem=600
+is=Cargo or Rustc
+comm=rustc
+exe=/usr/bin/rustc
+[15] parent=10 mem=5
+is=-
+comm=bash
+exe=/usr/bin/bash
+args=-bash
+[16] parent=15 mem=8
+is=Ssh
+comm=ssh
+exe=/usr/bin/ssh
+args=ssh | holt@nas.example.org
+[17] parent=12 mem=40
+is=render.py
+comm=python3
+exe=/usr/bin/python3.14
+args=python3 | /home/maren/tools/render.py
+[18] parent=12 mem=30
+is=Python script
+comm=python3
+exe=/usr/bin/python3.14
+args=python3 | /home/maren/Letter to Holt.py
+[19] parent=12 mem=4
+is=-
+comm=zsh
+exe=/usr/bin/zsh
+args=/usr/bin/zsh
+[20] parent=19 mem=7
+is=Rsync
+comm=rsync
+exe=/usr/bin/rsync
+[21] parent=12 mem=6 uid=0
+is=Sudo
+comm=sudo
+[22] parent=21 mem=50 uid=0
+is=Pacman
+comm=pacman
+[23] parent=10 mem=9
+is=Htop
+comm=htop
+exe=/usr/bin/htop
+[24] parent=12 mem=3
+is=build.sh
+comm=build.sh
+exe=/usr/bin/bash
+args=/bin/bash | /home/maren/bin/build.sh
+[25] parent=24 mem=9
+is=build.sh or Make
+comm=make
+exe=/usr/bin/make
+[26] parent=12 mem=3
+is=Tmux
+comm=tmux: client
+exe=/usr/bin/tmux
+[40] parent=1200 mem=9
+is=Tmux
+comm=tmux: server
+exe=/usr/bin/tmux
+[41] parent=40 mem=5
+is=-
+comm=fish
+exe=/usr/bin/fish
+args=-fish
+[42] parent=41 mem=40
+is=Btop
+comm=btop
+exe=/usr/bin/btop

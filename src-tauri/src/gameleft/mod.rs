@@ -179,6 +179,19 @@ fn manifests(lib: &Library) -> Vec<Manifest> {
         .collect()
 }
 
+/// What the Steam library calls one game, or a shortcut the owner added.
+pub fn library_name(home: &Path, id: &str) -> Option<String> {
+    let roots = steam_roots(home);
+    if crate::games::summary::is_shortcut_number(id) {
+        return roots.iter().find_map(|r| shortcut_names(r).remove(id)).map(|n| clean_name(&n)).filter(|n| !n.is_empty());
+    }
+    let file = format!("appmanifest_{id}.acf");
+    libraries(&roots).iter().filter(|l| l.present).find_map(|l| {
+        let v = vdf::parse(&String::from_utf8_lossy(&read_small(&l.path.join("steamapps").join(&file))?));
+        Some(clean_name(v.get("AppState")?.get("name").and_then(Vdf::str)?)).filter(|n| !n.is_empty())
+    })
+}
+
 /// How long a "is it in use" look at the running programs may take before it gives up.
 pub const SCAN_BUDGET: Duration = Duration::from_secs(2);
 
@@ -271,7 +284,12 @@ pub fn in_use(folder: &Path, proc_root: &Path, budget: Duration) -> InUse {
     let start = Instant::now();
     let canon = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
     let needle = folder.to_string_lossy().into_owned();
-    let name_of = |dir: &Path| std::fs::read_to_string(dir.join("comm")).map(|s| s.trim().to_string()).unwrap_or_else(|_| "A program".to_string());
+    // The name every other list uses, so the owner knows what to close.
+    let name_of = |dir: &Path| {
+        let names = crate::procs::Names::for_root(proc_root);
+        let pid = dir.file_name().and_then(|n| n.to_str()?.parse().ok());
+        pid.and_then(|p| names.of(&names.snapshot(proc_root), p)).or_else(|| Some(std::fs::read_to_string(dir.join("comm")).ok()?.trim().to_string())).unwrap_or_else(|| "A program".to_string())
+    };
     for (_, dir) in pids_newest_first(proc_root) {
         if start.elapsed() >= budget {
             return InUse::TimedOut;

@@ -506,6 +506,9 @@ impl FakeRunner {
 
     fn lookup(&self, argv: &[String]) -> io::Result<(i32, Vec<u8>, Vec<u8>)> {
         self.calls.lock().unwrap().push(argv.to_vec());
+        if journalctl_refuses(argv) {
+            return Ok((1, Vec::new(), b"Please specify only one of --since=, --cursor=, --cursor-file=, and --after-cursor=.\n".to_vec()));
+        }
         self.replies
             .iter()
             .filter(|(p, ..)| argv.starts_with(p))
@@ -513,6 +516,11 @@ impl FakeRunner {
             .map(|(_, out, err, st)| (*st, out.clone(), err.clone()))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no fake reply"))
     }
+}
+
+/// The real `journalctl` takes a time or a place to start from, never both.
+pub fn journalctl_refuses(argv: &[String]) -> bool {
+    argv.first().is_some_and(|a| a == "journalctl") && argv.iter().filter(|a| ["--since", "--cursor", "--cursor-file", "--after-cursor"].contains(&a.split('=').next().unwrap_or_default())).count() > 1
 }
 
 impl Runner for FakeRunner {

@@ -1,0 +1,22 @@
+# A game from Lutris has ended; a Windows tool that was started with it has not.
+[6100] parent=1300 mem=90
+is=Lutris
+comm=lutris
+exe=/usr/bin/python3.14
+args=/usr/bin/python3 | /usr/bin/lutris
+[6101] parent=6100 mem=15
+is=-
+comm=lutris-wrapper:
+exe=/usr/bin/python3.14
+args=lutris-wrapper: Example Tactics
+[6103] parent=6101 mem=9
+is=-
+comm=wineserver
+exe=/home/maren/.local/share/lutris/runners/wine/x/bin/wineserver
+env=WINEPREFIX=/home/maren/Games/tactics
+[6105] parent=6101 mem=70
+is=Trainer
+comm=Trainer.exe
+exe=/home/maren/.local/share/lutris/runners/wine/x/bin/wine64-preloader
+args=C:\Tools\Trainer.exe
+env=WINEPREFIX=/home/maren/Games/tactics

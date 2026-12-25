@@ -120,7 +120,9 @@ pub fn weight(e: &Event) -> u32 {
         _ => 0,
     };
     let from = |s: &str, part: fn(char) -> bool| s.find(|c| !part(c)).unwrap_or(s.len());
-    let rest = e.title.find(|c: char| c.is_ascii_digit()).map_or("", |i| &e.title[i..]);
+    // A service is told by its own description, which may hold a number; only "6 services started failing" counts something.
+    let named = e.kind == crate::changes::K_SERVICES && !e.title.starts_with(|c: char| c.is_ascii_digit());
+    let rest = e.title.find(|c: char| c.is_ascii_digit()).filter(|_| !named).map_or("", |i| &e.title[i..]);
     let (number, after) = rest.split_at(from(rest, |c| c.is_ascii_digit() || c == '.'));
     let after = after.trim_start();
     let gigabytes = match &after[..from(after, |c| c.is_ascii_alphabetic())] {

@@ -9,8 +9,8 @@ use tauri::State;
 
 /// Longest one command of a check may run.
 const CHECK_COMMAND_LIMIT: Duration = Duration::from_secs(20);
-/// Most keys one "ignore" may carry.
-const MAX_IGNORE_KEYS: usize = 64;
+/// Most keys one "ignore" may carry: as many as the check lists of one program (its errors and its warnings).
+const MAX_IGNORE_KEYS: usize = 1000;
 
 /// Frees the check slot when the check ends, however it ends.
 struct Slot<'a>(&'a crate::diagnose::CheckStore);
@@ -22,7 +22,7 @@ impl Drop for Slot<'_> {
 }
 
 /// "Check everything": reads the warnings and errors of `range`, sorts them into four piles and builds the cards.
-/// Runs on a blocking task so the window never waits; one check at a time (worst case about 35 s: see
+/// Runs on a blocking task so the window never waits; one check at a time (worst case about 53 s: see
 /// `diagnose::check`; the window waits quietly and asks again while another check holds the slot). Nothing here is elevated or changes
 /// anything: it reads the log, small system files and the crash and service lists. Opening the Logs page and the
 /// button call it; nothing runs it by itself.
@@ -68,13 +68,18 @@ fn attach_kept(proven: bool, view: &mut crate::diagnose::CheckView, rem: &crate:
     }
 }
 
-/// Puts the messages of one finding (up to 64 keys) on the ignore list. Each key is what the window got from the
-/// check; it is saved like a single "Ignore this message".
-#[tauri::command]
-pub fn logs_ignore_many(keys: Vec<String>, shared: State<'_, Arc<crate::hub::Shared>>) -> Result<(), String> {
+fn few_enough(keys: &[String]) -> Result<(), String> {
     if keys.len() > MAX_IGNORE_KEYS {
         return Err("That is too many messages to ignore at once.".into());
     }
+    Ok(())
+}
+
+/// Puts the messages of one finding (up to `MAX_IGNORE_KEYS`) on the ignore list. Each key is what the window got from the
+/// check; it is saved like a single "Ignore this message".
+#[tauri::command]
+pub fn logs_ignore_many(keys: Vec<String>, shared: State<'_, Arc<crate::hub::Shared>>) -> Result<(), String> {
+    few_enough(&keys)?;
     // One save for the whole list (it used to be one per key).
     crate::commands::change_ignored_many(&shared, &keys, true)
 }
@@ -88,6 +93,9 @@ pub struct AskStatus {
     pub remembered: usize,
     /// Said when the file of remembered answers could not be used.
     pub note: Option<String>,
+    /// The names of Claude Code's own add-ons the owner allowed (Settings lists them, with a way back);
+    /// none while Ask Claude is switched off.
+    pub allowed: crate::ask::probe::Own,
 }
 
 /// Said in Settings while Ask Claude is switched off at build time.
@@ -95,7 +103,7 @@ pub const SWITCHED_OFF: &str = "Asking Claude about log messages Lunaris does no
 
 /// The status for given facts (so a test can pose `enabled = true` without any build flag). Runs nothing: it only
 /// looks for the program on disk and reads what is held in memory. It never probes.
-pub fn status_with(enabled: bool, claude_found: impl FnOnce() -> bool, rem: &crate::ask::remember::Remembered) -> AskStatus {
+pub fn status_with(enabled: bool, claude_found: impl FnOnce() -> bool, rem: &crate::ask::remember::Remembered, allowed: crate::ask::probe::Own) -> AskStatus {
     let (available, reason) = if !enabled {
         (false, Some(SWITCHED_OFF.to_string()))
     } else if !claude_found() {
@@ -103,15 +111,15 @@ pub fn status_with(enabled: bool, claude_found: impl FnOnce() -> bool, rem: &cra
     } else {
         (true, None)
     };
-    AskStatus { available, reason, remembered: rem.count(), note: rem.note() }
+    AskStatus { available, reason, remembered: rem.count(), note: rem.note(), allowed: if enabled { allowed } else { Default::default() } }
 }
 
 /// Whether Ask Claude may be offered. Looks nothing up while it is switched off; runs nothing and sends nothing, ever
 /// (the probe runs only from `ask_send`, after the owner pressed Send).
 #[tauri::command]
-pub fn ask_status(shared: State<'_, Arc<crate::hub::Shared>>, rem: State<'_, Arc<crate::ask::remember::Remembered>>) -> AskStatus {
+pub fn ask_status(shared: State<'_, Arc<crate::hub::Shared>>, rem: State<'_, Arc<crate::ask::remember::Remembered>>, probed: State<'_, Arc<crate::ask::probe::Probed>>) -> AskStatus {
     let home = shared.paths.home.clone();
-    status_with(crate::ask::run::ASK_PROVEN, || crate::ask::run::find_claude(std::env::var_os("PATH").as_deref(), &home).is_some(), &rem)
+    status_with(crate::ask::run::ASK_PROVEN, || crate::ask::run::find_claude(std::env::var_os("PATH").as_deref(), &home).is_some(), &rem, probed.allowed())
 }
 
 /// Forgets Claude's remembered answer for one group (its key as the check gave it). Works whether or not Ask Claude is
@@ -204,6 +212,26 @@ pub async fn ask_reselect(token: String, included: Vec<usize>, asks: State<'_, A
     done.map_err(|e| format!("The question could not be built: {e}"))?
 }
 
+/// Settings: one of Claude Code's own add-ons is not allowed any more. The next Send that meets it asks
+/// again. (While Ask Claude is switched off, Settings lists none: nothing is sent, so none counts.)
+#[tauri::command]
+pub async fn ask_stop_allowing(name: String, probed: State<'_, Arc<crate::ask::probe::Probed>>) -> Result<(), String> {
+    crate::ask::gate(crate::ask::run::ASK_PROVEN)?;
+    let probed = probed.inner().clone();
+    let done = tauri::async_runtime::spawn_blocking(move || probed.stop_allowing(&name)).await;
+    done.map_err(|e| format!("Taking it back stopped: {e}"))?.map_err(|e| format!("It is not allowed any more, but that could not be written down, so it counts again after Lunaris restarts: {e}"))
+}
+
+/// "Try again" after a test of Claude Code that did not pass: forgets how it ended. Runs and sends nothing: the window
+/// then shows a fresh preview, and only its Send tests again.
+#[tauri::command]
+pub async fn ask_test_again(probed: State<'_, Arc<crate::ask::probe::Probed>>) -> Result<(), String> {
+    crate::ask::gate(crate::ask::run::ASK_PROVEN)?;
+    let probed = probed.inner().clone();
+    let done = tauri::async_runtime::spawn_blocking(move || probed.forget_refused()).await;
+    done.map_err(|e| format!("The last test could not be forgotten: {e}"))?.map_err(|e| format!("The last test could not be forgotten: {e}"))
+}
+
 /// The event the window's wait line follows during a send.
 pub const ASK_PHASE_EVENT: &str = "ask-phase";
 
@@ -219,12 +247,15 @@ pub struct PhaseNote {
 /// no stored pass (the only place the probe can run), and only then the owner's text, each with the full 90-second
 /// limit (no shorter limit around it); no lock is held while it runs. Refused while another send runs. As each phase
 /// starts (the probe, the owner's own run) the window gets an `ask-phase` event `{token, phase}` (`PhaseNote`), so
-/// its wait line says exactly what is happening.
+/// its wait line says exactly what is happening. `allow` is given only by "Allow and send": the names of Claude Code's
+/// own shown beside it, which must be exactly those this preview is held for (`AskStore::hold`).
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn ask_send(
     app: tauri::AppHandle,
     token: String,
     version: u32,
+    allow: Option<crate::ask::probe::Own>,
     shared: State<'_, Arc<crate::hub::Shared>>,
     asks: State<'_, Arc<crate::ask::AskStore>>,
     rem: State<'_, Arc<crate::ask::remember::Remembered>>,
@@ -239,7 +270,7 @@ pub async fn ask_send(
             use tauri::Emitter;
             let _ = app.emit(ASK_PHASE_EVENT, PhaseNote { token: token.clone(), phase: p });
         };
-        crate::ask::ask_send_with(&crate::runner::RealRunner, &asks, &rem, &probed, claude.as_deref(), &crate::ask::run::room_for_ask, &token, version, &ctx, now_s(), crate::ask::run::ASK_PROVEN, &phase)
+        crate::ask::ask_send_with(&crate::runner::RealRunner, &asks, &rem, &probed, claude.as_deref(), &crate::ask::run::room_for_ask, &token, version, allow.as_ref(), &ctx, now_s(), crate::ask::run::ASK_PROVEN, &phase)
     })
     .await;
     // A stopped background task may have stopped after the text left: say so, never "nothing was sent".
@@ -287,6 +318,14 @@ mod tests {
         assert_eq!(crate::config::load_config(&paths).ignored_log_keys, vec!["kernel\u{1f}a".to_string(), "kernel\u{1f}c".into()]);
     }
 
+    #[test]
+    fn a_row_with_many_messages_can_be_ignored_but_not_without_end() {
+        let keys = |n: usize| (0..n).map(|i| format!("example-app\u{1f}message {i}")).collect::<Vec<_>>();
+        // The login screen's row alone has over fifty; a program lists 500 errors and 500 warnings at most.
+        assert!(few_enough(&keys(65)).is_ok() && few_enough(&keys(1000)).is_ok());
+        assert!(few_enough(&keys(1001)).unwrap_err().contains("too many"));
+    }
+
     fn probed() -> (tempfile::TempDir, crate::ask::probe::Probed) {
         let d = tempfile::tempdir().unwrap();
         let p = crate::ask::probe::Probed::open(d.path().join(crate::ask::probe::FILE));
@@ -295,22 +334,27 @@ mod tests {
 
     #[test]
     fn nothing_is_offered_while_it_is_switched_off() {
+        let none = crate::ask::probe::Own::default;
         let (_d, r) = rem();
         let (_e, pr) = probed();
-        let s = status_with(false, || panic!("must not even look for claude"), &r);
+        let s = status_with(false, || panic!("must not even look for claude"), &r, none());
         assert!(!s.available && s.reason.is_some() && s.remembered == 0);
         // The Settings line stands on its own: it says what is off, in plain words.
         let why = s.reason.clone().unwrap();
         assert!(why.starts_with("Asking Claude about log messages Lunaris does not know is switched off"), "{why}");
         assert_eq!(crate::ask::gate(false), Err(crate::ask::NOT_AVAILABLE.to_string()));
         // Switched on (a test value): offered only when claude is found.
-        assert!(status_with(true, || true, &r).available);
-        let missing = status_with(true, || false, &r);
+        assert!(status_with(true, || true, &r, none()).available);
+        let missing = status_with(true, || false, &r, none());
         assert!(!missing.available && missing.reason.unwrap().contains("not found"));
         assert_eq!(crate::ask::gate(true), Ok(()));
+        // The names the owner allowed are listed while it is on, also when the program is missing.
+        let named = || crate::ask::probe::Own { addons: vec!["cc-plugin-btw".into()] };
+        assert!(status_with(false, || true, &r, named()).allowed.is_empty());
+        assert_eq!(status_with(true, || false, &r, named()).allowed, named());
         // A stored pass changes nothing in the status: it never says anything about the installed version.
         pr.remember("2.1.335", 1).unwrap();
-        assert_eq!(status_with(true, || true, &r), status_with(true, || true, &r));
+        assert_eq!(status_with(true, || true, &r, none()), status_with(true, || true, &r, none()));
     }
 
     #[test]

@@ -9,6 +9,13 @@ import { FIX_BUTTON, EXPLAIN_NOTE, EXPLAIN_INTRO, NO_GUIDE, stepAction, stepButt
 export { FIX_BUTTON };
 const checklist = newChecklist();
 let current = null;
+let asking = null; // the question of a step that switches something off
+
+/** Closes the guide and a step's question, as their own Close and Cancel do. */
+export function closeFix() {
+  asking?.close();
+  current?.close();
+}
 
 function h(tag, cls, text) {
   const n = document.createElement(tag);
@@ -36,8 +43,8 @@ async function switchOff(unit) {
   const ul = h('ul', 'su-dlg-units');
   for (const u of preview.units) ul.append(h('li', null, u));
   body.append(ul, h('p', 'muted', 'Lunaris will run exactly this:'), h('code', 'log-cmd su-cmd', preview.command), h('p', 'su-effect', preview.effect));
-  if (preview.warning) body.append(h('p', 'su-warn', preview.warning));
-  const yes = await confirm({ title: 'Switch this off?', bodyHtml: body, actionLabel: 'Switch off' });
+  const yes = await confirm({ title: 'Switch this off?', bodyHtml: body, actionLabel: 'Switch off', setup: (ok) => { asking = ok.closest('dialog'); } });
+  asking = null;
   if (!yes) return null;
   const done = await call('startup_switch_confirm', { token: preview.token });
   return { msg: `${done.label}: ${done.message} ${preview.effect}`, ok: true };

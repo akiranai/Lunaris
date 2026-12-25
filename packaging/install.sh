@@ -2,6 +2,7 @@
 # Installs Lunaris for the current user. No sudo, nothing outside your home folder.
 #   LUNARIS_SKIP_BUILD=1   do not run cargo; use an existing binary
 #   LUNARIS_BIN=<path>     the binary to install (default: src-tauri/target/release/lunaris)
+#   LUNARIS_PACKAGED=<path>  where a package puts the program (only for the tests)
 set -euo pipefail
 
 if [ "$(id -u)" -eq 0 ]; then
@@ -51,9 +52,56 @@ running_from_target() {
   return 1
 }
 
+# Everything the build needs, looked for before it starts, so that one message names all that is missing.
+check_build_tools() {
+  local min rust cmd="" flags="-S" missing=() pkgs=() newer=""
+  min="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' "$repo/src-tauri/Cargo.toml")"
+  rust="$(rustc --version 2>/dev/null | cut -d' ' -f2 | cut -d- -f1 || true)"
+  if ! command -v cargo >/dev/null 2>&1 || [ -z "$rust" ]; then
+    missing+=("cargo and Rust $min or newer")
+    pkgs+=(rust)
+  elif [ "$(printf '%s\n' "$min" "$rust" | sort -V | head -n 1)" != "$min" ]; then
+    missing+=("Rust $min or newer (this PC has $rust)")
+    pkgs+=(rust)
+    flags="-Syu"
+  fi
+  # Many systems keep an older Rust than this.
+  [ "${#pkgs[@]}" -eq 0 ] || newer=" If the Rust there is older than $min, get it with rustup (https://rustup.rs) instead."
+  # A Rust that rustup looks after is not the package manager's.
+  if [ "${#pkgs[@]}" -gt 0 ] && command -v rustup >/dev/null 2>&1; then
+    pkgs=()
+    flags="-S"
+    cmd="rustup update stable && rustup default stable"
+    newer=""
+  fi
+  local tools=0 lib
+  command -v cc >/dev/null 2>&1 || { missing+=("a C compiler (cc)"); tools=1; }
+  command -v pkg-config >/dev/null 2>&1 || { missing+=("pkg-config"); tools=1; }
+  [ "$tools" -eq 0 ] || pkgs+=(base-devel)
+  # Without pkg-config the libraries cannot be looked for: they are named with it.
+  for lib in "webkit2gtk-4.1|WebKitGTK 4.1|webkit2gtk-4.1" "gtk+-3.0|GTK 3|gtk3"; do
+    pkg-config --exists "${lib%%|*}" 2>/dev/null && continue
+    lib="${lib#*|}"
+    missing+=("${lib%|*}")
+    pkgs+=("${lib#*|}")
+  done
+  [ "${#missing[@]}" -gt 0 ] || return 0
+  [ "${#pkgs[@]}" -eq 0 ] || cmd="sudo pacman $flags --needed ${pkgs[*]}${cmd:+ && $cmd}"
+  {
+    echo "Lunaris cannot be built yet. This is missing:"
+    printf '  - %s\n' "${missing[@]}"
+    echo "On Arch-based systems, this gets it:"
+    echo "  $cmd"
+    echo "On other systems, install the same with your system's own tool.$newer Then run this again."
+  } >&2
+  return 1
+}
+
 if [ "${LUNARIS_SKIP_BUILD:-0}" != "1" ]; then
+  check_build_tools || exit 1
   echo "Building Lunaris (this can take a few minutes)..."
-  (cd "$repo/src-tauri" && cargo build --release)
+  # The exact versions of everything it is built from are in Cargo.lock.
+  (cd "$repo/src-tauri" && cargo build --release --locked)
 fi
 
 src_bin="${LUNARIS_BIN:-$repo/src-tauri/target/release/lunaris}"
@@ -73,7 +121,7 @@ tmp_bin="$bin_dir/.lunaris.new.$$"
 install -m755 "$src_bin" "$tmp_bin"
 mv -f -- "$tmp_bin" "$target"
 if running_from_target; then
-  echo "Lunaris is running right now. The new version is in place; quit it from the tray and start it again to use it."
+  echo "Lunaris is running right now. The new version is in place; quit it (Settings, or the tray icon) and start it again to use it."
 fi
 
 for f in "$here"/sounds/*.wav; do
@@ -127,6 +175,16 @@ Lunaris is installed.
   Start with PC:  $autostart_dir/lunaris.desktop - $autostart_note
 Start it from your launcher, or run: $target
 MSG
+
+if [ -e "${LUNARIS_PACKAGED:-/usr/bin/lunaris}" ]; then
+  echo "Note: Lunaris is also installed as a package. Your launcher now starts this copy in your home folder; remove one of the two."
+fi
+
+# Asked of the desktop, nothing is started for it. Without a way to ask, nothing is said.
+if command -v busctl >/dev/null 2>&1 && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+  tray="$(busctl --user --auto-start=no get-property org.kde.StatusNotifierWatcher /StatusNotifierWatcher org.kde.StatusNotifierWatcher IsStatusNotifierHostRegistered 2>/dev/null || true)"
+  [ "$tray" = "b true" ] || echo "Note: no tray is running on this desktop, so Lunaris has no icon there. Open it from your launcher."
+fi
 
 # The look uses two fonts that are not bundled: one plain line when either is missing (nothing is downloaded).
 if command -v fc-list >/dev/null 2>&1; then

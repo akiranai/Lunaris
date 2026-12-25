@@ -270,12 +270,17 @@ test('the mood: calm by default, warm for a safety notice or a Hot chip, alert o
   assert.equal(heatLevel(sample(56, 40)), 0, 'a chip that says Warm leaves the sky calm');
   assert.equal(heatLevel(sample(78, 40)), 0, 'a processor idling at 78 °C: still calm');
   assert.equal(heatLevel(sample(45, 79)), 0);
-  assert.equal(heatLevel(sample(80, 40)), 0.5, 'the chip says Hot: warm');
+  assert.equal(heatLevel(sample(85, 40)), 0.5, 'the chip says Hot: warm');
   assert.equal(heatLevel(sample(45, 81)), 0.5);
   assert.equal(heatLevel(sample(95, 95)), 0.5, 'heat alone never makes the sky alert');
   assert.equal(heatLevel(sample(45, 40, 85)), 0, 'the chips follow the main graphics card, not an idle integrated one');
   assert.equal(heatLevel({ cpu: { temp_c: null }, gpus: [] }), 0);
   assert.equal(heatLevel(null), 0);
+  // Once the alerts are known the sky follows them, as the chips do.
+  const heat = (now) => ({ cpu_temp: { enabled: true, notice: 85 }, gpu_temp: { enabled: true, notice: 80 }, now });
+  assert.equal(heatLevel(sample(96, 84), heat({ cpu: null, gpu: null })), 0);
+  assert.equal(heatLevel(sample(86, 50), heat({ cpu: 'Notice', gpu: null })), 0.5);
+  assert.equal(heatLevel(sample(60, 85), heat({ cpu: null, gpu: 'Alarm' })), 0.5);
 });
 
 test('a temperature must hold a while before the sky follows it, so a reading hovering at a band edge never flickers', () => {

@@ -36,7 +36,7 @@ pub fn valid_file_name(n: &str) -> bool {
     n.ends_with(".desktop") && n.len() <= 200 && !n.starts_with('.') && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | '+'))
 }
 
-pub(super) fn read_entry(path: &Path) -> Option<String> {
+pub(crate) fn read_entry(path: &Path) -> Option<String> {
     let md = std::fs::metadata(path).ok()?;
     if !md.is_file() || md.len() > MAX_ENTRY_BYTES {
         return None;
@@ -45,7 +45,7 @@ pub(super) fn read_entry(path: &Path) -> Option<String> {
 }
 
 /// The value of `key` inside the `[Desktop Entry]` group.
-pub(super) fn key_of(text: &str, key: &str) -> Option<String> {
+pub(crate) fn key_of(text: &str, key: &str) -> Option<String> {
     let mut inside = false;
     for l in text.lines() {
         let l = l.trim();
@@ -60,6 +60,35 @@ pub(super) fn key_of(text: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The program that an `Exec` value starts, without its quotes, and what follows it.
+pub(crate) fn program_of(exec: &str) -> Option<(String, String)> {
+    // A backslash stands for itself only as two, in every value of such a file; then come the quotes of `Exec`.
+    let (mut text, mut c) = (String::new(), exec.trim().chars());
+    while let Some(ch) = c.next() {
+        match (ch, if ch == '\\' { c.next() } else { None }) {
+            ('\\', Some('s')) => text.push(' '),
+            ('\\', Some('\\') | None) => text.push('\\'),
+            ('\\', Some(other)) => text.extend(['\\', other]),
+            _ => text.push(ch),
+        }
+    }
+    let (mut program, mut quoted, mut c) = (String::new(), false, text.chars());
+    while let Some(ch) = c.next() {
+        match ch {
+            '"' => quoted = !quoted,
+            '\\' if quoted => program.push(c.next()?),
+            ch if ch.is_whitespace() && !quoted => break,
+            ch => program.push(ch),
+        }
+    }
+    (!program.is_empty()).then(|| (program.replace("%%", "%"), c.as_str().trim().to_string()))
+}
+
+/// Whether an entry can start anything: a program named by its full path has to be there.
+pub(crate) fn program_is_there(exec: &str) -> bool {
+    program_of(exec).is_some_and(|(p, _)| !Path::new(&p).is_absolute() || Path::new(&p).is_file())
 }
 
 fn dir_files(dir: &Path) -> Vec<String> {

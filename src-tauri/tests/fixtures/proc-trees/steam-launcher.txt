@@ -1,0 +1,55 @@
+# A launcher that was added to Steam as a shortcut (its number is above 2147483647) and a game started from it: all
+# Windows processes are side by side, the launcher's helper programs carry the names of their threads.
+[5010] parent=1300 mem=300
+is=Steam
+comm=steam
+exe=/home/maren/.local/share/Steam/ubuntu12_32/steam
+[5021] parent=5010 mem=1
+is=-
+comm=reaper
+exe=/home/maren/.local/share/Steam/ubuntu12_32/reaper
+args=/home/maren/.local/share/Steam/ubuntu12_32/reaper | SteamLaunch | AppId=3000000001 | -- | /x/proton
+[5023] parent=5021 mem=3
+is=-
+comm=pv-adverb
+exe=/home/maren/.local/share/Steam/steamapps/common/SteamLinuxRuntime_4/pressure-vessel/bin/pv-adverb
+[5030] parent=5023 mem=10
+is=-
+comm=wineserver
+exe=/home/maren/.local/share/Steam/steamapps/common/Proton/files/bin/wineserver
+env=WINEPREFIX=/home/maren/.local/share/Steam/steamapps/compatdata/3000000001/pfx
+[5031] parent=5023 mem=5
+is=-
+comm=services.exe
+exe=/home/maren/.local/share/Steam/steamapps/common/Proton/files/bin/wine64-preloader
+args=C:\windows\system32\services.exe
+[5032] parent=5023 mem=400
+is=Battle.net
+comm=Battle.net.exe
+exe=/home/maren/.local/share/Steam/steamapps/common/Proton/files/bin/wine-preloader
+args=C:\Program Files (x86)\Battle.net\Battle.net.exe
+[5033] parent=5023 mem=200
+is=Battle.net
+comm=CrBrowserMain
+exe=/home/maren/.local/share/Steam/steamapps/common/Proton/files/bin/wine-preloader
+args=C:\Program Files (x86)\Battle.net\Battle.net.15000\Battle.net.exe | --type=renderer
+[5034] parent=5023 mem=60
+is=Battle.net
+comm=Agent.exe
+exe=/home/maren/.local/share/Steam/steamapps/common/Proton/files/bin/wine-preloader
+args=C:\ProgramData\Battle.net\Agent\Agent.9000\Agent.exe
+[5040] parent=5023 mem=5000
+is=Quest
+comm=Quest.exe
+exe=/home/maren/.local/share/Steam/steamapps/common/Proton/files/bin/wine64-preloader
+args=C:\Program Files (x86)\Example Quest\_retail_\Quest.exe
+[5041] parent=5023 mem=90
+is=Quest or VoiceHelper
+comm=CrGpuMain
+exe=/home/maren/.local/share/Steam/steamapps/common/Proton/files/bin/wine64-preloader
+args=C:\Program Files (x86)\Example Quest\_retail_\Utils\VoiceHelper.exe
+[5042] parent=5023 mem=9
+is=Quest or VoiceHelper
+comm=BlizzardError.e
+exe=/home/maren/.local/share/Steam/steamapps/common/Proton/files/bin/wine64-preloader
+args=C:\Program Files (x86)\Example Quest\_retail_\Utils\BlizzardError.exe

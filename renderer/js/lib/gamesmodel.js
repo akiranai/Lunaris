@@ -3,7 +3,6 @@
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 export const NO_SESSIONS = 'No game sessions yet. When a game runs fullscreen for five minutes or more, Lunaris keeps a short note of it here.';
-export const NOTE = 'Lunaris notes a game while it is fullscreen. It never shows or sounds anything while you play.';
 
 export function summaryText(list) {
   const n = Array.isArray(list) ? list.length : 0;
@@ -49,7 +48,13 @@ export function rowView(r) {
 // ---- The Games page (version 5) ----
 
 export const NO_GAMES = 'No game sessions recorded yet. When a game runs fullscreen for five minutes or more, Lunaris keeps a short note of it here, for a year.';
-export const GAMES_NOTE = 'Lunaris notes a game while it is fullscreen. It never shows or sounds anything while you play. Temperatures are the processor\'s and the graphics card\'s, as the sensors report them.';
+/** The line under the page's title: `canSee` is false on a desktop where Lunaris cannot see a fullscreen game. */
+export function gamesNote(canSee) {
+  if (canSee === false) {
+    return 'Lunaris cannot see fullscreen games on this desktop yet; it can on Hyprland. So no game sessions are noted here, and an alert can appear while you play. What still works: the alerts, the temperatures on History, and "Ready to play?" on the Overview.';
+  }
+  return 'Lunaris notes a game while it is fullscreen. Messages that can wait are held until you stop playing. What cannot wait is still told at once: a part that is too hot, a drive or memory that is nearly full, a failing drive, and an almost empty laptop battery. Temperatures are the processor\'s and the graphics card\'s, as the sensors report them.';
+}
 export const HOT_HELP = 'A game is flagged when its last three sessions each averaged hotter than usual for that game, and together at least 5 °C hotter than the middle of its earlier sessions (it needs six earlier sessions). Its own earlier sessions are the yardstick, so a heavier game is not flagged just for being heavy.';
 
 const DAY = 86400;
@@ -171,7 +176,13 @@ export const OVERLAY_MODES = [
   ['small', 'Small', 'frame rate'],
   ['full', 'Full', 'frame rate, frame-time graph, temperatures'],
 ];
-export const OVERLAY_INTRO = "Lunaris does not draw over games. It uses MangoHud, which is already installed. For each game you choose what MangoHud shows, and Lunaris writes one small settings file for that game, after showing you exactly what it will say. Your own MangoHud.conf is never touched. MangoHud uses this file instead of your MangoHud.conf for this game. Lunaris copied your current settings into it; later changes to MangoHud.conf won't reach this game until you press Refresh.";
+/** `installed`: whether MangoHud was found; undefined when that could not be looked up. */
+export function overlayIntro(installed) {
+  const has = installed ? 'which is installed on this PC' : 'a separate program';
+  const missing = installed === false ? ' Lunaris did not find it on this PC: until it is installed, the choices here have no effect.' : '';
+  return `Lunaris does not draw over games. It uses MangoHud, ${has}.${missing} ${OVERLAY_RULES}`;
+}
+const OVERLAY_RULES = "For each game you choose what MangoHud shows, and Lunaris writes one small settings file for that game, after showing you exactly what it will say. Your own MangoHud.conf is never touched. MangoHud uses this file instead of your MangoHud.conf for this game. Lunaris copied your current settings into it; later changes to MangoHud.conf won't reach this game until you press Refresh.";
 export const RECORD_LABEL = 'Record frame rate for the history';
 export const RECORD_HELP = 'MangoHud logs the frame rate while you play. Lunaris reads the log after the session has ended (never during it), keeps the average, the low figure (the slowest 1 % of samples, taken every 50 ms) and the 99th-percentile frame time, and deletes the log. Frame rate is measured for the first 4 hours of a session. This works with the overlay off too: nothing is then shown on screen.';
 export const REFRESH_LABEL = 'Refresh from my MangoHud settings';

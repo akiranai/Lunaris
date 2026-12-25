@@ -166,6 +166,37 @@ fn a_preview_never_holds_more_than_one_send() {
 }
 
 #[test]
+fn leaving_stops_the_question_under_way_and_waits_only_a_moment() {
+    use std::time::{Duration, Instant};
+    let store = AskStore::default();
+    let send = || {
+        let p = store.preview(q(small(1)), Vec::new(), maren(), "i", NOW);
+        (store.take(&p.token, 1, NOW).unwrap(), p.token)
+    };
+    assert!(!store.busy());
+    let since = Instant::now();
+    store.stop_all(Duration::from_secs(20));
+    assert!(since.elapsed() < Duration::from_secs(5), "nothing to stop, nothing to wait for");
+    let (sent, token) = send();
+    assert!(store.busy());
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !sent.cancel.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            store.finish(&token);
+        });
+        store.stop_all(Duration::from_secs(20));
+    });
+    assert!(!store.busy() && since.elapsed() < Duration::from_secs(15));
+    // One that does not end holds nobody up.
+    let (stuck, _) = send();
+    let since = Instant::now();
+    store.stop_all(Duration::from_millis(100));
+    assert!(stuck.cancel.load(Ordering::SeqCst) && since.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
 fn send_takes_only_the_version_on_screen() {
     let store = AskStore::default();
     let three = || q(small(3));
@@ -249,8 +280,8 @@ fn cancel_and_finish_work_only_on_a_send_that_was_taken() {
     // sent — a later Send with it is refused as stopped.
     let early = store.preview(q(small(1)), Vec::new(), maren(), "i", NOW);
     assert!(!store.cancel(&early.token), "nothing is running yet");
-    assert_eq!(store.take_alone(&early.token, 1, NOW).err().as_deref(), Some(super::STOPPED_BEFORE));
-    assert_eq!(store.take_alone(&early.token, 1, NOW).err().as_deref(), Some(super::GONE), "and it is gone");
+    assert_eq!(store.take_alone(&early.token, 1, None, NOW).err().as_deref(), Some(super::STOPPED_BEFORE));
+    assert_eq!(store.take_alone(&early.token, 1, None, NOW).err().as_deref(), Some(super::GONE), "and it is gone");
     let p = store.preview(q(small(1)), Vec::new(), maren(), "i", NOW);
     let sent = store.take(&p.token, 1, NOW).unwrap();
     assert!(!sent.cancel.load(Ordering::SeqCst));

@@ -12,16 +12,19 @@ use crate::logs::{failed_units, FailedUnit, GroupDetail, NamedFile};
 use crate::paths::tilde;
 use crate::runner::{Output, RunOpts, Runner, StreamHandle, DEFAULT_MAX_OUTPUT};
 use regex::Regex;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long one read-only command may take while facts are gathered.
 pub const FACT_LIMIT: Duration = Duration::from_secs(5);
 const FILE_CAP: u64 = 4096;
 const MOUNTINFO_CAP: u64 = 512 * 1024;
+/// How long the places of damaged files are looked at.
+const PLACES_FOR: Duration = Duration::from_secs(1);
 const MAX_PORTS: usize = 8;
 const MAX_DEVICES: usize = 4;
 const MAX_NEIGHBOURS: usize = 8;
@@ -372,6 +375,40 @@ fn is_hash_name(path: &str) -> bool {
     stem.len() >= 32 && stem.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// The number (inode) of the file at `path` below `top`, a mounted part of a drive; `None` when that cannot be told or it
+/// is not a file. Looks at each folder on the way: no link is followed and no other file system entered. Opens nothing.
+fn file_at(top: &Path, path: &str) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let device = fs::symlink_metadata(top).ok().filter(|m| m.is_dir())?.dev();
+    let mut at = top.to_path_buf();
+    let mut parts = Path::new(path).components().peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else { return None };
+        at.push(name);
+        let m = fs::symlink_metadata(&at).ok().filter(|m| m.dev() == device)?;
+        if parts.peek().is_none() {
+            return m.is_file().then(|| m.ino());
+        }
+        if !m.is_dir() {
+            return None;
+        }
+    }
+    None
+}
+
+/// The last mount that decides what is at `point` (at it, or at a folder above it): the mounts are listed in the order
+/// they were made, and a later one covers what was there.
+fn mount_seen_at<'a>(point: &str, mountinfo: &'a str) -> Option<&'a str> {
+    mountinfo.lines().rfind(|l| l.split_whitespace().nth(4).is_some_and(|p| Path::new(point).starts_with(unescape_mount(p))))
+}
+
+/// Whether a device name means the same drive from start-up to shutdown: drives in the computer, not on USB, whose names
+/// are given again when another one is plugged in.
+fn keeps_its_name(device: &str, block_root: &Path) -> bool {
+    let disks = crate::health::fscount::real_disks(block_root, device);
+    !disks.is_empty() && disks.iter().all(|d| ["nvme", "sd", "vd"].iter().any(|k| d.starts_with(k)) && fs::canonicalize(block_root.join(d)).is_ok_and(|p| !p.to_string_lossy().contains("/usb")))
+}
+
 /// The damaged files the groups' lines name, newest first, each once: a snapshot repeats a file under the same name
 /// and inode, and a file with several names (hard links) is still one file. A name in a part of the drive that is
 /// mounted now is written in full, the home folder as `~`.
@@ -390,6 +427,7 @@ pub fn damaged_files(groups: &[GroupDetail], mountinfo: &str, home: &Path, block
         }
         files[first].push(n);
     }
+    let until = Instant::now() + PLACES_FOR;
     files
         .iter()
         .filter_map(|f| {
@@ -406,7 +444,14 @@ pub fn damaged_files(groups: &[GroupDetail], mountinfo: &str, home: &Path, block
             let mut paths: Vec<&str> = f.iter().map(|n| n.path.as_str()).collect();
             paths.sort_unstable();
             paths.dedup();
-            Some(DamagedFile { name, other_names: paths.len() - 1, in_use: (!mounts.is_empty()).then_some(!elsewhere) })
+            // Whether another file is at this name now.
+            let other_there = |n: &NamedFile| {
+                let seen = |m: &(u64, String)| mount_seen_at(&m.1, mountinfo).is_some_and(|l| subvolume_mounts(&n.device, l, block_root).contains(m));
+                let place = mounts.iter().find(|m| m.0 == n.root && seen(m));
+                Instant::now() < until && place.and_then(|(_, point)| file_at(Path::new(point), &n.path)).is_some_and(|inode| inode != n.inode)
+            };
+            let replaced = !elsewhere && keeps_its_name(&f[0].device, block_root) && f.iter().filter(|n| mounts.iter().any(|m| m.0 == n.root)).all(|n| other_there(n));
+            Some(DamagedFile { name, other_names: paths.len() - 1, in_use: (!mounts.is_empty()).then_some(!elsewhere), replaced })
         })
         .collect()
 }
@@ -459,6 +504,26 @@ pub fn program_facts(groups: &[GroupDetail], crashes: &[Crash], failed: &[Failed
     }
     let crashed = programs.iter().filter(|p| crashes.iter().any(|c| c.program() == p.as_str())).cloned().collect();
     (programs, crashed, units)
+}
+
+/// How often the service that failed most often failed. One failure writes several lines, so each kind of line is
+/// counted for itself and the highest count holds. By the service's own name (a group's variants): `backup@1` and
+/// `backup@2` are one message and two services.
+fn service_failures(groups: &[GroupDetail]) -> Option<u64> {
+    let mut seen: HashMap<(&str, &str), u64> = HashMap::new();
+    for g in groups.iter().filter(|g| g.part_of.is_none()) {
+        let (kind, unit) = match g.norm.split_once(": ") {
+            Some((unit, what)) if what.starts_with("Failed with result") => ("result", unit),
+            Some((unit, what)) => (what.get(..12).unwrap_or(what), unit),
+            None => ("start", g.norm.as_str()),
+        };
+        let mut add = |name, n| *seen.entry((kind, name)).or_default() += n;
+        match g.variants.as_slice() {
+            [] => add(unit, g.count),
+            each => each.iter().for_each(|(name, n)| add(name, *n)),
+        }
+    }
+    seen.into_values().max()
 }
 
 /// Which graphics driver the lines name: `amdgpu`, `i915`, `nouveau` or `nvidia` (for `NVRM`).
@@ -586,6 +651,8 @@ impl FactSources {
                     }
                 }
                 facts.units = units;
+                facts.failures = service_failures(groups);
+                facts.held_back = groups.iter().any(|g| g.norm.ends_with("start-limit-hit'.") || g.norm.ends_with("Start request repeated too quickly."));
             }
         }
         if f.id == "gpu_reset" {

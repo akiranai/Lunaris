@@ -3,7 +3,7 @@
 // `bodyHtml` is historical: pass a DOM Node, or a plain string, which is
 // always inserted as text (never parsed as HTML). `setup(okButton)` runs once
 // before the dialog opens (for example to disable the button until a box is ticked).
-export function confirm({ title, bodyHtml, actionLabel, danger = false, setup = null }) {
+export function confirm({ title, bodyHtml, actionLabel, danger = false, setup = null, cancelLabel = null }) {
   return new Promise((resolve) => {
     const dlg = document.createElement('dialog');
     dlg.className = 'dialog confirm-dialog';
@@ -25,7 +25,7 @@ export function confirm({ title, bodyHtml, actionLabel, danger = false, setup = 
     const cancel = document.createElement('button');
     cancel.type = 'button';
     cancel.className = 'btn';
-    cancel.textContent = 'Cancel';
+    cancel.textContent = cancelLabel ?? 'Cancel';
     const ok = document.createElement('button');
     ok.type = 'button';
     ok.className = danger ? 'btn btn-danger' : 'btn';
@@ -35,11 +35,12 @@ export function confirm({ title, bodyHtml, actionLabel, danger = false, setup = 
     foot.append(cancel, ok);
     dlg.append(h, body, foot);
 
-    let answer = false;
+    // With a `cancelLabel` the first button is an answer of its own (false); Escape then answers null.
+    let answer = cancelLabel ? null : false;
     ok.addEventListener('click', () => { answer = true; dlg.close(); });
-    cancel.addEventListener('click', () => dlg.close());
+    cancel.addEventListener('click', () => { answer = false; dlg.close(); });
     dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
-    // Escape fires 'cancel' then closes; either way the answer stays false.
+    // Escape fires 'cancel' then closes; either way the answer stays as it was.
     dlg.addEventListener('close', () => { dlg.remove(); resolve(answer); });
 
     document.body.append(dlg);

@@ -3,6 +3,7 @@
 // or changes data. Opened with the right button, Shift+F10 or the Menu key; Esc, a click elsewhere,
 // scrolling or leaving the page closes it.
 import { menuItems, moveFocus, placeMenu, isMenuKey } from './lib/ctxmenu.js';
+import { goTo } from './lib/route.js';
 
 // Elements whose text is a value worth copying: readings, code, paths and commands.
 const VALUE = [
@@ -94,7 +95,7 @@ function run(id, d, act) {
   if (id === 'copy') copy(d.copyText);
   else if (id === 'paste') paste(act.field);
   else if (id === 'folder') act.folderBtn.click();
-  else if (id === 'page') { if (location.hash !== `#${d.page}`) location.hash = `#${d.page}`; }
+  else if (id === 'page') goTo(`#${d.page}`);
   else if (id === 'reload') act.ov.dispatchEvent(new Event('lunaris-reload'));
   else if (id === 'mini-moon' || id === 'mini-dials') document.dispatchEvent(new CustomEvent('lunaris-mini-view', { detail: id.slice(5) }));
 }

@@ -8,6 +8,7 @@ import { everyWhileShown, visibility } from '../lib/visibility.js';
 import { pageArg } from '../lib/pagearg.js';
 import { startRemove } from './apps-remove.js';
 import { mountNews } from './apps-news.js';
+import { mountExtras } from './apps-extras.js';
 import { rememberApps } from '../lib/appnames.js';
 import { copyField } from '../lib/copyfield.js';
 import { NEVER_INSTALLS, checkTitle, checkedText, commandNote, errorLine, kindText, lastUpdateText, sharedText, summaryLine, versionText } from '../lib/updatesmodel.js';
@@ -47,7 +48,7 @@ function lock() {
 const nowS = () => Math.floor(Date.now() / 1000);
 
 export function unmount() {
-  if (S) { S.alive = false; S.off?.(); S.upTimer?.stop(); S.news?.stop(); }
+  if (S) { S.alive = false; S.unpin?.(); S.off?.(); S.upTimer?.stop(); S.news?.stop(); }
   S = null;
 }
 
@@ -84,8 +85,8 @@ function updatesBox(me) {
 }
 
 function drawUpdates(me) {
-  if (!me.upWrap) return;
-  me.upWrap.replaceChildren(updatesBox(me));
+  if (!me.upBox) return;
+  me.upBox.replaceChildren(updatesBox(me));
 }
 
 async function loadUpdates(me) {
@@ -116,6 +117,22 @@ async function checkNow(me) {
   drawUpdates(me);
 }
 
+/**
+ * Jumps to `target` at once and keeps it there while the boxes around it fill (the news above it comes later),
+ * until the reader scrolls, clicks or presses a key. So nothing waits for a slow answer, and nothing moves.
+ */
+function holdAt(target, grows) {
+  const on = ['wheel', 'pointerdown', 'keydown', 'touchstart'];
+  const sizes = new ResizeObserver(() => target.scrollIntoView({ block: 'start' }));
+  const stop = () => {
+    sizes.disconnect();
+    for (const e of on) removeEventListener(e, stop, true);
+  };
+  for (const e of on) addEventListener(e, stop, true);
+  for (const n of grows) sizes.observe(n);
+  return stop;
+}
+
 /** Quick jump's "Check for updates": the Updates view's own check, on the open page. */
 export function checkForUpdates() {
   if (S) checkNow(S);
@@ -135,14 +152,24 @@ export async function mount(el) {
   const list = h('section', 'ap-list panel');
   const upWrap = h('div', 'ap-up-wrap');
   const newsWrap = h('div', 'ap-news-wrap');
-  root.append(head, newsWrap, upWrap, notes, controls, list);
+  // Under the waiting updates: restart, settings files and firmware, each drawn again only when it changed.
+  const upBox = h('div');
+  const extras = h('div', 'ap-x-wrap');
+  upWrap.append(upBox);
+  // The news above the updates, or side by side in a wide window.
+  const top = h('div', 'ap-top');
+  top.append(newsWrap, upWrap);
+  root.append(head, top, extras, notes, controls, list);
   el.append(root);
-  const me = (S = { alive: true, root, sub, notes, controls, list, inv: null, busy: false, input: null, upWrap, updates: null, checking: false, checkError: '' });
+  const me = (S = { alive: true, root, sub, notes, controls, list, inv: null, busy: false, input: null, upWrap, upBox, updates: null, checking: false, checkError: '' });
   // The update list is cached in the backend (no command runs to show it); it is read again while the page shows.
   loadUpdates(me);
+  // The cards about updates open the page with `updates`.
+  if (pageArg().has('updates')) me.unpin = holdAt(upWrap, [newsWrap, upWrap, list]);
   // Read before you update: the news card above the waiting list (it asks the backend once, now).
   me.news = mountNews(newsWrap);
-  me.upTimer = everyWhileShown(() => loadUpdates(me), 60_000);
+  me.extras = mountExtras(extras);
+  me.upTimer = everyWhileShown(() => { loadUpdates(me); me.extras.refresh(); }, 60_000);
   // The Advice card "apps not used in 3 months" opens this page already filtered.
   if (pageArg().has('unused')) applyUnusedArg(view);
   // The search (Ctrl+K) opens this page at one app.

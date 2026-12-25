@@ -59,6 +59,16 @@ pub fn known_mounts(mounts: &[Mount]) -> Vec<PathBuf> {
     out
 }
 
+/// Kinds that keep no owner for a file: all files get the one that the drive was mounted with.
+const NO_OWNERS: [&str; 7] = ["vfat", "msdos", "exfat", "ntfs", "ntfs3", "fuseblk", "hfs"];
+
+/// The mount points of drives that keep no owners. `text` is `/proc/mounts`; the last line for a place is on top.
+pub fn without_owners(text: &str) -> Vec<PathBuf> {
+    let mounts = parse_mounts(text);
+    let on_top = |i: usize, m: &Mount| !mounts[i + 1..].iter().any(|later| later.point == m.point);
+    mounts.iter().enumerate().filter(|(i, m)| NO_OWNERS.contains(&m.fstype.as_str()) && on_top(*i, m)).map(|(_, m)| m.point.clone()).collect()
+}
+
 /// Where a drive's trash may be: the mounts to look at, and the ones not to touch. `text` is `/proc/mounts`.
 /// Every kind counts that is not known to be made up by the system, so a kind Lunaris has never heard of is looked at.
 pub fn trash_tops(text: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
@@ -178,5 +188,11 @@ systemd-1 /mnt/woken autofs rw 0 0
         let p = prune_list(Path::new("/mnt/big drive"), &parse_mounts(TEXT));
         assert_eq!(p, vec![PathBuf::from("/mnt/big drive/scratch")]);
         assert!(prune_list(Path::new("/nowhere"), &parse_mounts(TEXT)).is_empty());
+    }
+
+    #[test]
+    fn drives_that_keep_no_owners_are_known_by_their_kind() {
+        let text = "/dev/a / btrfs rw 0 0\n/dev/b /run/media/maren/STICK exfat rw,uid=1000,gid=1000,fmask=0022,dmask=0022 0 0\n/dev/c /mnt/my\\040win fuseblk rw,user_id=0,group_id=0,default_permissions,allow_other 0 0\n/dev/d /mnt/x vfat rw 0 0\n/dev/e /mnt/x ext4 rw 0 0\n";
+        assert_eq!(without_owners(text), ["/run/media/maren/STICK", "/mnt/my win"].map(PathBuf::from));
     }
 }

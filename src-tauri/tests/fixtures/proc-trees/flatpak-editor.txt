@@ -1,0 +1,48 @@
+# An editor from Flatpak with a shell in it: what was typed there is no part of the editor, though Flatpak gives all of
+# it one group.
+[8200] parent=1300 mem=2
+is=Code
+comm=bwrap
+exe=/usr/bin/bwrap
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-com.example.Code-8200.scope
+[8201] parent=8200 mem=2
+is=Code
+comm=bwrap
+exe=/usr/bin/bwrap
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-com.example.Code-8200.scope
+[8202] parent=8201 mem=500
+is=Code
+comm=code
+exe=/app/extra/vscode/code
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-com.example.Code-8200.scope
+[8203] parent=8202 mem=300
+is=Code
+comm=code
+exe=/app/extra/vscode/code
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-com.example.Code-8200.scope
+[8204] parent=8202 mem=30
+is=Code
+comm=rg
+exe=/app/extra/vscode/bin/rg
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-com.example.Code-8200.scope
+[8210] parent=8202 mem=4
+is=-
+comm=bash
+exe=/usr/bin/bash
+args=/usr/bin/bash | -l
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-com.example.Code-8200.scope
+[8211] parent=8210 mem=20
+is=Vim
+comm=vim
+exe=/usr/bin/vim
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-com.example.Code-8200.scope
+[8212] parent=8210 mem=60
+is=Cargo or Code
+comm=cargo
+exe=/usr/lib/sdk/rust-stable/bin/cargo
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-com.example.Code-8200.scope
+[8213] parent=8212 mem=600
+is=Cargo or Rustc or Code
+comm=rustc
+exe=/usr/lib/sdk/rust-stable/bin/rustc
+group=/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-com.example.Code-8200.scope

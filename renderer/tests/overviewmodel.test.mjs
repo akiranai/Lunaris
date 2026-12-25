@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   yMax, yTicks, tempTone, tempChip, memChip, driveChip, healthFor, sortHottest, diskTag, pushRing, sparkPath,
-  headline, lockedText, spanWindow, spanPeak, xLabels, fanBar, FAN_GOLD_RPM, splitUnit, gbPair, pillText, SPANS,
+  headline, lockedText, noFansText, spanWindow, spanPeak, xLabels, fanBar, FAN_GOLD_RPM, splitUnit, gbPair, pillText, SPANS,
   runPaths, liveRuns, spanRuns, liveWindow, driveTempRows, volumeTemp,
 } from '../js/lib/overviewmodel.js';
 
@@ -33,13 +33,13 @@ test('temperature tone: under 55 cool, 55 to 69 warm, 70 and above hot', () => {
   assert.equal(tempTone(null), null);
 });
 
-test('processor and graphics chip: Cool under 55, Warm 55 to 79, Hot from 80; colour follows the bar tone, Hot is the alarm colour', () => {
+test('processor and graphics chip: Cool under 55, then Warm, Hot in the alarm colour while its alert holds', () => {
   assert.deepEqual(tempChip(41), { text: 'Cool', tone: 'cool' });
   assert.deepEqual(tempChip(60), { text: 'Warm', tone: 'warm' });
-  assert.deepEqual(tempChip(73), { text: 'Warm', tone: 'warm' }, 'Warm stays gold up to 79');
-  assert.deepEqual(tempChip(79.9), { text: 'Warm', tone: 'warm' });
-  assert.deepEqual(tempChip(80), { text: 'Hot', tone: 'alarm' });
-  assert.equal(tempChip(null), null);
+  assert.deepEqual(tempChip(88, false), { text: 'Warm', tone: 'warm' });
+  assert.deepEqual(tempChip(88, true), { text: 'Hot', tone: 'alarm' });
+  assert.deepEqual(tempChip(52, true), { text: 'Hot', tone: 'alarm' });
+  assert.equal(tempChip(null, true), null);
 });
 
 test('memory chip follows the kernel\'s pressure, not the size of swap', () => {
@@ -119,11 +119,11 @@ test('sparkline path spans the width, newest at the right, scaled to the highest
 });
 
 test('headline: a real sentence from real state', () => {
-  const s = { cpu: { model: 'AMD Ryzen 7 7800X3D 8-Core Processor' }, gpus: [{ name: 'NVIDIA GeForce RTX 4080', kind: 'discrete' }] };
+  const s = { cpu: { model: 'AMD Ryzen 7 9700X 8-Core Processor' }, gpus: [{ name: 'NVIDIA GeForce RTX 4080', kind: 'discrete' }] };
   assert.equal(headline(null, []), 'Reading your computer…');
-  assert.equal(headline(s, []), 'Everything is running smoothly · Ryzen 7 7800X3D · RTX 4080');
+  assert.equal(headline(s, []), 'Everything is running smoothly · Ryzen 7 9700X · RTX 4080');
   // Ordinary suggestions do not change the sentence (the pill counts them).
-  assert.equal(headline(s, [{ id: 'cache_big', text: 'Clear the cache' }]), 'Everything is running smoothly · Ryzen 7 7800X3D · RTX 4080');
+  assert.equal(headline(s, [{ id: 'cache_big', text: 'Clear the cache' }]), 'Everything is running smoothly · Ryzen 7 9700X · RTX 4080');
   assert.equal(headline(s, [{ id: 'look_drive', text: 'A drive is almost full' }]), 'A drive is almost full');
   assert.equal(headline(s, [{ id: 'cache', text: 'x' }, { id: 'look_alert', text: 'Processor is running hot (97 °C)', alarm: true }]), 'Processor is running hot (97 °C)');
   assert.equal(headline({ cpu: { model: 'Some CPU' }, gpus: [] }, []), 'Everything is running smoothly · Some CPU');
@@ -135,11 +135,32 @@ test('pill text', () => {
 });
 
 test('locked text names only what is locked', () => {
+  const can = (...ids) => ids.map((id) => ({ id, can_unlock: true, reason: 'r' }));
   assert.equal(lockedText([]), '');
-  assert.equal(lockedText(['cpu_watts']), 'Processor power is locked');
-  assert.equal(lockedText(['fans', 'board_volts']), 'Fan speeds and motherboard voltages are locked');
-  assert.equal(lockedText(['cpu_watts', 'fans', 'board_volts']), 'Processor power, fan speeds and motherboard voltages are locked');
-  assert.equal(lockedText(['cpu_watts', 'mystery']), 'Processor power is locked');
+  assert.equal(lockedText(can('cpu_watts')), 'Processor power is locked');
+  assert.equal(lockedText(can('fans')), 'Fan speeds are locked');
+  assert.equal(lockedText(can('fans'), true), 'The other fan speeds are locked');
+  assert.equal(lockedText(can('fans', 'board_volts')), 'Fan speeds and motherboard voltages are locked');
+  assert.equal(lockedText(can('cpu_watts', 'fans', 'board_volts')), 'Processor power, fan speeds and motherboard voltages are locked');
+  assert.equal(lockedText(can('cpu_watts', 'mystery')), 'Processor power is locked');
+});
+
+test('what cannot be unlocked gets no button, and missing fan speeds one quiet line', () => {
+  const none = [{ id: 'fans', can_unlock: false, reason: 'This computer does not report fan speeds.' }, { id: 'board_volts', can_unlock: false, reason: 'x' }];
+  assert.equal(lockedText(none), '');
+  assert.equal(noFansText(none), 'This computer does not report fan speeds.');
+  assert.equal(noFansText([{ id: 'fans', can_unlock: true, reason: 'r' }]), '');
+  assert.equal(noFansText([{ id: 'board_volts', can_unlock: false, reason: 'x' }]), '', 'nothing is said about voltages');
+});
+
+test('locked text: the verb follows the word itself when only one thing is locked, and every list of two or more takes "are"', () => {
+  const can = (...ids) => ids.map((id) => ({ id, can_unlock: true, reason: 'r' }));
+  assert.equal(lockedText(can('fans')), 'Fan speeds are locked');
+  assert.equal(lockedText(can('board_volts')), 'Motherboard voltages are locked');
+  assert.equal(lockedText(can('board_volts', 'mystery')), 'Motherboard voltages are locked');
+  assert.equal(lockedText(can('mystery')), '');
+  assert.equal(lockedText(can('cpu_watts', 'fans')), 'Processor power and fan speeds are locked');
+  assert.equal(lockedText(can('cpu_watts', 'board_volts')), 'Processor power and motherboard voltages are locked');
 });
 
 const pt = (t, cpu, gpu) => ({ t, v: [cpu == null ? null : [cpu, cpu + 10], null, gpu == null ? null : [gpu, gpu + 5]] });

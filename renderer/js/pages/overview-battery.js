@@ -1,4 +1,4 @@
-// "Device batteries": opened by clicking the battery tile on the Overview, or from the History page. Every device
+// "Device batteries" ("Batteries" on a laptop): opened by clicking the battery tile on the Overview, or from the History page. Every device
 // with its level to choose from; for the chosen one the charge line of the last 30 days, how many days a charge
 // lasts, and when it should reach 10% - in words that say "about", and say nothing when the log is thin. Under it
 // the devices that are connected but do not tell their level.
@@ -6,7 +6,7 @@
 // another device is chosen, and once a minute while it is open and the window shows.
 import { call } from '../api.js';
 import { everyWhileShown } from '../lib/visibility.js';
-import { NO_DEVICES, HOW, batteryName, chargeLines, chartModel, deviceLine, isLow, levelText, noChartText, perChargeText, pickDevice, projectionText, shortDate, sortBatteries } from '../lib/batterymodel.js';
+import { NO_DEVICES, HOW, OWN_HOW, batteriesTitle, chargeLines, chartModel, deviceLine, isLow, levelText, limitText, noChartText, perChargeText, pickDevice, projectionText, shortDate, sortBatteries, wearText } from '../lib/batterymodel.js';
 import { drawUnlisted, unlistedBox } from '../lib/batteryrows.js';
 
 const NS = 'http://www.w3.org/2000/svg';
@@ -76,7 +76,7 @@ export function openBatteryDialog(key = null) {
     }
     st.rows.forEach((r, i) => {
       const { b, name, level } = st.picks[i];
-      setText(name, batteryName(r));
+      setText(name, r.label);
       setText(level, r.present ? levelText(r) : 'not seen lately');
       level.classList.toggle('is-low', r.present && isLow(r));
       b.classList.toggle('on', r.key === st.key);
@@ -111,6 +111,7 @@ export function openBatteryDialog(key = null) {
     const hist = st.hist;
     const row = st.rows.find((r) => r.key === st.key);
     drawChooser();
+    setText(title, batteriesTitle(st.rows));
     how.hidden = !hist;
     box.hidden = !hist;
     if (!hist) {
@@ -126,8 +127,11 @@ export function openBatteryDialog(key = null) {
     const now = Math.floor(Date.now() / 1000);
     setText(line, deviceLine(row ?? hist.row));
     drawChart(hist);
-    setText(per, perChargeText(hist));
-    setText(proj, projectionText(hist, now));
+    // The laptop's own is measured (its line above has the time left); a wireless device's days are a guess.
+    const own = hist.row.kind === 'computer';
+    setText(per, own ? wearText(row?.own) : perChargeText(hist));
+    setText(proj, own ? limitText(row?.own) : projectionText(hist, now));
+    setText(how, own ? OWN_HOW : HOW);
     const c = chargeLines(hist);
     setText(chargesHead, c.head);
     chargesList.replaceChildren(...c.lines.map((t) => h('li', null, t)));

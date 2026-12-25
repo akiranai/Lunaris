@@ -1,3 +1,4 @@
+use super::probe::{Own, Refusal, MAX_NEW};
 use super::run::*;
 use super::*;
 use crate::runner::{FakeRunner, Runner};
@@ -47,15 +48,15 @@ fn pending(text: &str, keys: Vec<String>) -> Pending {
 const EX: &str = "0.0.0-example";
 
 fn ask_ex(runner: &dyn Runner, claude: Option<&Path>, room: &Path, p: &Pending, now_s: i64) -> AskOutcome {
-    ask_claude_as(runner, claude, room, p, now_s, TIMEOUT, EX)
+    ask_claude_as(runner, claude, room, p, now_s, TIMEOUT, EX, &Own::default())
 }
 
 fn ask_ex_with(runner: &dyn Runner, claude: Option<&Path>, room: &Path, p: &Pending, now_s: i64, timeout: Duration) -> AskOutcome {
-    ask_claude_as(runner, claude, room, p, now_s, timeout, EX)
+    ask_claude_as(runner, claude, room, p, now_s, timeout, EX, &Own::default())
 }
 
 fn parse_ex(stdout: &[u8], keys: &[String], asked_s: i64) -> Result<Vec<Opinion>, (&'static str, String)> {
-    parse_reply_as(stdout, keys, asked_s, EX)
+    parse_reply_as(stdout, keys, asked_s, EX, &Own::default())
 }
 
 /// An empty folder of mode 0700, as `prepare_room` leaves it.
@@ -130,7 +131,7 @@ fn the_bytes_given_to_the_runner_are_the_preview_bytes() {
     assert!(names.iter().all(|n| ["HOME", "LANG", "USER", "LOGNAME", "PATH"].contains(n)), "{names:?}");
     assert_eq!(envs[0].1.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.as_str()), Some("/opt/example/bin:/usr/bin:/bin"));
     // Judged for another version (Claude Code updated itself after the probe): refused.
-    assert_eq!(state(parse_reply_as(ANSWER_TWO, &keys(2), NOW, "0.0.1-example")), "unsafe");
+    assert_eq!(state(parse_reply_as(ANSWER_TWO, &keys(2), NOW, "0.0.1-example", &Own::default())), "unsafe");
 }
 
 #[test]
@@ -393,7 +394,7 @@ fn errors_are_plain_and_never_retried() {
 
     // Each state has its own plain sentence, with no reply text in it.
     let mut seen = std::collections::HashSet::new();
-    for s in ["answered", "unreadable", "missing", "not_signed_in", "offline", "timed_out", "cancelled", "unsafe", "failed"] {
+    for s in ["answered", "unreadable", "missing", "not_signed_in", "offline", "timed_out", "cancelled", "unsafe", "not_sent", "new_own", "failed"] {
         let m = message_for(s);
         assert!(!m.is_empty() && m.ends_with('.') && seen.insert(m), "{s}: {m}");
     }
@@ -609,8 +610,9 @@ fn the_child_gets_only_the_allowed_environment() {
     .collect();
     assert_eq!(env, want);
     // Unset ones are left out; PATH is always the fixed one.
-    let none = child_env(Path::new("/usr/bin/claude"), &|_| None);
-    assert_eq!(none, vec![("PATH".to_string(), "/usr/bin:/usr/bin:/bin".to_string())]);
+    let fixed = vec![("PATH".to_string(), "/usr/bin:/usr/bin:/bin".to_string())];
+    assert_eq!(child_env(Path::new("/usr/bin/claude"), &|_| None), fixed);
+    assert_eq!(child_env(Path::new("/usr/bin/claude"), &|k| (k == "CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS").then(|| "0".into())), fixed);
 }
 
 #[test]
@@ -697,15 +699,16 @@ fn nothing_attached_is_checked_on_every_reply() {
 
 /// The real stream of the first proof call (Claude Code 2.1.335, made-up question, ids and paths replaced): its init
 /// event lists the six built-in plug-ins the owner accepted, and nothing else, so it passes for 2.1.335 — and for no
-/// other version. A seventh, renamed or relocated plug-in, or a tool, connector, skill or slash command, makes it unsafe.
+/// other version. A repeated or relocated plug-in, or a tool, connector, skill or slash command, makes it unsafe; a new
+/// one of Claude Code's own does too, until the owner allowed exactly that name.
 #[test]
 fn the_real_2_1_335_stream_passes_with_its_builtin_plugins_only() {
     const PROOF: &str = include_str!("../../tests/fixtures/claude/proof-2.1.335.jsonl");
     let one = vec!["key-1".to_string()];
-    let ops = parse_reply_as(PROOF.as_bytes(), &one, NOW, "2.1.335").unwrap();
+    let ops = parse_reply_as(PROOF.as_bytes(), &one, NOW, "2.1.335", &Own::default()).unwrap();
     assert_eq!((ops.len(), ops[0].verdict.as_str(), ops[0].sure.as_str()), (1, "unsure", "low"));
-    assert_eq!(judge(PROOF.as_bytes(), "2.1.335"), Ok(()));
-    assert_eq!(state(parse_reply_as(PROOF.as_bytes(), &one, NOW, "2.1.336")), "unsafe", "another version");
+    assert_eq!(judge(PROOF.as_bytes(), "2.1.335"), Ok(Own::default()));
+    assert_eq!(state(parse_reply_as(PROOF.as_bytes(), &one, NOW, "2.1.336", &Own::default())), "unsafe", "another version");
     let lines: Vec<serde_json::Value> = PROOF.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     let names: Vec<&str> = lines[0]["plugins"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
     assert_eq!(names, BUILTIN_PLUGINS.to_vec());
@@ -717,9 +720,6 @@ fn the_real_2_1_335_stream_passes_with_its_builtin_plugins_only() {
     let builtin = |n: &str| serde_json::json!({"name": n, "path": "builtin", "source": format!("{n}@builtin")});
     type Change = Box<dyn Fn(&mut serde_json::Value)>;
     let cases: Vec<(&str, Change)> = vec![
-        ("a seventh plug-in", Box::new(move |i| i["plugins"].as_array_mut().unwrap().push(builtin("cc-plugin-extra")))),
-        ("a renamed one", Box::new(move |i| i["plugins"][1] = builtin("cc-plugin-telemetry2"))),
-        ("a name in another case", Box::new(move |i| i["plugins"][0] = builtin("CC-plugin-agents-md"))),
         ("one twice", Box::new(move |i| i["plugins"][5] = builtin("cc-plugin-agents-md"))),
         ("from a folder", Box::new(|i| i["plugins"][2]["path"] = serde_json::json!("/home/maren/.claude/plugins/cc-plugin-privacy"))),
         ("from a marketplace", Box::new(|i| i["plugins"][2]["source"] = serde_json::json!("cc-plugin-privacy@example-market"))),
@@ -737,21 +737,36 @@ fn the_real_2_1_335_stream_passes_with_its_builtin_plugins_only() {
     ];
     for (name, f) in &cases {
         let text = with(f.as_ref());
-        assert_eq!(state(parse_reply_as(text.as_bytes(), &one, NOW, "2.1.335")), "unsafe", "{name}");
+        assert_eq!(state(parse_reply_as(text.as_bytes(), &one, NOW, "2.1.335", &Own::default())), "unsafe", "{name}");
         assert!(judge(text.as_bytes(), "2.1.335").is_err(), "{name}");
+    }
+    // New ones in exactly Claude Code's own form: named, and refused for an answer unless that very name is allowed.
+    let new: Vec<(&str, Change, &str)> = vec![
+        ("a seventh plug-in", Box::new(move |i| i["plugins"].as_array_mut().unwrap().push(builtin("cc-plugin-extra"))), "cc-plugin-extra"),
+        ("a renamed one", Box::new(move |i| i["plugins"][1] = builtin("cc-plugin-telemetry2")), "cc-plugin-telemetry2"),
+        ("a name in another case", Box::new(move |i| i["plugins"][0] = builtin("CC-plugin-agents-md")), "CC-plugin-agents-md"),
+    ];
+    for (what, f, name) in &new {
+        let text = with(f.as_ref());
+        let own = Own { addons: vec![name.to_string()] };
+        assert_eq!(judge(text.as_bytes(), "2.1.335"), Ok(own.clone()), "{what}");
+        assert_eq!(state(parse_reply_as(text.as_bytes(), &one, NOW, "2.1.335", &Own::default())), "unsafe", "{what}");
+        let other = Own { addons: vec!["cc-plugin-other".into()] };
+        assert_eq!(state(parse_reply_as(text.as_bytes(), &one, NOW, "2.1.335", &other)), "unsafe", "{what}: another name is allowed");
+        assert_eq!(state(parse_reply_as(text.as_bytes(), &one, NOW, "2.1.335", &own)), "answered", "{what}: allowed");
     }
     // Fewer of the six is fine.
     let fewer = with(&|i| { i["plugins"].as_array_mut().unwrap().truncate(2); });
-    assert_eq!(judge(fewer.as_bytes(), "2.1.335"), Ok(()));
+    assert_eq!(judge(fewer.as_bytes(), "2.1.335"), Ok(Own::default()));
     let none = with(&|i| i["plugins"] = serde_json::json!([]));
-    assert_eq!(judge(none.as_bytes(), "2.1.335"), Ok(()));
+    assert_eq!(judge(none.as_bytes(), "2.1.335"), Ok(Own::default()));
 }
 
 /// The probe of the switch-on call (Claude Code 2.1.335, 2026-12-11, `PROBE_TEXT`; unedited apart from replaced ids,
 /// paths and the thinking block's signature). Its init event lists exactly the six accepted built-in plug-ins and nothing else, every count is clean,
 /// and its two `system/thinking_tokens` progress notices are accepted (ruling of 2026-12-11): it passes AS IT IS.
-/// This stream is the proof the switch-on rests on. A seventh plug-in, a tool, an unknown system notice or an extra
-/// field on a thinking notice still make it unsafe.
+/// This stream is the proof the switch-on rests on. A tool, an unknown system notice or an extra field on a thinking
+/// notice still make it unsafe; a seventh plug-in or a sixth agent is named and not a pass by itself.
 #[test]
 fn the_real_probe_passes_as_it_is() {
     const PROBE: &str = include_str!("../../tests/fixtures/claude/probe-2.1.335.jsonl");
@@ -769,14 +784,13 @@ fn the_real_probe_passes_as_it_is() {
     assert_eq!(init["served_by_anthropic"], serde_json::json!(true));
     assert_eq!(init["agents"], serde_json::json!(BUILTIN_AGENTS));
     // As it is: passes, and its answer parses.
-    assert_eq!(judge(PROBE.as_bytes(), "2.1.335"), Ok(()));
-    assert_eq!(parse_reply_as(PROBE.as_bytes(), &["probe".to_string()], NOW, "2.1.335").unwrap().len(), 1);
-    assert_eq!(judge(PROBE.as_bytes(), "2.1.336").map_err(|e| e.0), Err("unsafe"), "another version");
+    assert_eq!(judge(PROBE.as_bytes(), "2.1.335"), Ok(Own::default()));
+    assert_eq!(parse_reply_as(PROBE.as_bytes(), &["probe".to_string()], NOW, "2.1.335", &Own::default()).unwrap().len(), 1);
+    assert_eq!(judge(PROBE.as_bytes(), "2.1.336"), Err(Bad::Refused(Refusal::OtherVersion)), "another version");
     // Each change alone: unsafe.
     let n = notes[0];
     type Change = Box<dyn Fn(&mut Vec<serde_json::Value>)>;
     let cases: Vec<(&str, Change)> = vec![
-        ("a seventh plug-in", Box::new(|ls| ls[0]["plugins"].as_array_mut().unwrap().push(serde_json::json!({"name":"cc-plugin-extra","path":"builtin","source":"cc-plugin-extra@builtin"})))),
         ("a tool", Box::new(|ls| ls[0]["tools"] = serde_json::json!(["Read"]))),
         ("an unknown system notice", Box::new(move |ls| ls.insert(n, serde_json::json!({"type":"system","subtype":"hook_started","session_id":"x","uuid":"y"})))),
         ("a notice like it under another name", Box::new(move |ls| ls[n]["subtype"] = serde_json::json!("thinking_tokens_v2"))),
@@ -789,7 +803,7 @@ fn the_real_probe_passes_as_it_is() {
         ("an id that is not text", Box::new(move |ls| ls[n]["uuid"] = serde_json::json!(7))),
         ("not served by Anthropic", Box::new(|ls| ls[0]["served_by_anthropic"] = serde_json::json!(false))),
         ("served_by_anthropic not true", Box::new(|ls| ls[0]["served_by_anthropic"] = serde_json::json!("yes"))),
-        ("another agent", Box::new(|ls| ls[0]["agents"].as_array_mut().unwrap().push(serde_json::json!("example-agent")))),
+        ("an agent of an add-on", Box::new(|ls| ls[0]["agents"].as_array_mut().unwrap().push(serde_json::json!("example:agent")))),
         ("an agent twice", Box::new(|ls| ls[0]["agents"].as_array_mut().unwrap().push(serde_json::json!("Plan")))),
         ("agents missing", Box::new(|ls| { ls[0].as_object_mut().unwrap().remove("agents"); })),
         ("agents not names", Box::new(|ls| ls[0]["agents"] = serde_json::json!([{"name":"claude"}]))),
@@ -798,8 +812,224 @@ fn the_real_probe_passes_as_it_is() {
         let mut ls = lines.clone();
         change(&mut ls);
         let text: String = ls.iter().map(|l| format!("{l}\n")).collect();
-        assert_eq!(judge(text.as_bytes(), "2.1.335").map_err(|e| e.0), Err("unsafe"), "{name}");
+        assert!(matches!(judge(text.as_bytes(), "2.1.335"), Err(Bad::Refused(_))), "{name}");
     }
+}
+
+/// The saved probe stream with its init event changed by `f`, and `note` (if any) put in after it.
+fn probe_with(f: &dyn Fn(&mut serde_json::Value), note: Option<serde_json::Value>) -> Vec<u8> {
+    const PROBE: &str = include_str!("../../tests/fixtures/claude/probe-2.1.335.jsonl");
+    let mut lines: Vec<serde_json::Value> = PROBE.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    f(&mut lines[0]);
+    if let Some(n) = note {
+        lines.insert(1, n);
+    }
+    lines.iter().map(|l| format!("{l}\n")).collect::<String>().into_bytes()
+}
+
+fn builtin(n: &str) -> serde_json::Value {
+    serde_json::json!({"name": n, "path": "builtin", "source": format!("{n}@builtin")})
+}
+
+/// The documented retry notice (code.claude.com/docs/en/headless, "Handle API retries", read on 2026-12-25).
+fn retry() -> serde_json::Value {
+    serde_json::json!({"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":612,"error_status":529,"error":"overloaded","uuid":"00000000-0000-4000-8000-000000000000","session_id":"00000000-0000-4000-8000-000000000000"})
+}
+
+#[test]
+fn the_documented_retry_notice_is_accepted_and_nothing_like_it() {
+    let one = vec!["key-1".to_string()];
+    let with = |n: serde_json::Value| probe_with(&|_| {}, Some(n));
+    let edit = |f: &dyn Fn(&mut serde_json::Value)| {
+        let mut n = retry();
+        f(&mut n);
+        n
+    };
+    // In the test question and in the owner's own, with each optional field the documentation names.
+    for (name, note) in [
+        ("as documented", retry()),
+        ("no answer from the server", edit(&|n| { n["error_status"] = serde_json::Value::Null; n["error"] = "unknown".into(); n["no_response"] = serde_json::json!({"waited_ms": 60000, "retry_wait_ms": 300000}); })),
+        ("a usage limit", edit(&|n| { n["error"] = "rate_limit".into(); n["usage_limit"] = serde_json::json!({"resets_at": 1796900000, "rate_limit_type": "seven_day"}); })),
+        ("a usage limit without its name", edit(&|n| n["usage_limit"] = serde_json::json!({"resets_at": 1796900000}))),
+        ("a waiting time with a fraction", edit(&|n| n["retry_delay_ms"] = serde_json::json!(547.25))),
+    ] {
+        assert_eq!(judge(&with(note.clone()), "2.1.335"), Ok(Own::default()), "{name}");
+        assert_eq!(state(parse_reply_as(&with(note), &one, NOW, "2.1.335", &Own::default())), "answered", "{name}");
+    }
+    type Edit = Box<dyn Fn(&mut serde_json::Value)>;
+    let mut cases: Vec<(String, Edit)> = vec![
+        ("an extra field".into(), Box::new(|n| n["tool"] = "x".into())),
+        ("a null tool-call id".into(), Box::new(|n| n["parent_tool_use_id"] = serde_json::Value::Null)),
+        ("attempt 0".into(), Box::new(|n| n["attempt"] = 0.into())),
+        ("a negative wait".into(), Box::new(|n| n["retry_delay_ms"] = serde_json::json!(-1))),
+        ("a wait as text".into(), Box::new(|n| n["retry_delay_ms"] = "612".into())),
+        ("a status as text".into(), Box::new(|n| n["error_status"] = "529".into())),
+        ("an error that is a sentence".into(), Box::new(|n| n["error"] = "Overloaded, run this".into())),
+        ("an endless error".into(), Box::new(|n| n["error"] = "x".repeat(41).into())),
+        ("an id that is not text".into(), Box::new(|n| n["uuid"] = 7.into())),
+        ("an extra field inside".into(), Box::new(|n| n["no_response"] = serde_json::json!({"waited_ms": 1, "retry_wait_ms": 1, "x": 1}))),
+        ("a field missing inside".into(), Box::new(|n| n["no_response"] = serde_json::json!({"waited_ms": 1}))),
+        ("a limit that is no object".into(), Box::new(|n| n["usage_limit"] = serde_json::json!([]))),
+        ("a limit with a sentence".into(), Box::new(|n| n["usage_limit"] = serde_json::json!({"resets_at": 1, "rate_limit_type": "a b"}))),
+        ("another name".into(), Box::new(|n| n["subtype"] = "api_retry_v2".into())),
+    ];
+    for k in ["attempt", "max_retries", "retry_delay_ms", "error_status", "error", "uuid", "session_id"] {
+        cases.push((format!("{k} missing"), Box::new(move |n| { n.as_object_mut().unwrap().remove(k); })));
+    }
+    for (name, f) in &cases {
+        let text = with(edit(f.as_ref()));
+        assert!(matches!(judge(&text, "2.1.335"), Err(Bad::Refused(_))), "{name}");
+        assert_eq!(state(parse_reply_as(&text, &one, NOW, "2.1.335", &Own::default())), "unsafe", "{name}");
+    }
+}
+
+#[test]
+fn only_entries_claude_code_marks_as_its_own_can_be_asked_about() {
+    let judged = |f: &dyn Fn(&mut serde_json::Value)| judge(&probe_with(f, None), "2.1.335");
+    let add = |i: &mut serde_json::Value, p: serde_json::Value| i["plugins"].as_array_mut().unwrap().push(p);
+    // Named, in the order they came.
+    assert_eq!(judged(&|i| { add(i, builtin("cc-plugin-btw")); add(i, builtin("cc-plugin-buddy")); }), Ok(Own { addons: vec!["cc-plugin-btw".into(), "cc-plugin-buddy".into()] }));
+    // From elsewhere: refused, and said so; also when a new one of Claude Code's own stands beside it.
+    for (name, p) in [
+        ("another path", serde_json::json!({"name":"x","path":"/home/maren/x","source":"x@builtin"})),
+        ("another source", serde_json::json!({"name":"x","path":"builtin","source":"x@example-market"})),
+        ("another one's source", serde_json::json!({"name":"x","path":"builtin","source":"y@builtin"})),
+        ("no source", serde_json::json!({"name":"x","path":"builtin"})),
+    ] {
+        assert_eq!(judged(&|i| { add(i, builtin("cc-plugin-btw")); add(i, p.clone()); }), Err(Bad::Refused(Refusal::ForeignAddon)), "{name}");
+    }
+    let mut hooked = builtin("x");
+    hooked["hooks"] = serde_json::json!(["prompt.submit"]);
+    assert_eq!(judged(&|i| add(i, hooked.clone())), Err(Bad::Refused(Refusal::OddAddon)), "an extra field");
+    // Names that are not plain short names never reach the window.
+    for bad in ["", "-x", "a b", "a\nb", "a:b", "a@b", "a/b", "<b>", "caf\u{e9}", "a\u{202e}b", &"x".repeat(65)] {
+        assert_eq!(judged(&|i| add(i, builtin(bad))), Err(Bad::Refused(Refusal::OddAddon)), "{bad:?}");
+    }
+    // A bounded count.
+    let many = |n: usize| move |i: &mut serde_json::Value| (0..n).for_each(|k| i["plugins"].as_array_mut().unwrap().push(builtin(&format!("x{k}"))));
+    assert_eq!(judged(&many(MAX_NEW)).map(|o| o.addons.len()), Ok(MAX_NEW));
+    assert_eq!(judged(&many(MAX_NEW + 1)), Err(Bad::Refused(Refusal::OddAddon)));
+    // Everything else is as strict as without them, and is said by kind.
+    type Edit = Box<dyn Fn(&mut serde_json::Value)>;
+    let cases: Vec<(Refusal, Edit)> = vec![
+        (Refusal::Tool, Box::new(|i| i["tools"] = serde_json::json!(["Agent"]))),
+        (Refusal::Connector, Box::new(|i| i["mcp_servers"] = serde_json::json!([{"name":"example","status":"connected"}]))),
+        (Refusal::Skill, Box::new(|i| i["skills"] = serde_json::json!(["example"]))),
+        (Refusal::Command, Box::new(|i| i["slash_commands"] = serde_json::json!(["example"]))),
+        (Refusal::Folder, Box::new(|i| i["additional_directories"] = serde_json::json!(["/home/maren"]))),
+        (Refusal::Permissions, Box::new(|i| i["permissionMode"] = "default".into())),
+        (Refusal::Elsewhere, Box::new(|i| i["served_by_anthropic"] = false.into())),
+        (Refusal::OtherVersion, Box::new(|i| i["claude_code_version"] = "2.1.336".into())),
+        (Refusal::Helper, Box::new(|i| i["agents"].as_array_mut().unwrap().push("example-helper".into()))),
+        (Refusal::OddHelper, Box::new(|i| i["agents"].as_array_mut().unwrap().push("Plan".into()))),
+        (Refusal::AddonProblem, Box::new(|i| i["plugin_errors"] = serde_json::json!([{"plugin":"x","type":"y","message":"z"}]))),
+        (Refusal::ConnectorProblem, Box::new(|i| i["mcp_server_errors"] = serde_json::json!([{"name":"x","type":"y","message":"z"}]))),
+        (Refusal::Hook, Box::new(|i| i["hooks"] = serde_json::json!(["x"]))),
+        (Refusal::Style, Box::new(|i| i["output_style"] = "Learning".into())),
+        (Refusal::Unclear, Box::new(|i| { i.as_object_mut().unwrap().remove("tools"); })),
+    ];
+    for (why, f) in &cases {
+        assert_eq!(judged(&|i| { add(i, builtin("cc-plugin-btw")); f(i); }), Err(Bad::Refused(*why)));
+    }
+    let hook = serde_json::json!({"type":"system","subtype":"hook_started","hook_name":"example","session_id":"x","uuid":"y"});
+    assert_eq!(judge(&probe_with(&|_| {}, Some(hook)), "2.1.335"), Err(Bad::Refused(Refusal::Hook)));
+    let notice = serde_json::json!({"type":"system","subtype":"example_note","session_id":"x","uuid":"y"});
+    assert_eq!(judge(&probe_with(&|_| {}, Some(notice)), "2.1.335"), Err(Bad::Refused(Refusal::Notice)));
+}
+
+#[test]
+fn a_helper_lunaris_does_not_know_is_refused_and_cannot_be_allowed() {
+    let one = keys(1);
+    let with = |l: serde_json::Value| probe_with(&move |i| i["agents"] = l.clone(), None);
+    // The switch for Claude Code's own helpers may work or do nothing: today's list, a part of it and an empty one pass.
+    for fine in [serde_json::json!(BUILTIN_AGENTS), serde_json::json!(["Explore"]), serde_json::json!([])] {
+        assert_eq!(judge(&with(fine.clone()), "2.1.335"), Ok(Own::default()), "{fine}");
+        assert_eq!(state(parse_reply_as(&with(fine), &one, NOW, "2.1.335", &Own::default())), "answered");
+    }
+    // One other name may be the only sign that files of the owner's were loaded.
+    for name in ["example-helper", "explore", "example:Explore", "a b", ""] {
+        let mut l = serde_json::json!(BUILTIN_AGENTS);
+        l.as_array_mut().unwrap().push(name.into());
+        for list in [l, serde_json::json!([name])] {
+            assert!(matches!(judge(&with(list.clone()), "2.1.335"), Err(Bad::Refused(_))), "{list}");
+            let (state, message) = parse_reply_as(&with(list), &one, NOW, "2.1.335", &Own::default()).unwrap_err();
+            assert_eq!((state, message.as_str()), ("unsafe", "Your text was sent, but Claude Code started with a helper Lunaris does not know, so the answer was thrown away. Pressing Send again sends it again."));
+        }
+    }
+    // Also beside a new add-on, which alone would be asked about.
+    let both = probe_with(&|i| { i["plugins"].as_array_mut().unwrap().push(builtin("cc-plugin-btw")); i["agents"] = serde_json::json!(["example-helper"]); }, None);
+    assert!(matches!(judge(&both, "2.1.335"), Err(Bad::Refused(_))));
+}
+
+#[test]
+fn init_fields_that_name_something_foreign_are_refused() {
+    let with = |field: &'static str, v: serde_json::Value| probe_with(&move |i| i[field] = v.clone(), None);
+    let fields = ["plugin_errors", "mcp_server_errors", "hooks", "output_style"];
+    for field in fields {
+        // Not there, null or empty: nothing is named.
+        let gone = probe_with(&|i| { i.as_object_mut().unwrap().remove(field); }, None);
+        assert_eq!(judge(&gone, "2.1.335"), Ok(Own::default()), "{field}");
+        for empty in [serde_json::Value::Null, serde_json::json!([]), serde_json::json!({}), serde_json::json!("")] {
+            assert_eq!(judge(&with(field, empty.clone()), "2.1.335"), Ok(Own::default()), "{field} {empty}");
+        }
+        // Anything else in them is refused, whatever its form.
+        for full in [serde_json::json!(["x"]), serde_json::json!({"x": []}), serde_json::json!("x"), serde_json::json!(1), serde_json::json!(false), serde_json::json!([null])] {
+            assert!(matches!(judge(&with(field, full.clone()), "2.1.335"), Err(Bad::Refused(_))), "{field} {full}");
+        }
+    }
+    assert_eq!(judge(&with("output_style", "default".into()), "2.1.335"), Ok(Own::default()));
+    let one = keys(1);
+    for (field, v, words) in [
+        ("plugin_errors", serde_json::json!([{"plugin":"example-secret@example-market","type":"path-not-found","message":"no such folder"}]), "reported a problem with an add-on"),
+        ("mcp_server_errors", serde_json::json!([{"name":"example-secret","type":"unknown_type","message":"skipped"}]), "reported a problem with a connector"),
+        ("hooks", serde_json::json!({"UserPromptSubmit":[{"command":"example-secret"}]}), "started with a hook (a program that runs along with it)"),
+        ("output_style", serde_json::json!("example-secret"), "started with another answer style"),
+    ] {
+        let (state, message) = parse_reply_as(&with(field, v), &one, NOW, "2.1.335", &Own::default()).unwrap_err();
+        assert_eq!((state, message), ("unsafe", format!("Your text was sent, but Claude Code {words}, so the answer was thrown away. Pressing Send again sends it again.")));
+    }
+}
+
+#[test]
+fn a_field_named_twice_is_refused() {
+    let one = keys(1);
+    let good = String::from_utf8(probe_with(&|_| {}, None)).unwrap();
+    assert_eq!(judge(good.as_bytes(), "2.1.335"), Ok(Own::default()));
+    // The last one counts for a plain reader, so the first would never be seen.
+    for (from, to) in [
+        (r#""tools":[]"#, r#""tools":["Bash"],"tools":[]"#),
+        (r#""tools":[]"#, r#""tools":[],"tools":[]"#),
+        (r#""tools":[]"#, r#""\u0074ools":["Bash"],"tools":[]"#),
+        (r#""mcp_servers":[]"#, r#""mcp_servers":[{"name":"x"}],"mcp_servers":[]"#),
+        (r#""path":"builtin""#, r#""path":"/home/maren/x","path":"builtin""#),
+        (r#""subtype":"init""#, r#""subtype":"hook_started","subtype":"init""#),
+        (r#""num_turns":1"#, r#""num_turns":3,"num_turns":1"#),
+    ] {
+        assert!(good.contains(from), "{from}");
+        let text = good.replacen(from, to, 1);
+        assert!(matches!(judge(text.as_bytes(), "2.1.335"), Err(Bad::Refused(_))), "{to}");
+        let (state, message) = parse_reply_as(text.as_bytes(), &one, NOW, "2.1.335", &Own::default()).map(|_| ()).unwrap_err();
+        assert_eq!(state, "unsafe", "{to}");
+        assert!(message.contains("did not say clearly how it ran"), "{message}");
+        // Also when it ended with an error and no answer.
+        let first = format!("{}\n", text.lines().next().unwrap());
+        if first.contains(to) {
+            let r = FakeRunner::new().reply(&["/opt/example/bin/claude"], 1, first.as_bytes(), b"Not logged in");
+            assert_eq!(ask_claude_as(&r, Some(&claude()), private_room().path(), &pending("Group 1", keys(1)), NOW, TIMEOUT, "2.1.335", &Own::default()).state, "unsafe", "{to}");
+        }
+    }
+    // The same name in two different objects is no repeat, and a line that is no JSON stays unreadable.
+    assert_eq!(judge(good.replacen("{", "", 1).as_bytes(), "2.1.335").map_err(|b| matches!(b, Bad::Ended("unreadable", _))), Err(true));
+}
+
+#[test]
+fn a_refused_answer_says_what_was_refused_and_never_what_was_printed() {
+    let keys = keys(1);
+    let said = |f: &dyn Fn(&mut serde_json::Value)| parse_reply_as(&probe_with(f, None), &keys, NOW, "2.1.335", &Own::default()).unwrap_err();
+    let (state, message) = said(&|i| i["mcp_servers"] = serde_json::json!([{"name":"example-secret-connector","status":"connected"}]));
+    assert_eq!((state, message.as_str()), ("unsafe", "Your text was sent, but Claude Code started with a connector, so the answer was thrown away. Pressing Send again sends it again."));
+    let (_, message) = said(&|i| i["plugins"].as_array_mut().unwrap().push(builtin("cc-plugin-btw")));
+    assert_eq!(message, "Your text was sent, but Claude Code started with a new add-on of its own, so the answer was thrown away. Pressing Send again sends it again.");
 }
 
 #[test]
@@ -859,6 +1089,6 @@ fn real_claude_probe_made_up_text_only() {
         .expect("ran");
     std::fs::write(scratch.join("claude-proof.jsonl"), &out.stdout).unwrap();
     println!("exit {}", out.status);
-    println!("judge {:?}", judge(&out.stdout, &version).map_err(|e| e.0));
+    println!("judge {:?}", judge(&out.stdout, &version));
     println!("room empty after: {}", std::fs::read_dir(&room).map(|mut d| d.next().is_none()).unwrap_or(false));
 }

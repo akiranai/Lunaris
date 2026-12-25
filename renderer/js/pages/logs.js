@@ -1,7 +1,9 @@
 import { call } from '../api.js';
 import { count } from '../lib/format.js';
 import { crashesEmpty, errorsEmpty, onlyNote, rawEmpty, serviceLine, servicesEmpty, servicesNote } from '../lib/logsmodel.js';
-import { mountCheck, refreshCheck, unmountCheck } from './logs-check.js';
+import { leftOutNote, sinceNote } from '../lib/diagnosemodel.js';
+import { mountCheck, refreshCheck, closeCheck, unmountCheck } from './logs-check.js';
+import { closeAgain, mountAgain } from './service-again.js';
 
 // Log text is untrusted: everything below is inserted with textContent only.
 
@@ -17,7 +19,9 @@ const LEVELS = [
   ['everything', 'Everything'],
 ];
 
-let ui = null;
+// The two log tabs of Problems: "From the logs" (Check everything and What went wrong) and "Full log". They share
+// the time range and nothing else; what one has read stays as it is while the other is open.
+const both = { range: 'this_boot' };
 
 function h(tag, cls, text) {
   const n = document.createElement(tag);
@@ -60,45 +64,43 @@ function unreadableBox() {
   return box;
 }
 
-function build(el) {
-  el.replaceChildren();
+function build(panel, tab) {
   const root = h('div', 'logs');
-  root.append(h('h1', null, 'Logs'));
   const u = {
-    root, tab: 'wrong', range: 'this_boot', level: 'errors', source: '', search: '',
+    root, tab, get range() { return both.range; }, set range(v) { both.range = v; }, read: null, gone: false,
+    level: 'errors', source: '', search: '',
     seq: 0, raw: { entries: [], next: null }, searchTimer: null, onKey: null,
   };
-  u.check = h('section', 'panel dx');
-  u.check.setAttribute('aria-label', 'Check everything');
-  u.tabs = h('div', 'tabs');
-  u.tabs.setAttribute('role', 'tablist');
   u.ranges = h('div', 'ranges');
-  u.filters = h('div', 'log-filters');
   u.body = h('div', 'log-body');
   u.side = h('aside', 'log-side');
   u.side.hidden = true;
   u.side.setAttribute('aria-label', 'Log message details');
-  root.append(u.check, u.tabs, u.ranges, u.filters, u.body, u.side);
-  el.append(root);
+  if (tab === 'wrong') {
+    u.check = h('section', 'panel dx');
+    u.check.setAttribute('aria-label', 'Check everything');
+    root.append(u.ranges, u.check, h('h2', 'log-title', 'What went wrong'), u.body, u.side);
+  } else {
+    u.filters = h('div', 'log-filters');
+    root.append(u.ranges, u.filters, u.body, u.side);
+  }
+  panel.append(root);
   u.onKey = (e) => { if (e.key === 'Escape' && !u.side.hidden) closeSide(u); };
   document.addEventListener('keydown', u.onKey);
-  mountCheck(u.check, { range: () => u.range, showRaw: (cursor, trigger) => openSide(u, { cursor, trigger }), afterIgnore: () => load(u) });
+  if (tab === 'wrong') mountCheck(u.check, { range: () => u.range, showRaw: (cursor, trigger) => openSide(u, { cursor, trigger }), afterIgnore: () => load(u) });
   drawChrome(u);
   return u;
 }
 
+/** Puts `nodes` in place of what `box` holds; the keyboard stays on the chosen chip. */
+function put(box, ...nodes) {
+  const held = box.contains(document.activeElement) && document.activeElement.classList.contains('pick');
+  box.replaceChildren(...nodes);
+  if (held) box.querySelector('.pick.on')?.focus();
+}
+
 function drawChrome(u) {
-  u.tabs.replaceChildren(
-    ...[['wrong', 'What went wrong'], ['raw', 'Raw log']].map(([id, text]) => {
-      const b = button(text, 'tab' + (u.tab === id ? ' on' : ''), () => { u.tab = id; closeSide(u); drawChrome(u); load(u); });
-      b.setAttribute('role', 'tab');
-      b.setAttribute('aria-selected', String(u.tab === id));
-      return b;
-    }),
-  );
-  u.ranges.replaceChildren(chipRow(RANGES, u.range, (v) => { const changed = v !== u.range; u.range = v; drawChrome(u); load(u); if (changed) refreshCheck(); }, 'Time range'));
-  u.filters.replaceChildren();
-  u.filters.hidden = u.tab !== 'raw';
+  put(u.ranges, chipRow(RANGES, u.range, (v) => { const changed = v !== u.range; u.range = v; drawChrome(u); load(u); if (changed && u.check) refreshCheck(); }, 'Time range'));
   if (u.tab === 'raw') {
     const src = h('input', 'log-input');
     src.type = 'text';
@@ -116,7 +118,7 @@ function drawChrome(u) {
       i.addEventListener('input', later);
       i.addEventListener('keydown', (e) => { if (e.key === 'Enter') { clearTimeout(u.searchTimer); apply(); } });
     }
-    u.filters.append(chipRow(LEVELS, u.level, (v) => { u.level = v; drawChrome(u); load(u); }, 'How serious'), src, find);
+    put(u.filters, chipRow(LEVELS, u.level, (v) => { u.level = v; drawChrome(u); load(u); }, 'How serious'), src, find);
   }
 }
 
@@ -126,21 +128,22 @@ function reading(u) {
 
 async function load(u) {
   const mine = ++u.seq;
+  u.read = u.range;
   reading(u);
   try {
     if (u.tab === 'wrong') {
       const s = await call('logs_summary', { range: u.range });
-      if (ui !== u || mine !== u.seq) return;
+      if (u.gone || mine !== u.seq) return;
       renderSummary(u, s);
     } else {
       const r = await fetchRaw(u, null);
-      if (ui !== u || mine !== u.seq) return;
+      if (u.gone || mine !== u.seq) return;
       if (!r.readable) { u.body.replaceChildren(unreadableBox()); return; }
       u.raw = { entries: r.entries, next: r.next_cursor, note: r.note };
       renderRaw(u);
     }
   } catch (e) {
-    if (ui !== u || mine !== u.seq) return;
+    if (u.gone || mine !== u.seq) return;
     u.body.replaceChildren(h('p', 'log-error', `The log could not be read: ${e}`));
   }
 }
@@ -151,7 +154,13 @@ const fetchRaw = (u, before) => call('logs_raw', { range: u.range, min: u.level,
 function section(title, rows, empty) {
   const sec = h('section', 'panel log-block');
   sec.append(h('h4', null, title));
-  if (rows.length) sec.append(...rows); else sec.append(h('p', 'muted', empty));
+  if (rows.length) {
+    const list = h('div', 'log-rows');
+    list.append(...rows);
+    sec.append(list);
+  } else {
+    sec.append(h('p', 'muted', empty));
+  }
   return sec;
 }
 
@@ -162,7 +171,7 @@ function renderSummary(u, s) {
   if (onlyNote(s)) { u.body.replaceChildren(...parts); return; }
   const crashRows = s.crashes.map((c) => {
     const r = h('div', 'log-row static');
-    r.append(h('span', 'log-main', program(c.exe)), h('span', 'muted', `stopped unexpectedly${c.signal ? ` (${c.signal})` : ''}`), h('span', 'muted num log-when', when(c.time_s * 1e6)));
+    r.append(h('span', 'log-main', program(c.exe)), h('span', 'muted', c.why || 'stopped unexpectedly'), h('span', 'muted num log-when', when(c.time_s * 1e6)));
     return r;
   });
   parts.push(section('Programs that crashed', crashRows, crashesEmpty(u.range, s)));
@@ -179,9 +188,14 @@ function renderSummary(u, s) {
   const groupRows = s.groups.map((g) => groupRow(u, g));
   const sec = section('Errors', groupRows, errorsEmpty(u.range, s));
   sec.classList.add('log-wide');
-  if (s.truncated) sec.append(h('p', 'muted', 'There were more messages than can be shown here; only the newest are included.'));
+  if (s.truncated) sec.append(h('p', 'muted', sinceNote(s, when)));
+  if (s.left_out) sec.append(h('p', 'muted', leftOutNote(s)));
   parts.push(sec);
+  // Services with a sentence and a button each need the width: beside them the short list of crashes would leave a hole.
+  u.body.classList.toggle('log-stack', s.failed.length > 1);
   u.body.replaceChildren(...parts);
+  // An earlier session's services may be fine now: only what is failed at this moment can be tried again.
+  mountAgain(s.failed.map((f, i) => [f, failRows[i]]), u.range === 'previous_boot' ? null : services);
 }
 
 function groupRow(u, g) {
@@ -218,7 +232,7 @@ function renderRaw(u) {
       const mine = u.seq;
       try {
         const r = await fetchRaw(u, next);
-        if (ui !== u || mine !== u.seq) return;
+        if (u.gone || mine !== u.seq) return;
         u.raw = { entries: u.raw.entries.concat(r.entries), next: r.next_cursor };
         list.append(...r.entries.map((e) => entryRow(u, e)));
         if (r.next_cursor) { more.disabled = false; more.textContent = 'Load older'; } else more.remove();
@@ -270,10 +284,10 @@ async function openSide(u, { cursor, group, trigger }) {
   try {
     c = await call('logs_context', { cursor });
   } catch (e) {
-    if (ui === u && u.sideFor === cursor) u.side.replaceChildren(h('p', 'log-error', `The log could not be read: ${e}`), button('Close', 'btn', () => closeSide(u)));
+    if (!u.gone && u.sideFor === cursor) u.side.replaceChildren(h('p', 'log-error', `The log could not be read: ${e}`), button('Close', 'btn', () => closeSide(u)));
     return;
   }
-  if (ui !== u || u.sideFor !== cursor) return;
+  if (u.gone || u.sideFor !== cursor) return;
   const entry = c.entry;
   const head = h('div', 'side-head');
   head.append(h('h3', null, group ? `×${count(group.count)} · ${group.source}` : entry ? entry.source : 'Log entry'), button('Close', 'btn', () => closeSide(u)));
@@ -302,16 +316,38 @@ async function openSide(u, { cursor, group, trigger }) {
   head.querySelector('button')?.focus();
 }
 
-export function mount(el) {
-  ui = build(el);
-  return load(ui);
+/** One of the two tabs: `tab` is 'wrong' or 'raw'. */
+function part(tab) {
+  let u = null;
+  return {
+    mount(panel) {
+      u = build(panel, tab);
+      return load(u);
+    },
+    /** Back on this tab: read again only when the time range was changed on the other one. */
+    shown() {
+      if (u.read === u.range) return;
+      drawChrome(u);
+      load(u);
+      if (u.check) refreshCheck();
+    },
+    /** Another tab is open now, also through Back: nothing of this one stays over it. */
+    hidden() {
+      if (tab === 'wrong') { closeAgain(); closeCheck(); }
+      closeSide(u);
+    },
+    unmount() {
+      if (u) {
+        u.gone = true;
+        clearTimeout(u.searchTimer);
+        document.removeEventListener('keydown', u.onKey);
+        if (u.check) { closeAgain(); unmountCheck(); }
+      }
+      u = null;
+      both.range = 'this_boot';
+    },
+  };
 }
 
-export function unmount() {
-  if (ui) {
-    clearTimeout(ui.searchTimer);
-    document.removeEventListener('keydown', ui.onKey);
-  }
-  unmountCheck();
-  ui = null;
-}
+export const fromLogs = part('wrong');
+export const fullLog = part('raw');

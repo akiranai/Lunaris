@@ -89,7 +89,7 @@ fn windows_base(arg0: &str) -> &str {
 }
 
 /// Launcher programs, as their Windows names in lower case. None of them is a game.
-const LAUNCHER_PROGRAMS: [&str; 12] = ["battle.net", "battle.net launcher", "eadesktop", "ealauncher", "upc", "ubisoftconnect", "epicgameslauncher", "galaxyclient", "socialclubhelper", "riotclientservices", "riotclientux", "hyp"];
+pub(crate) const LAUNCHER_PROGRAMS: [&str; 12] = ["battle.net", "battle.net launcher", "eadesktop", "ealauncher", "upc", "ubisoftconnect", "epicgameslauncher", "galaxyclient", "socialclubhelper", "riotclientservices", "riotclientux", "hyp"];
 
 /// Whether the window's process is a launcher.
 pub fn is_launcher(root: &Path, pid: i64, my_uid: u32) -> bool {

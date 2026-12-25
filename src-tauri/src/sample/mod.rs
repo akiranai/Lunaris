@@ -3,6 +3,8 @@
 //! unreadable file is never an error: that reading is simply absent.
 
 pub mod battery;
+pub mod board;
+pub mod cards;
 pub mod cpu;
 pub mod disks;
 pub mod fanheat;
@@ -12,6 +14,7 @@ pub mod mem;
 pub mod pressure;
 pub mod swap;
 pub mod net;
+pub mod ownbattery;
 
 use std::fs;
 use std::path::Path;
@@ -71,6 +74,8 @@ pub struct Rates2 {
 pub struct LockedView {
     pub id: String,
     pub reason: String,
+    /// "Unlock more sensors" may change it: a driver that could help and was not tried in vain, or a line to copy.
+    pub can_unlock: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -106,9 +111,16 @@ pub struct Collector {
     gpus: Vec<Box<dyn GpuSource>>,
     /// What UPower and HeadsetControl last said about connected devices (memory only; asked elsewhere).
     devices: Option<Arc<crate::devbat::Devices>>,
+    /// Where the parts' own heat limits are kept.
+    heat: Option<Arc<crate::heat::Book>>,
+    /// The sensor drivers that were tried on this PC and showed nothing.
+    tried: Box<dyn Fn() -> Vec<String> + Send>,
     prev: Option<Previous>,
     /// The fastest each fan (by its id) has been seen since Lunaris started (for the Overview's fan bars).
     fan_max: std::collections::BTreeMap<String, u32>,
+    /// The fans of the last sample: a graphics card that is left alone keeps its own.
+    fans: Vec<hwmon::CardFan>,
+    own_battery: ownbattery::Meter,
 }
 
 fn real_statvfs(path: &Path) -> Option<disks::Space> {
@@ -146,7 +158,7 @@ fn per_second(delta: u64, dt_ms: i64) -> u64 {
 
 impl Collector {
     pub fn new(root: PathBuf, gpus: Vec<Box<dyn GpuSource>>) -> Self {
-        Self { root, gpus, devices: None, prev: None, fan_max: Default::default() }
+        Self { root, gpus, devices: None, heat: None, tried: Box::new(Vec::new), prev: None, fan_max: Default::default(), fans: Vec::new(), own_battery: Default::default() }
     }
 
     pub fn with_devices(mut self, devices: Arc<crate::devbat::Devices>) -> Self {
@@ -154,11 +166,20 @@ impl Collector {
         self
     }
 
-    /// The real machine: graphics from NVIDIA's library and amdgpu sysfs.
-    pub fn system() -> Self {
+    pub fn with_heat(mut self, heat: Arc<crate::heat::Book>) -> Self {
+        self.heat = Some(heat);
+        self
+    }
+
+    pub fn with_tried(mut self, tried: Box<dyn Fn() -> Vec<String> + Send>) -> Self {
+        self.tried = tried;
+        self
+    }
+
+    /// The real machine. `cards` says which graphics cards may be asked, here and in "Busy now".
+    pub fn system(cards: Arc<cards::Cards>) -> Self {
         let root = PathBuf::from("/");
-        let gpus: Vec<Box<dyn GpuSource>> = vec![Box::new(gpu::NvmlSource::new()), Box::new(gpu::AmdSysfsSource::new(root.clone()))];
-        Self::new(root, gpus)
+        Self::new(root.clone(), vec![Box::new(gpu::SystemCards::new(root, cards))])
     }
 
     pub fn collect(&mut self, now_ms: i64) -> Sample {
@@ -182,12 +203,17 @@ impl Collector {
             }
         }
 
-        let mut gpus: Vec<Gpu> = self.gpus.iter_mut().flat_map(|s| s.read()).collect();
+        let mut gpus: Vec<Gpu> = self.gpus.iter_mut().flat_map(|s| s.read_at(now_ms)).collect();
         gpus.sort_by_key(|g| g.kind); // stable: discrete first, order kept within a kind
 
         let m = mem::read_mem(root);
         let pr = pressure::read(root);
-        let (mut fans, volts) = (hwmon::all_fans(root), hwmon::volts(root));
+        let touch = |card: &str| self.gpus.iter().map(|s| s.touch(card)).find(|t| *t != cards::Touch::Ask).unwrap_or(cards::Touch::Ask);
+        self.fans = hwmon::fans_with(root, &touch, &self.fans);
+        let mut batteries = self.devices.as_ref().map_or_else(|| battery::batteries(root), |d| d.merged(now_ms.div_euclid(1000)));
+        self.own_battery.fill(root, now_ms, &mut batteries);
+        let (mut fans, volts) = (self.fans.iter().map(|(_, f)| f.clone()).collect::<Vec<_>>(), hwmon::volts(root));
+        let locked = locked_from(root, &fans, volts.is_empty(), &self.tried);
         // A 0 from a fan that was never seen turning is an empty header, as a rule.
         fans.retain(|f| f.rpm > 0 || self.fan_max.contains_key(&f.id));
         for f in &mut fans {
@@ -204,19 +230,8 @@ impl Collector {
             unmounted: disks::unmounted_disks(root),
             io,
             net,
-            batteries: self.devices.as_ref().map_or_else(|| battery::batteries(root), |d| d.merged(now_ms.div_euclid(1000))),
-            locked: locked_from(root, fans.is_empty(), volts.is_empty())
-                .into_iter()
-                .map(|(k, why)| LockedView {
-                    id: match k {
-                        Locked::CpuWatts => "cpu_watts",
-                        Locked::Fans => "fans",
-                        Locked::BoardVolts => "board_volts",
-                    }
-                    .to_string(),
-                    reason: why.to_string(),
-                })
-                .collect(),
+            batteries,
+            locked,
             fans,
             volts,
             uptime_secs: read_trim(&root.join("proc/uptime")).and_then(|u| u.split_whitespace().next()?.split('.').next()?.parse().ok()).unwrap_or(0),
@@ -226,19 +241,16 @@ impl Collector {
         for f in &mut sample.fans {
             f.follows = fanheat::pair(&f.label, &temps);
         }
+        if let Some(book) = &self.heat {
+            book.learn(&sample, |name| self.gpus.iter().map(|s| s.heat(name)).find(|h| *h != Default::default()).unwrap_or_default(), |disk| disks::disk_limit(root, disk));
+        }
         self.prev = Some(Previous { t_ms: now_ms, cpu: times, io: io_now, net: net_now, energy_uj: energy.map(|e| e.0) });
         sample
     }
 }
 
-
-/// Readings this machine cannot give, so the app can say why they are missing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Locked {
-    CpuWatts,
-    Fans,
-    BoardVolts,
-}
+/// The energy counter that the line in "Unlock more sensors" is about.
+const ENERGY: &str = "sys/class/powercap/intel-rapl:0/energy_uj";
 
 /// True when some powercap zone has an `energy_uj` this user may read.
 fn energy_counter_readable(root: &Path) -> bool {
@@ -246,21 +258,36 @@ fn energy_counter_readable(root: &Path) -> bool {
     rd.flatten().any(|e| fs::read_to_string(e.path().join("energy_uj")).is_ok())
 }
 
-pub fn locked(root: &Path) -> Vec<(Locked, &'static str)> {
-    locked_from(root, hwmon::fans(root).is_empty(), hwmon::volts(root).is_empty())
+/// Readings that are missing here and why: "cpu_watts", "fans" and "board_volts".
+pub fn locked(root: &Path, tried: &dyn Fn() -> Vec<String>) -> Vec<LockedView> {
+    locked_from(root, &hwmon::all_fans(root), hwmon::volts(root).is_empty(), tried)
 }
 
-/// Same, from fan and voltage lists the caller already read (the sampler scans hwmon once per sample).
-pub fn locked_from(root: &Path, no_fans: bool, no_volts: bool) -> Vec<(Locked, &'static str)> {
+/// Same, from the fan and voltage lists the caller already read (the sampler scans hwmon once per sample).
+/// `fans`: also the ones that stand still.
+fn locked_from(root: &Path, fans: &[hwmon::Fan], no_volts: bool, tried: &dyn Fn() -> Vec<String>) -> Vec<LockedView> {
     let mut out = Vec::new();
+    let mut add = |id: &str, can_unlock: bool, reason: &str| out.push(LockedView { id: id.into(), reason: reason.into(), can_unlock });
     if !energy_counter_readable(root) {
-        out.push((Locked::CpuWatts, "Processor power use can only be read by an administrator on this computer."));
+        match root.join(ENERGY).exists() {
+            true => add("cpu_watts", true, "Processor power use can only be read by an administrator on this computer."),
+            false => add("cpu_watts", false, "This computer does not report the processor's power use."),
+        }
     }
-    if no_fans {
-        out.push((Locked::Fans, "This computer does not report fan speeds."));
+    // A graphics card's fan is not the board's: its driver has nothing to do with it.
+    let no_board_fans = fans.iter().all(|f| f.graphics);
+    let drivers = if no_board_fans || no_volts { board::could_help(root) } else { vec![] };
+    let drivers = if drivers.is_empty() { drivers } else { board::not_in(drivers, &tried()) };
+    if no_board_fans && !drivers.is_empty() {
+        add("fans", true, "The board's fan speeds need a sensor driver that is not loaded.");
+    } else if fans.is_empty() {
+        add("fans", false, "This computer does not report fan speeds.");
     }
     if no_volts {
-        out.push((Locked::BoardVolts, "This computer does not report motherboard voltages."));
+        match drivers.contains(&crate::elevate::BoardDriver::Nct6683) {
+            true => add("board_volts", true, "The board's voltages need a sensor driver that is not loaded."),
+            false => add("board_volts", false, "This computer does not name motherboard voltages."),
+        }
     }
     out
 }
@@ -271,12 +298,20 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    fn ids(l: &[LockedView]) -> Vec<(&str, bool)> {
+        l.iter().map(|l| (l.id.as_str(), l.can_unlock)).collect()
+    }
+    fn untried() -> Vec<String> {
+        vec![]
+    }
+
     #[test]
-    fn minimal_root_gives_none_and_all_locked() {
+    fn minimal_root_gives_none_and_nothing_can_be_unlocked() {
         let root = fixture("sysroot-minimal");
-        let l = locked(&root);
-        assert_eq!(l.iter().map(|(k, _)| *k).collect::<Vec<_>>(), vec![Locked::CpuWatts, Locked::Fans, Locked::BoardVolts]);
-        assert!(l.iter().all(|(_, why)| !why.is_empty()));
+        let l = locked(&root, &untried);
+        assert_eq!(ids(&l), [("cpu_watts", false), ("fans", false), ("board_volts", false)]);
+        assert_eq!(l[0].reason, "This computer does not report the processor's power use.");
+        assert_eq!(l[1].reason, "This computer does not report fan speeds.");
         assert_eq!(hwmon::cpu_temp_c(&root), None);
         assert!(hwmon::ram_temps_c(&root).is_empty());
         assert_eq!(cpu::cpu_freq_mhz(&root), None);
@@ -284,25 +319,49 @@ mod tests {
     }
 
     #[test]
-    fn desktop_without_readable_sensors_is_locked() {
-        // the fixture has a powercap zone but no readable energy counter, no fans, only GPU volts
-        assert_eq!(locked(&fixture("sysroot-desktop")).len(), 3);
+    fn a_desktop_board_without_its_driver_can_be_unlocked_until_that_was_tried_in_vain() {
+        let t = temp_copy("sysroot-desktop");
+        put_board(t.path(), "3", "ASRock");
+        assert_eq!(ids(&locked(t.path(), &untried)), [("cpu_watts", false), ("fans", true), ("board_volts", true)]);
+        // The driver that names voltages was tried: the other one may still show fans.
+        assert_eq!(ids(&locked(t.path(), &|| vec!["nct6683".into()]))[1..], [("fans", true), ("board_volts", false)]);
+        assert_eq!(ids(&locked(t.path(), &|| vec!["nct6683".into(), "nct6775".into()]))[1..], [("fans", false), ("board_volts", false)]);
+        // The driver for this maker names no voltages, so they are not promised.
+        put_board(t.path(), "3", "ASUSTeK COMPUTER INC.");
+        assert_eq!(ids(&locked(t.path(), &untried))[1..], [("fans", true), ("board_volts", false)]);
+        // A laptop: nothing to offer.
+        put_board(t.path(), "10", "ASUSTeK COMPUTER INC.");
+        assert_eq!(ids(&locked(t.path(), &untried))[1..], [("fans", false), ("board_volts", false)]);
+    }
+
+    #[test]
+    fn a_fan_that_stands_still_is_reported_and_a_graphics_cards_fan_is_not_the_boards() {
+        let t = temp_copy("sysroot-desktop");
+        put_board(t.path(), "3", "ASUSTeK COMPUTER INC.");
+        put(t.path(), "sys/class/hwmon/hwmon9/fan1_input", "0\n"); // the graphics chip
+        assert!(ids(&locked(t.path(), &untried)).contains(&("fans", true)));
+        put_board(t.path(), "10", "Example Laptops");
+        assert!(!ids(&locked(t.path(), &untried)).iter().any(|(id, _)| *id == "fans"), "one is reported, so it is not said that none is");
+        put_board(t.path(), "3", "ASUSTeK COMPUTER INC.");
+        put(t.path(), "sys/class/hwmon/hwmon5/fan1_input", "0\n");
+        assert!(!ids(&locked(t.path(), &untried)).iter().any(|(id, _)| *id == "fans"), "it stands still, which is a reading");
     }
 
     #[test]
     fn readable_sensors_unlock_their_readings() {
         let t = temp_copy("sysroot-desktop");
+        let has = |id: &str| locked(t.path(), &untried).iter().any(|l| l.id == id);
         put(t.path(), "sys/class/powercap/intel-rapl:0/energy_uj", "12345\n");
-        assert!(!locked(t.path()).iter().any(|(k, _)| *k == Locked::CpuWatts));
+        assert!(!has("cpu_watts"));
         put(t.path(), "sys/class/hwmon/hwmon5/fan1_input", "900\n");
-        assert!(!locked(t.path()).iter().any(|(k, _)| *k == Locked::Fans));
+        assert!(!has("fans"));
         put(t.path(), "sys/class/hwmon/hwmon5/in0_input", "1200\n");
-        assert!(locked(t.path()).iter().any(|(k, _)| *k == Locked::BoardVolts), "an unnamed voltage is not shown, so it does not unlock");
+        assert!(has("board_volts"), "an unnamed voltage is not shown, so it does not unlock");
         put(t.path(), "sys/class/hwmon/hwmon9/in0_input", "1200\n"); // the graphics chip
         put(t.path(), "sys/class/hwmon/hwmon9/in0_label", "vddgfx\n");
-        assert!(locked(t.path()).iter().any(|(k, _)| *k == Locked::BoardVolts), "a graphics chip's voltage is not the board's");
+        assert!(has("board_volts"), "a graphics chip's voltage is not the board's");
         put(t.path(), "sys/class/hwmon/hwmon5/in0_label", "Vcore\n");
-        assert!(locked(t.path()).is_empty());
+        assert!(locked(t.path(), &untried).is_empty());
     }
 
 
@@ -311,7 +370,7 @@ mod tests {
     use super::gpu::{Gpu, GpuKind, GpuSource};
 
     fn card(name: &str, kind: GpuKind) -> Gpu {
-        Gpu { name: name.into(), kind, load_pct: Some(1.0), temp_c: None, watts: None, clock_mhz: None, vram_used_mb: None, vram_total_mb: None, volts: None, power_limit_w: None }
+        Gpu { name: name.into(), kind, load_pct: Some(1.0), temp_c: None, watts: None, clock_mhz: None, vram_used_mb: None, vram_total_mb: None, volts: None, power_limit_w: None, asleep: false, missing: None }
     }
 
     struct Scripted(Vec<Vec<Gpu>>);
@@ -432,10 +491,12 @@ mod tests {
     #[test]
     fn unreadable_energy_is_reported_as_locked_with_a_reason() {
         let t = temp_copy("sysroot-amd");
+        // A counter that is there and cannot be read (a folder in its place cannot be read either).
+        fs::create_dir_all(t.path().join(ENERGY)).unwrap();
         let s = Collector::new(t.path().to_path_buf(), vec![]).collect(0);
         assert_eq!(s.cpu.watts, None);
         let l = s.locked.iter().find(|l| l.id == "cpu_watts").unwrap();
-        assert!(l.reason.contains("administrator"));
+        assert!(l.can_unlock && l.reason.contains("administrator"));
     }
 
     #[test]
@@ -447,7 +508,7 @@ mod tests {
         if fs::read_to_string(&f).is_ok() {
             return; // running as root: permissions do not apply
         }
-        assert!(locked(t.path()).iter().any(|(k, _)| *k == Locked::CpuWatts));
+        assert!(ids(&locked(t.path(), &untried)).contains(&("cpu_watts", true)));
     }
 }
 
@@ -481,6 +542,16 @@ pub(crate) mod testutil {
         let t = tempfile::tempdir().unwrap();
         copy_tree(&fixture(name), t.path());
         t
+    }
+
+    /// What the firmware says of the case and the board, and both sensor drivers on the drive for the running kernel.
+    pub fn put_board(root: &Path, chassis: &str, vendor: &str) {
+        put(root, "sys/class/dmi/id/chassis_type", &format!("{chassis}\n"));
+        put(root, "sys/class/dmi/id/board_vendor", &format!("{vendor}\n"));
+        put(root, "proc/sys/kernel/osrelease", "6.1.0-example\n");
+        for m in ["nct6775", "nct6683"] {
+            put(root, &format!("usr/lib/modules/6.1.0-example/kernel/drivers/hwmon/{m}.ko.zst"), "");
+        }
     }
 
     pub fn put(root: &Path, rel: &str, text: &str) {

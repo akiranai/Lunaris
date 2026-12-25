@@ -85,10 +85,10 @@ pub(crate) fn rows(found: &Found, game_open: bool) -> Vec<(ItemPreview, Stored)>
             ticked_by_default: false,
         };
         if let Some(s) = &l.saves {
-            it.details.push(Detail { name: format!("Looks like saves or settings: {} {}{}", s.files, if s.files == 1 { "file" } else { "files" }, if s.at_least { " or more" } else { "" }), size: s.bytes });
+            it.details.push(Detail::new(format!("Looks like saves or settings: {} {}{}", s.files, if s.files == 1 { "file" } else { "files" }, if s.at_least { " or more" } else { "" }), s.bytes));
             it.explain.push_str(" It holds files that look like saves or settings.");
         }
-        it.details.push(Detail { name: l.folder.file_name().map(|n| format!("{}/{}", if l.kind == Kind::Shader { "shadercache" } else { "compatdata" }, n.to_string_lossy())).unwrap_or_default(), size: l.size });
+        it.details.push(Detail::new(l.folder.file_name().map(|n| format!("{}/{}", if l.kind == Kind::Shader { "shadercache" } else { "compatdata" }, n.to_string_lossy())).unwrap_or_default(), l.size));
         it.disabled_reason = if game_open { Some("A game is open right now. Try again when you have closed it.".to_string()) } else { l.busy.clone().or_else(|| info_only(l).map(String::from)) };
         it.ticked_by_default = it.disabled_reason.is_none() && removed && l.kind == Kind::Shader && !found.unticked_because_missing && l.size > 0;
         let verb = if l.kind == Kind::Proton { "Move to the trash" } else { "Remove for good" };

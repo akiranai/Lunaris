@@ -1,0 +1,35 @@
+# Heroic with a game that needs no Wine, a tool the game's start script brings along, and a sync program started from it.
+[8400] parent=1300 mem=300
+is=Heroic
+comm=heroic
+exe=/opt/Heroic/heroic
+[8401] parent=8400 mem=100
+is=Heroic
+comm=heroic
+exe=/opt/Heroic/heroic
+[8402] parent=8400 mem=40
+is=Heroic or Legendary
+comm=legendary
+exe=/opt/Heroic/resources/app.asar.unpacked/build/bin/linux/legendary
+[8403] parent=8402 mem=3
+is=-
+comm=start.sh
+exe=/usr/bin/bash
+args=/bin/sh | /home/maren/Games/Heroic/Example Harbor/start.sh
+[8404] parent=8403 mem=900
+is=Harbor
+comm=harbor
+exe=/home/maren/Games/Heroic/Example Harbor/bin/harbor
+[8405] parent=8404 mem=20
+is=Harbor or Harbor-sound
+comm=harbor-sound
+exe=/home/maren/Games/Heroic/Example Harbor/bin/harbor-sound
+[8406] parent=8404 mem=30
+is=overlay.py
+comm=python3
+exe=/usr/bin/python3.14
+args=python3 | /home/maren/tools/overlay.py
+[8407] parent=8400 mem=80
+is=Syncthing
+comm=syncthing
+exe=/usr/bin/syncthing

@@ -100,6 +100,15 @@ struct Entry {
     segments: Vec<Segment>,
     /// Stop was pressed (or the dialog closed) before this preview's send started: it may never be sent.
     stopped: bool,
+    /// Send was pressed for this text and nothing of it was sent, because Claude Code starts with these new names of
+    /// its own. From then on the text cannot change, and only "Allow and send" for exactly these names sends it.
+    offer: Option<probe::Own>,
+}
+
+/// A send that is running: its stop flag, and the preview it came from (kept for `hold`).
+struct Sending {
+    flag: Arc<AtomicBool>,
+    entry: Entry,
 }
 
 impl Entry {
@@ -129,7 +138,7 @@ impl Entry {
 #[derive(Default)]
 struct Inner {
     previews: Vec<Entry>,
-    running: HashMap<String, Arc<AtomicBool>>,
+    running: HashMap<String, Sending>,
     made: u64,
 }
 
@@ -191,7 +200,7 @@ impl AskStore {
         }
         inner.made += 1;
         let token = new_token(inner.made);
-        let e = Entry { token, version: 1, born_s: now_s, q, ctx, instructions: instructions.to_string(), rest, left_out, included, text, segments, stopped: false };
+        let e = Entry { token, version: 1, born_s: now_s, q, ctx, instructions: instructions.to_string(), rest, left_out, included, text, segments, stopped: false, offer: None };
         let view = e.view();
         inner.previews.push(e);
         view
@@ -208,6 +217,10 @@ impl AskStore {
         let (q, ctx, version) = {
             let mut inner = self.lock();
             let e = Self::open(&mut inner, token, now_s)?;
+            // Sent once and waiting for "Allow and send": this text stays as it was confirmed.
+            if e.offer.is_some() {
+                return Err(GONE.to_string());
+            }
             let next = e.version.checked_add(1).ok_or(CHANGED)?;
             // The text on screen stops being sendable now, whatever follows.
             e.version = next;
@@ -250,20 +263,22 @@ impl AskStore {
     /// under the token until `finish`. Tests only: the app takes with `take_alone`.
     #[cfg(test)]
     pub fn take(&self, token: &str, version: u32, now_s: i64) -> Result<Pending, String> {
-        Self::take_in(&mut self.lock(), token, version, now_s)
+        Self::take_in(&mut self.lock(), token, version, None, now_s)
     }
 
     /// `take`, refused with `BUSY` (the preview left as it is) while another send is still running. Checked and
-    /// taken under one lock, so two Sends pressed at once cannot both start.
-    pub fn take_alone(&self, token: &str, version: u32, now_s: i64) -> Result<Pending, String> {
+    /// taken under one lock, so two Sends pressed at once cannot both start. `allow` is what the window named beside
+    /// "Allow and send" (None for a plain Send): a preview held for an answer is taken only with exactly the names it
+    /// is held for, and any other preview only without.
+    pub fn take_alone(&self, token: &str, version: u32, allow: Option<&probe::Own>, now_s: i64) -> Result<Pending, String> {
         let mut inner = self.lock();
         if !inner.running.is_empty() {
             return Err(BUSY.to_string());
         }
-        Self::take_in(&mut inner, token, version, now_s)
+        Self::take_in(&mut inner, token, version, allow, now_s)
     }
 
-    fn take_in(inner: &mut Inner, token: &str, version: u32, now_s: i64) -> Result<Pending, String> {
+    fn take_in(inner: &mut Inner, token: &str, version: u32, allow: Option<&probe::Own>, now_s: i64) -> Result<Pending, String> {
         let e = Self::open(inner, token, now_s)?;
         if e.stopped {
             inner.previews.retain(|e| e.token != token);
@@ -272,15 +287,18 @@ impl AskStore {
         if e.version != version {
             return Err(CHANGED.to_string());
         }
+        if e.offer.as_ref() != allow {
+            return Err(GONE.to_string());
+        }
         if !e.included.contains(&true) || e.text.is_empty() {
             return Err(NONE_TICKED.to_string());
         }
         let i = inner.previews.iter().position(|e| e.token == token).ok_or(GONE)?;
         let e = inner.previews.remove(i);
-        let keys = e.keys();
         let cancel = Arc::new(AtomicBool::new(false));
-        inner.running.insert(e.token, cancel.clone());
-        Ok(Pending { text: e.text, keys, cancel })
+        let pending = Pending { text: e.text.clone(), keys: e.keys(), cancel: cancel.clone() };
+        inner.running.insert(token.to_string(), Sending { flag: cancel, entry: e });
+        Ok(pending)
     }
 
     /// Asks the running send under `token` to stop; false when none is running. A stop that comes before the send has
@@ -288,14 +306,31 @@ impl AskStore {
     /// token is refused (`STOPPED_BEFORE`) and nothing is run.
     pub fn cancel(&self, token: &str) -> bool {
         let mut inner = self.lock();
-        if let Some(flag) = inner.running.get(token) {
-            flag.store(true, Ordering::SeqCst);
+        if let Some(s) = inner.running.get(token) {
+            s.flag.store(true, Ordering::SeqCst);
             return true;
         }
         if let Some(e) = inner.previews.iter_mut().find(|e| e.token == token) {
             e.stopped = true;
         }
         false
+    }
+
+    /// Whether a send is running.
+    pub fn busy(&self) -> bool {
+        !self.lock().running.is_empty()
+    }
+
+    /// Lunaris is leaving: every running send is stopped (its child has a process group of its own and would go on
+    /// without its time limit), and `limit` at most is waited until it is.
+    pub fn stop_all(&self, limit: std::time::Duration) {
+        for s in self.lock().running.values() {
+            s.flag.store(true, Ordering::SeqCst);
+        }
+        let since = std::time::Instant::now();
+        while self.busy() && since.elapsed() < limit {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     /// The preview was closed without sending: its token stops working.
@@ -313,6 +348,21 @@ impl AskStore {
         stopped
     }
 
+    /// `end_send` for a send that sent nothing because of the new names `own`: unless it was stopped, its preview is
+    /// put back unchanged (same text, same version, same ten minutes), waiting for "Allow and send".
+    pub fn hold(&self, token: &str, flag: &AtomicBool, own: probe::Own) -> bool {
+        let mut inner = self.lock();
+        let stopped = flag.load(Ordering::SeqCst);
+        if let Some(mut s) = inner.running.remove(token).filter(|_| !stopped) {
+            s.entry.offer = Some(own);
+            while inner.previews.len() >= KEEP {
+                inner.previews.remove(0);
+            }
+            inner.previews.push(s.entry);
+        }
+        stopped
+    }
+
     /// The send under `token` ended (answered, failed, stopped or panicked); nothing when it was already ended.
     pub fn finish(&self, token: &str) {
         self.lock().running.remove(token);
@@ -325,6 +375,10 @@ impl AskStore {
 /// no stored pass in `probed`, and only then the preview's exact bytes, each with the full 90-second limit), frees the
 /// stop flag, and remembers the opinions only when Claude answered and the owner did not stop the wait meanwhile (a
 /// stopped wait throws the answer away). No lock is held while Claude runs or while a file is written.
+///
+/// When only new names of Claude Code's own stood in the way (`new_own`), nothing of the text was sent and the preview
+/// is held: pressing "Allow and send" calls this again with those names as `allow`. They are written down, and then
+/// the same text goes the same way (the test counts, now that its names are allowed).
 #[allow(clippy::too_many_arguments)]
 pub fn ask_send_with(
     runner: &dyn crate::runner::Runner,
@@ -335,14 +389,15 @@ pub fn ask_send_with(
     room: &dyn Fn() -> std::io::Result<std::path::PathBuf>,
     token: &str,
     version: u32,
+    allow: Option<&probe::Own>,
     ctx: &ScrubCtx,
     now_s: i64,
     enabled: bool,
     phase: &dyn Fn(&'static str),
 ) -> Result<run::AskOutcome, String> {
-    let pending = match store.take_alone(token, version, now_s) {
+    let pending = match store.take_alone(token, version, allow, now_s) {
         // Stopped before it started: nothing runs, and it reads as a stop.
-        Err(e) if e == STOPPED_BEFORE => return Ok(run::AskOutcome { state: "cancelled", message: run::message_for("cancelled").to_string(), opinions: Vec::new() }),
+        Err(e) if e == STOPPED_BEFORE => return Ok(run::said("cancelled")),
         other => other?,
     };
     // However this send ends (a panic included), its "still answering" mark goes with it. On the normal path
@@ -354,15 +409,24 @@ pub fn ask_send_with(
         }
     }
     let _running = Running(store, token);
+    // The names were checked against the held preview just above; without a note of them nothing is sent.
+    if let Some(own) = allow.filter(|_| enabled) {
+        if probed.allow(own).is_err() {
+            return Ok(run::outcome("not_sent", run::NOT_KEPT.to_string()));
+        }
+    }
     let out = match room() {
         Ok(room) => run::ask_checked(runner, claude, &room, &pending, probed, now_s, run::TIMEOUT, enabled, phase),
-        Err(_) => run::AskOutcome { state: "failed", message: run::ROOM_FAILED.to_string(), opinions: Vec::new() },
+        Err(_) => run::outcome("failed", run::ROOM_FAILED.to_string()),
     };
     // The last moment a Stop counts: after this, `cancel` finds nothing running, so the answer below is kept only
     // for a send that was not stopped.
-    let stopped = store.end_send(token, &pending.cancel);
+    let stopped = match &out.tested {
+        Some(t) if !t.own.is_empty() => store.hold(token, &pending.cancel, t.own.clone()),
+        _ => store.end_send(token, &pending.cancel),
+    };
     if stopped {
-        return Ok(run::AskOutcome { state: "cancelled", message: run::message_for("cancelled").to_string(), opinions: Vec::new() });
+        return Ok(run::said("cancelled"));
     }
     let mut out = out;
     if out.state == "answered" && rem.keep(&out.opinions, ctx).is_err() {
@@ -461,7 +525,7 @@ mod tests {
 
     fn send(b: &Bench, runner: &FakeRunner, token: &str, version: u32) -> Result<AskOutcome, String> {
         let room = b.room.clone();
-        ask_send_with(runner, &b.store, &b.rem, &b.probed, Some(Path::new(CLAUDE)), &move || Ok(room.clone()), token, version, &maren(), NOW, ON, &|_| {})
+        ask_send_with(runner, &b.store, &b.rem, &b.probed, Some(Path::new(CLAUDE)), &move || Ok(room.clone()), token, version, None, &maren(), NOW, ON, &|_| {})
     }
 
     #[test]
@@ -499,7 +563,7 @@ mod tests {
         let p1 = b.store.preview(one_group(), Vec::new(), maren(), SYSTEM_PROMPT, NOW);
         let p2 = b.store.preview(one_group(), Vec::new(), maren(), SYSTEM_PROMPT, NOW);
         // The first send is taken and still running.
-        let running = b.store.take_alone(&p1.token, p1.version, NOW).unwrap();
+        let running = b.store.take_alone(&p1.token, p1.version, None, NOW).unwrap();
         let runner = runner_with(&one_answer());
         assert_eq!(send(&b, &runner, &p2.token, p2.version).err().as_deref(), Some(BUSY));
         assert!(runner.calls().is_empty());
@@ -529,7 +593,7 @@ mod tests {
         let p = b.store.preview(one_group(), Vec::new(), maren(), SYSTEM_PROMPT, NOW);
         let room = b.room.clone();
         let runner = StopThenAnswer(runner_with(&one_answer()));
-        let out = ask_send_with(&runner, &b.store, &b.rem, &b.probed, Some(Path::new(CLAUDE)), &move || Ok(room.clone()), &p.token, p.version, &maren(), NOW, ON, &|_| {}).unwrap();
+        let out = ask_send_with(&runner, &b.store, &b.rem, &b.probed, Some(Path::new(CLAUDE)), &move || Ok(room.clone()), &p.token, p.version, None, &maren(), NOW, ON, &|_| {}).unwrap();
         assert_eq!(out.state, "cancelled");
         assert!(out.opinions.is_empty());
         assert_eq!(b.rem.count(), 0);
@@ -560,7 +624,7 @@ mod tests {
         let p = b.store.preview(one_group(), Vec::new(), maren(), SYSTEM_PROMPT, NOW);
         let room = b.room.clone();
         let runner = AnswerThenStop(runner_with(&one_answer()));
-        let out = ask_send_with(&runner, &b.store, &b.rem, &b.probed, Some(Path::new(CLAUDE)), &move || Ok(room.clone()), &p.token, p.version, &maren(), NOW, ON, &|_| {}).unwrap();
+        let out = ask_send_with(&runner, &b.store, &b.rem, &b.probed, Some(Path::new(CLAUDE)), &move || Ok(room.clone()), &p.token, p.version, None, &maren(), NOW, ON, &|_| {}).unwrap();
         assert_eq!(out.state, "cancelled");
         assert!(out.opinions.is_empty());
         assert_eq!(b.rem.count(), 0, "a stopped send never stores anything");
@@ -570,7 +634,7 @@ mod tests {
     fn once_a_send_is_ended_a_late_stop_changes_nothing() {
         let b = bench();
         let p = b.store.preview(one_group(), Vec::new(), maren(), SYSTEM_PROMPT, NOW);
-        let pending = b.store.take_alone(&p.token, p.version, NOW).unwrap();
+        let pending = b.store.take_alone(&p.token, p.version, None, NOW).unwrap();
         assert!(b.store.cancel(&p.token));
         assert!(b.store.end_send(&p.token, &pending.cancel), "the stop is seen when the send ends");
         // Ended: Stop finds nothing to stop, so no flag can be set between ending and keeping.
@@ -584,7 +648,7 @@ mod tests {
         let b = bench();
         let p = b.store.preview(one_group(), Vec::new(), maren(), SYSTEM_PROMPT, NOW);
         let runner = runner_with(&one_answer());
-        let out = ask_send_with(&runner, &b.store, &b.rem, &b.probed, Some(Path::new(CLAUDE)), &|| Err(std::io::Error::other("no")), &p.token, p.version, &maren(), NOW, ON, &|_| {}).unwrap();
+        let out = ask_send_with(&runner, &b.store, &b.rem, &b.probed, Some(Path::new(CLAUDE)), &|| Err(std::io::Error::other("no")), &p.token, p.version, None, &maren(), NOW, ON, &|_| {}).unwrap();
         assert_eq!((out.state, out.message.as_str()), ("failed", run::ROOM_FAILED));
         assert!(runner.calls().is_empty());
         assert_eq!(b.rem.count(), 0);
@@ -597,7 +661,7 @@ mod tests {
         let p = b.store.preview(one_group(), Vec::new(), maren(), SYSTEM_PROMPT, NOW);
         let runner = runner_with(&one_answer());
         let hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            ask_send_with(&runner, &b.store, &b.rem, &b.probed, Some(Path::new(CLAUDE)), &|| panic!("made-up failure"), &p.token, p.version, &maren(), NOW, ON, &|_| {})
+            ask_send_with(&runner, &b.store, &b.rem, &b.probed, Some(Path::new(CLAUDE)), &|| panic!("made-up failure"), &p.token, p.version, None, &maren(), NOW, ON, &|_| {})
         }));
         assert!(hit.is_err());
         let next = b.store.preview(one_group(), Vec::new(), maren(), SYSTEM_PROMPT, NOW);
@@ -629,7 +693,7 @@ mod tests {
         let p = b.store.preview(one_group(), Vec::new(), maren(), SYSTEM_PROMPT, NOW);
         let room = b.room.clone();
         let runner = runner_with(&one_answer());
-        let out = ask_send_with(&runner, &b.store, &b.rem, &b.probed, Some(Path::new(CLAUDE)), &move || Ok(room.clone()), &p.token, p.version, &maren(), NOW, false, &|_| {}).unwrap();
+        let out = ask_send_with(&runner, &b.store, &b.rem, &b.probed, Some(Path::new(CLAUDE)), &move || Ok(room.clone()), &p.token, p.version, None, &maren(), NOW, false, &|_| {}).unwrap();
         assert_eq!((out.state, out.message.as_str()), ("not_sent", NOT_AVAILABLE));
         assert_eq!(b.rem.count(), 0);
         assert!(runner.calls().is_empty(), "claude was started");

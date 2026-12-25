@@ -19,6 +19,14 @@ struct Home {
 fn file(p: &Path, n: usize) {
     fs::create_dir_all(p.parent().unwrap()).unwrap();
     fs::write(p, vec![1u8; n]).unwrap();
+    // As the desktops make a trash, whatever this PC's own setting for new folders is.
+    if let Some(top) = p.ancestors().filter(|d| d.file_name().is_some_and(|n| n == "files" || n == "info")).last().filter(|d| d.to_string_lossy().contains("Trash")) {
+        [top, top.parent().unwrap()].iter().for_each(|d| mode(d, 0o755));
+    }
+}
+
+fn mode(p: &Path, mode: u32) {
+    fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
 }
 
 fn home() -> Home {
@@ -49,7 +57,7 @@ fn record(p: &Paths, name: &str, owns: &str) {
 
 fn fake() -> FakeRunner {
     FakeRunner::new()
-        .reply(&["gio", "version"], 0, b"2.80\n", b"")
+        .reply(&["gio", "trash", "--list"], 0, b"trash:///old.txt\t/home/maren/old.txt\n", b"")
         .reply(&["paccache", "-dk2"], 0, &fx("paccache-dk2.txt"), b"")
         .reply(&["paccache", "-duk0"], 0, &fx("paccache-duk0.txt"), b"")
         .reply(&["paccache", "-duk2"], 0, b"==> no candidate packages found for pruning\n", b"")
@@ -107,6 +115,7 @@ fn the_trash_is_never_ticked_and_never_counted_as_safe_to_clear() {
     assert_eq!(store.leftovers_counter().load(std::sync::atomic::Ordering::Relaxed), ticked);
     // Emptying the trash gives space back, but takes nothing off that figure.
     file(&h.p.home.join(".local/share/Trash/files/more"), 50_000);
+    let p = prev(&h, &fake(), &[], &store);
     let r = run(&h, &p.token, &sel(&["trash", "thumbnails"]), &store, &EmptyingRunner(fake(), h.p.home.join(".local/share/Trash/files"))).unwrap();
     let freed = |id: &str| r.iter().find(|x| x.id == id).unwrap().freed;
     assert!(freed("trash") > 50_000 && freed("thumbnails") > 0, "{r:?}");
@@ -150,14 +159,59 @@ fn missing_folders_hidden() {
 }
 
 #[test]
-fn trash_is_hidden_without_a_tool() {
+fn without_a_tool_that_works_the_trash_row_says_what_is_missing() {
     let h = home();
-    let r = FakeRunner::new();
-    let p = prev(&h, &r, &[], &PreviewStore::new(PromptGate::new()));
-    assert!(!p.items.iter().any(|i| i.id == "trash"));
-    let r = FakeRunner::new().reply(&["trash-empty", "--version"], 0, b"", b"");
-    let p = prev(&h, &r, &[], &PreviewStore::new(PromptGate::new()));
-    assert_eq!(item(&p, "trash").commands, ["trash-empty -f"]);
+    let store = PreviewStore::new(PromptGate::new());
+    // gio is there, but not the part of it that knows the trash (gvfs).
+    let r = FakeRunner::new().reply(&["gio", "version"], 0, b"2.80\n", b"").reply(&["gio", "trash", "--list"], 1, b"", b"gio: trash:: Operation not supported\n");
+    let p = prev(&h, &r, &[], &store);
+    let t = item(&p, "trash");
+    let why = t.disabled_reason.as_deref().unwrap();
+    assert!(why.contains("gvfs") && why.contains("trash-cli"), "{why}");
+    assert!(t.size.unwrap() > 8000 && t.commands.is_empty());
+    assert!(run(&h, &p.token, &sel(&["trash"]), &store, &r).is_err(), "it cannot be chosen");
+    // The other tool is used when it is there, and told which folder.
+    let r = r.reply(&["trash-empty", "--help"], 0, b"usage: trash-empty [--trash-dir TRASH_DIR] [-f]\n", b"");
+    let p = prev(&h, &r, &[], &store);
+    assert_eq!(item(&p, "trash").commands, [format!("trash-empty -f --trash-dir={}", h.p.home.join(".local/share/Trash").display())]);
+    assert!(item(&p, "trash").disabled_reason.is_none());
+    // Nothing in the trash and no tool: nothing to say.
+    fs::remove_dir_all(h.p.home.join(".local/share/Trash/files")).unwrap();
+    fs::remove_dir_all(h.p.home.join(".local/share/Trash/info")).unwrap();
+    assert!(!prev(&h, &FakeRunner::new(), &[], &store).items.iter().any(|i| i.id == "trash"));
+}
+
+#[test]
+fn the_trash_of_another_drive_is_in_the_size_exactly_when_the_tool_empties_it() {
+    let h = home();
+    let usb = h.p.home.join("usb/.Trash-1000");
+    let store = trash_store(usb_trash);
+    let home_only = trash_size(&[trash_dir(&h.p)]);
+    let p = prev(&h, &fake(), &[], &store);
+    assert_eq!((item(&p, "trash").size, item(&p, "trash").details.len(), item(&p, "trash").commands.len()), (Some(home_only), 1, 1));
+    file(&usb.join("files/film.mkv"), 300_000);
+    file(&usb.join("info/film.mkv.trashinfo"), 100);
+    let both = trash_size(&[trash_dir(&h.p), usb.clone()]);
+    assert!(both > home_only + 299_000);
+    // gio empties every trash at once, for as long as that takes: with something in two of them it is not used.
+    for list in ["trash:///old.txt\t/x\n".to_string(), gio_names(&usb.join("files/film.mkv"))] {
+        let p = prev(&h, &fake().reply(&["gio", "trash", "--list"], 0, list.as_bytes(), b""), &[], &store);
+        let t = item(&p, "trash");
+        assert!(t.commands.is_empty() && t.disabled_reason.as_deref().unwrap().contains("trash-cli"), "{t:?}");
+        assert_eq!((t.size, t.details.len()), (Some(both), 2));
+    }
+    // The other tool gets each by its name.
+    let r = FakeRunner::new().reply(&["trash-empty", "--help"], 0, b"usage: trash-empty [--trash-dir TRASH_DIR] [-f]\n", b"");
+    let p = prev(&h, &r, &[], &store);
+    assert_eq!((item(&p, "trash").size, item(&p, "trash").commands.len()), (Some(both), 2));
+    assert!(item(&p, "trash").commands[1].ends_with(&format!("--trash-dir={}", usb.display())));
+    // Anybody may write on a drive that keeps no owners: its trash stays, is not in the size, and that is said.
+    mode(&usb, 0o777);
+    let open = trash_store(|p| store::TrashPlaces { no_owners: vec![p.home.join("usb")], ..usb_trash(p) });
+    let p = prev(&h, &r, &[], &open);
+    let t = item(&p, "trash");
+    assert_eq!((t.size, t.commands.len(), t.disabled_reason.as_deref()), (Some(home_only), 1, None));
+    assert!(t.explain.ends_with(&format!(" The trash on {} is left as it is, because other people could change what is in it.", h.p.home.join("usb").display())), "{}", t.explain);
 }
 
 #[test]
@@ -735,9 +789,23 @@ fn trash_runs_the_stored_tool_and_says_so_in_the_commands() {
     assert_eq!(item(&p, "trash").commands, ["gio trash --empty"]);
     let d = describe(&p.token, &sel(&["trash"]), &store).unwrap();
     assert_eq!((d[0].commands.clone(), d[0].prompts), (vec!["gio trash --empty".to_string()], 0));
+    let shown = item(&p, "trash").size.unwrap();
+    let r = EmptyingRunner(r, h.p.home.join(".local/share/Trash/files"));
     let res = run(&h, &p.token, &sel(&["trash"]), &store, &r).unwrap();
-    assert!(res[0].ok);
-    assert!(r.calls().contains(&vec!["gio".to_string(), "trash".to_string(), "--empty".to_string()]));
+    let info = guard::measure(&h.p.home.join(".local/share/Trash/info")).total;
+    assert!(res[0].ok && res[0].freed == shown - info, "what was shown is what went: {res:?}");
+    assert!(r.0.calls().contains(&vec!["gio".to_string(), "trash".to_string(), "--empty".to_string()]));
+}
+
+#[test]
+fn a_trash_tool_that_says_done_and_leaves_things_is_not_believed() {
+    let h = home();
+    let store = PreviewStore::new(PromptGate::new());
+    let r = fake();
+    let p = prev(&h, &r, &[], &store);
+    let res = run(&h, &p.token, &sel(&["trash"]), &store, &r).unwrap();
+    assert!(!res[0].ok && res[0].freed == 0, "{res:?}");
+    assert_eq!(res[0].message, "1 thing could not be removed and is still in the trash.");
 }
 
 #[test]
@@ -820,6 +888,29 @@ fn partly_failed_removal_is_not_ok_and_keeps_the_freed_space() {
     assert!(res[0].message.starts_with("Partly done — ") && res[0].message.contains("could not be removed"), "{}", res[0].message);
     let log = fs::read_to_string(actionlog::log_path(&h.p)).unwrap();
     assert!(log.contains("\"ok\":false"));
+}
+
+#[test]
+fn what_went_is_written_down_when_only_a_part_did_and_what_changed_tells_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = home();
+    let store = PreviewStore::new(PromptGate::new()).with_hooks(store::Hooks { snapshots: |_, _| Some(vec![shelf_on(&std::env::temp_dir().to_string_lossy())]), ..Default::default() });
+    let locked = h.p.home.join(".cache/thumbnails/locked");
+    file(&locked.join("stuck"), 4096);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    let r = fake();
+    let p = prev(&h, &r, &[], &store);
+    let res = run(&h, &p.token, &sel(&["thumbnails"]), &store, &r).unwrap().remove(0);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    let entry = log_lines(&h).remove(0);
+    let wrote = |held| format!("Removed {}. {} Partly done \u{2014} 1 thing could not be removed.", crate::size::bytes(res.freed), held::sentence(held));
+    assert_eq!((entry.freed_bytes, entry.ok, entry.message.clone()), (0, false, wrote(Held::May)));
+    for held in [Held::May, Held::Yes, Held::Unknown] {
+        let e = actionlog::ActionEntry { message: wrote(held), ..entry.clone() };
+        let told = crate::changes::actions::action_events(std::slice::from_ref(&e), e.time - 1, e.time + 1).remove(0);
+        assert!(told.title.starts_with("Partly cleaned: "), "{}", told.title);
+        assert_eq!(told.detail, wrote(held).replace("Partly done \u{2014} ", ""));
+    }
 }
 
 #[test]
@@ -958,16 +1049,6 @@ fn a_missing_tool_disables_its_row_with_a_plain_reason() {
         assert!(item(&p, id).disabled_reason.as_deref().unwrap().contains("pkexec"), "{id}");
     }
     assert!(item(&p, "thumbnails").disabled_reason.is_none());
-}
-
-#[test]
-fn the_trash_size_is_marked_at_least_and_read_tools_run_in_the_c_locale() {
-    let h = home();
-    let r = fake();
-    let store = PreviewStore::new(PromptGate::new());
-    let p = prev(&h, &r, &[], &store);
-    assert!(item(&p, "trash").at_least && !item(&p, "trash").upper_bound);
-    assert!(!item(&p, "thumbnails").at_least);
 }
 
 #[test]
@@ -1117,50 +1198,482 @@ fn a_trash_that_holds_a_model_is_not_emptied() {
     assert!(item(&prev(&h, &r, &[], &store), "trash").disabled_reason.is_none());
 }
 
+/// Stand-ins for the trash tools that are really run (by `sh`), write down each argument they get, and empty what
+/// the real ones would: `trash-empty` the folders named to it, or every trash there is when none is named. The file
+/// `meanwhile` is what somebody else does right after the first folder was emptied.
+struct Tools {
+    dir: tempfile::TempDir,
+    others: FakeRunner,
+}
+impl Tools {
+    fn new(h: &Home, others: FakeRunner) -> Tools {
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!(
+            "for a in \"$@\"; do printf '[%s]' \"$a\"; done >> '{log}'; echo >> '{log}'
+case \"$1\" in --help) echo 'usage: trash-empty [-h] [--trash-dir TRASH_DIR] [-i] [-f] [days]'; exit 0;; esac
+named=0
+for a in \"$@\"; do case \"$a\" in --trash-dir=*) named=1; rm -rf -- \"${{a#--trash-dir=}}\"/files/* \"${{a#--trash-dir=}}\"/info/*; [ ! -f '{dir}/meanwhile' ] || {{ . '{dir}/meanwhile'; rm '{dir}/meanwhile'; }};; esac; done
+[ $named = 1 ] || rm -rf -- '{home}'/.local/share/Trash/files/* '{home}'/*/.Trash*/files/* '{home}'/*/.Trash/*/files/*
+",
+            dir = dir.path().display(),
+            log = dir.path().join("log").display(),
+            home = h.p.home.display()
+        );
+        fs::write(dir.path().join("trash-empty"), script).unwrap();
+        Tools { dir, others }
+    }
+    /// What it was started with to delete something, one line for each time.
+    fn deletions(&self) -> Vec<String> {
+        fs::read_to_string(self.dir.path().join("log")).unwrap_or_default().lines().filter(|l| *l != "[--help]" && *l != "[--version]").map(String::from).collect()
+    }
+}
+impl Runner for Tools {
+    fn run(&self, a: &[String]) -> std::io::Result<crate::runner::Output> {
+        if a[0] != "trash-empty" {
+            return self.others.run(a);
+        }
+        let mut v = vec!["/bin/sh".to_string(), self.dir.path().join("trash-empty").display().to_string()];
+        v.extend(a[1..].iter().cloned());
+        crate::runner::RealRunner.run(&v)
+    }
+    fn stream(&self, a: &[String]) -> std::io::Result<crate::runner::StreamHandle> {
+        self.others.stream(a)
+    }
+}
+
+fn usb_trash(p: &Paths) -> store::TrashPlaces {
+    store::TrashPlaces { look: vec![trash_dir(p), p.home.join("usb/.Trash-1000")], ..Default::default() }
+}
+
+/// The line with which `gio trash --list` names a thing in a trash that is not the home one.
+fn gio_names(file: &Path) -> String {
+    format!("trash:///{}\t/x/there\n", file.display().to_string().replace('/', "%5C").replace(' ', "%2520"))
+}
+
+fn emptied(r: &FakeRunner) -> bool {
+    r.calls().iter().any(|c| c.iter().any(|a| a == "--empty" || a == "-f"))
+}
+
+#[test]
+fn the_trash_tool_is_never_started_without_a_folder_to_empty() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = home();
+    // The only trash is in a shared folder where anybody may remove what others put in: no tool may be sent there.
+    let shared = h.p.home.join("usb/.Trash/1000");
+    file(&shared.join("files/kept.txt"), 5000);
+    fs::set_permissions(h.p.home.join("usb/.Trash"), fs::Permissions::from_mode(0o777)).unwrap();
+    let store = trash_store(|p| store::TrashPlaces { look: vec![p.home.join("usb/.Trash/1000")], ..Default::default() });
+    let r = Tools::new(&h, FakeRunner::new());
+    let p = prev(&h, &r, &[], &store);
+    let t = item(&p, "trash");
+    assert!(t.commands.is_empty(), "{:?}", t.commands);
+    let why = t.disabled_reason.as_deref().unwrap();
+    assert!(!why.contains("gvfs"), "a tool is there: {why}");
+    assert!(run(&h, &p.token, &sel(&["trash"]), &store, &r).is_err());
+    assert_eq!(r.deletions(), [""; 0]);
+    // The folder was fit when the list was made, and is not any more.
+    fs::set_permissions(h.p.home.join("usb/.Trash"), fs::Permissions::from_mode(0o1777)).unwrap();
+    let p = prev(&h, &r, &[], &store);
+    assert_eq!(item(&p, "trash").commands, [format!("trash-empty -f --trash-dir={}", shared.display())]);
+    fs::set_permissions(h.p.home.join("usb/.Trash"), fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(run(&h, &p.token, &sel(&["trash"]), &store, &r).unwrap()[0].skipped);
+    assert_eq!(r.deletions(), [""; 0]);
+    assert!(shared.join("files/kept.txt").exists() && h.p.home.join(".local/share/Trash/files/old.txt").exists());
+}
+
+#[test]
+fn only_the_folders_that_were_shown_are_handed_to_the_trash_tool() {
+    let h = home();
+    let (store, r) = (trash_store(usb_trash), Tools::new(&h, FakeRunner::new()));
+    let p = prev(&h, &r, &[], &store);
+    // A drive with a trash of its own is plugged in while the question is open.
+    let usb = h.p.home.join("usb/.Trash-1000");
+    file(&usb.join("files/film.mkv"), 5000);
+    let res = run(&h, &p.token, &sel(&["trash"]), &store, &r).unwrap();
+    assert!(res[0].ok && res[0].freed > 8000, "{res:?}");
+    assert_eq!(r.deletions(), [format!("[-f][--trash-dir={}]", h.p.home.join(".local/share/Trash").display())]);
+    assert!(usb.join("files/film.mkv").exists() && !h.p.home.join(".local/share/Trash/files/old.txt").exists());
+    // Shown this time: both are named, each as one argument.
+    file(&h.p.home.join(".local/share/Trash/files/next.txt"), 10);
+    let p = prev(&h, &r, &[], &store);
+    assert_eq!(item(&p, "trash").commands, [&trash_dir(&h.p), &usb].map(|d| format!("trash-empty -f --trash-dir={}", d.display())));
+    run(&h, &p.token, &sel(&["trash"]), &store, &r).unwrap();
+    assert_eq!(r.deletions()[1..], [&trash_dir(&h.p), &usb].map(|d| format!("[-f][--trash-dir={}]", d.display())), "one after the other");
+    assert!(!usb.join("files/film.mkv").exists());
+}
+
+/// The home trash and one on a drive, both shown, and what is put into the second while the first is emptied.
+fn two_trashes(h: &Home) -> (PathBuf, PathBuf) {
+    let usb = h.p.home.join("usb/.Trash-1000");
+    file(&usb.join("files/film.mkv"), 5000);
+    file(&usb.join("info/film.mkv.trashinfo"), 100);
+    (trash_dir(&h.p), usb)
+}
+
+#[test]
+fn two_trashes_on_one_drive_are_named_apart() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = home();
+    let (_, usb) = two_trashes(&h);
+    let shared = h.p.home.join("usb/.Trash/1000");
+    file(&shared.join("files/song.ogg"), 700);
+    file(&shared.join("info/song.ogg.trashinfo"), 50);
+    fs::set_permissions(h.p.home.join("usb/.Trash"), fs::Permissions::from_mode(0o1777)).unwrap();
+    let store = trash_store(|p| store::TrashPlaces { look: vec![trash_dir(p), p.home.join("usb/.Trash-1000"), p.home.join("usb/.Trash/1000")], ..Default::default() });
+    let r = Tools::new(&h, FakeRunner::new());
+    let p = prev(&h, &r, &[], &store);
+    file(&usb.join("files/letter.txt"), 10);
+    let res = run(&h, &p.token, &sel(&["trash"]), &store, &r).unwrap();
+    let say = format!("Emptied: the trash in your home folder, the trash {}. Not emptied: the trash {}. ", shared.display(), usb.display());
+    assert!(res[0].message.starts_with(&say) && usb.join("files/film.mkv").exists(), "{res:?}");
+}
+
+fn last_log(h: &Home) -> ActionEntryView {
+    let text = fs::read_to_string(actionlog::log_path(&h.p)).unwrap();
+    let e: actionlog::ActionEntry = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    (e.ok, e.freed_bytes, e.message)
+}
+type ActionEntryView = (bool, u64, String);
+
+#[test]
+fn what_is_put_into_the_second_trash_while_the_first_is_emptied_stays() {
+    let h = home();
+    let (own, usb) = two_trashes(&h);
+    let (store, r) = (trash_store(usb_trash), Tools::new(&h, FakeRunner::new()));
+    let p = prev(&h, &r, &[], &store);
+    let first = trash_size(std::slice::from_ref(&own));
+    fs::write(r.dir.path().join("meanwhile"), format!("echo new > '{0}/files/letter.txt'; echo x > '{0}/info/letter.txt.trashinfo'\n", usb.display())).unwrap();
+    let res = run(&h, &p.token, &sel(&["trash"]), &store, &r).unwrap();
+    assert!(usb.join("files/letter.txt").exists() && usb.join("files/film.mkv").exists() && !own.join("files/old.txt").exists(), "{res:?}");
+    assert_eq!(r.deletions(), [format!("[-f][--trash-dir={}]", own.display())]);
+    assert!(!res[0].ok && !res[0].skipped && res[0].freed == first, "{res:?}");
+    assert_eq!(res[0].message, format!("Emptied: the trash in your home folder. Not emptied: the trash on {}. It holds something now that this list did not show. Press \"Measure again\" to see it.", h.p.home.join("usb").display()));
+    assert_eq!(last_log(&h), (false, first, res[0].message.clone()));
+}
+
+#[test]
+fn what_is_trashed_while_that_trash_is_emptied_is_not_called_left_behind() {
+    // The real tool leaves alone what got its record after the tool had read the list of records.
+    let h = home();
+    let (store, r) = (PreviewStore::new(PromptGate::new()), Tools::new(&h, FakeRunner::new()));
+    let own = trash_dir(&h.p);
+    let p = prev(&h, &r, &[], &store);
+    let size = item(&p, "trash").size.unwrap();
+    fs::write(r.dir.path().join("meanwhile"), format!("head -c 90000 /dev/zero > '{0}/files/letter.txt'; echo x > '{0}/info/letter.txt.trashinfo'\n", own.display())).unwrap();
+    let res = run(&h, &p.token, &sel(&["trash"]), &store, &r).unwrap();
+    assert_eq!((res[0].ok, res[0].freed, res[0].message.as_str()), (true, size, "Done."));
+    assert!(own.join("files/letter.txt").exists());
+}
+
+#[test]
+fn what_comes_in_at_the_end_of_the_last_look_is_seen() {
+    type Change = fn(&Path);
+    let changes: [(&str, Change); 5] = [
+        ("a record", |t| file(&t.join("info/new.txt.trashinfo"), 10)),
+        ("a thing without a record", |t| file(&t.join("files/new.txt"), 10)),
+        ("into a folder that is in the trash", |t| file(&t.join("files/folder/new.txt"), 10)),
+        ("other words in a file", |t| {
+            fs::File::options().write(true).open(t.join("files/old.txt")).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+        }),
+        ("a folder that others may change now", |t| mode(&t.join("files"), 0o777)),
+    ];
+    for (what, change) in changes {
+        for gio in [false, true] {
+            let h = home();
+            let t = trash_dir(&h.p);
+            file(&t.join("files/folder/a.txt"), 10);
+            let r = Tools::new(&h, fake());
+            let r: &dyn Runner = if gio { &r.others } else { &r };
+            let store = PreviewStore::new(PromptGate::new());
+            let p = prev(&h, r, &[], &store);
+            let at = t.clone();
+            contents::AFTER_THE_WALK.with(|f| f.set(Some(Box::new(move || change(&at)))));
+            let res = run(&h, &p.token, &sel(&["trash"]), &store, r).unwrap();
+            assert!(res[0].skipped && t.join("files/old.txt").exists() && t.join("files/folder/a.txt").exists(), "{what}, gio {gio}: {res:?}");
+        }
+    }
+}
+
+/// The real `trash-empty`, never without a folder below the made-up home, and with that home as its own. The second
+/// is somebody at work while it runs the first time: waited for before the tool counts as done.
+struct RealTool(PathBuf, std::sync::Mutex<Option<std::thread::JoinHandle<()>>>);
+impl Runner for RealTool {
+    fn run(&self, a: &[String]) -> std::io::Result<crate::runner::Output> {
+        if a[0] != "trash-empty" {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        let named = a.iter().filter(|x| x.strip_prefix("--trash-dir=").is_some_and(|d| Path::new(d).starts_with(&self.0))).count();
+        assert!(a[1..] == ["--help"] || (named > 0 && named + 2 == a.len() && a[1] == "-f"), "{a:?}");
+        let (home, data) = (self.0.display().to_string(), self.0.join(".local/share").display().to_string());
+        let done = crate::runner::RealRunner.run_env(a, &[("HOME", &home), ("XDG_DATA_HOME", &data)]);
+        if a[1] == "-f" {
+            if let Some(other) = self.1.lock().unwrap().take() {
+                other.join().unwrap();
+            }
+        }
+        done
+    }
+    fn stream(&self, _: &[String]) -> std::io::Result<crate::runner::StreamHandle> {
+        Err(std::io::ErrorKind::NotFound.into())
+    }
+}
+/// `None`: the tool is not installed here, and there is nothing to try.
+fn real_tool(h: &Home) -> Option<RealTool> {
+    std::env::split_paths(&std::env::var_os("PATH")?).any(|d| d.join("trash-empty").is_file()).then(|| RealTool(h.p.home.clone(), Default::default()))
+}
+
+#[test]
+fn the_real_tool_leaves_what_came_into_the_second_trash_meanwhile() {
+    let h = home();
+    let Some(r) = real_tool(&h) else { return };
+    let (own, usb) = two_trashes(&h);
+    for n in 0..3000 {
+        file(&own.join(format!("files/{n}")), 1);
+        file(&own.join(format!("info/{n}.trashinfo")), 1);
+    }
+    let store = trash_store(usb_trash);
+    let p = prev(&h, &r, &[], &store);
+    assert_eq!(item(&p, "trash").disabled_reason, None);
+    let count = |d: &Path| fs::read_dir(d).map_or(0, |r| r.count());
+    let (info, late) = (own.join("info"), usb.clone());
+    let all = count(&info);
+    *r.1.lock().unwrap() = Some(std::thread::spawn(move || {
+        while count(&info) == all {
+            std::thread::yield_now();
+        }
+        file(&late.join("info/letter.txt.trashinfo"), 10);
+        file(&late.join("files/letter.txt"), 10);
+    }));
+    let res = run(&h, &p.token, &sel(&["trash"]), &store, &r).unwrap();
+    assert!(usb.join("files/letter.txt").exists() && usb.join("files/film.mkv").exists(), "{res:?}");
+    assert_eq!((count(&own.join("files")), count(&own.join("info"))), (0, 0));
+    assert!(!res[0].ok && !res[0].skipped && res[0].message.starts_with("Emptied: the trash in your home folder. Not emptied:"), "{res:?}");
+}
+
+#[test]
+fn the_real_tool_is_not_started_when_something_came_in_at_the_end_of_the_look() {
+    let h = home();
+    let Some(r) = real_tool(&h) else { return };
+    let own = trash_dir(&h.p);
+    let store = PreviewStore::new(PromptGate::new());
+    let p = prev(&h, &r, &[], &store);
+    let at = own.clone();
+    contents::AFTER_THE_WALK.with(|f| {
+        f.set(Some(Box::new(move || {
+            file(&at.join("info/letter.txt.trashinfo"), 10);
+            file(&at.join("files/letter.txt"), 10);
+        })))
+    });
+    let res = run(&h, &p.token, &sel(&["trash"]), &store, &r).unwrap();
+    assert!(own.join("files/letter.txt").exists() && own.join("files/old.txt").exists() && res[0].skipped, "{res:?}");
+    // Shown, it goes.
+    let p = prev(&h, &r, &[], &store);
+    let res = run(&h, &p.token, &sel(&["trash"]), &store, &r).unwrap();
+    assert_eq!((res[0].ok, res[0].message.as_str(), fs::read_dir(own.join("files")).unwrap().count()), (true, "Done.", 0));
+}
+
+#[test]
+fn a_trash_that_others_can_change_is_not_emptied() {
+    let change: [(&str, u32); 5] = [("", 0o775), ("", 0o757), ("files", 0o775), ("info", 0o777), ("info", 0o1777)];
+    for (part, bits) in change {
+        for gio in [false, true] {
+            let h = home();
+            let r = Tools::new(&h, fake());
+            let r: &dyn Runner = if gio { &r.others } else { &r };
+            let store = PreviewStore::new(PromptGate::new());
+            let early = prev(&h, r, &[], &store);
+            let at = if part.is_empty() { trash_dir(&h.p) } else { trash_dir(&h.p).join(part) };
+            mode(&at, bits);
+            assert!(run(&h, &early.token, &sel(&["trash"]), &store, r).unwrap()[0].skipped, "{part} {bits:o}");
+            let p = prev(&h, r, &[], &store);
+            let t = item(&p, "trash");
+            assert_eq!(t.disabled_reason.as_deref(), Some(&*format!("Other people could change what is in {}, so Lunaris will not empty the trash. You can empty it in your file manager.", at.display())), "{part} {bits:o}");
+            assert!(t.commands.is_empty() && t.size.unwrap() > 8000);
+            assert!(trash_dir(&h.p).join("files/old.txt").exists());
+        }
+    }
+}
+
+#[test]
+fn a_trash_with_more_in_it_than_was_shown_is_not_emptied() {
+    type Change = fn(&Path);
+    let changes: [(&str, Change); 5] = [
+        ("a new thing", |t| file(&t.join("files/new.txt"), 10)),
+        ("a new thing deep inside", |t| file(&t.join("files/folder/deep/new.txt"), 10)),
+        ("a new record", |t| file(&t.join("info/new.txt.trashinfo"), 10)),
+        ("another file under the same name", |t| {
+            file(&t.join("other"), 8000);
+            fs::rename(t.join("other"), t.join("files/old.txt")).unwrap();
+        }),
+        ("the same file with other words in it", |t| {
+            let f = t.join("files/old.txt");
+            fs::write(&f, vec![2u8; 8000]).unwrap();
+            fs::File::options().write(true).open(&f).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+        }),
+    ];
+    for (what, change) in changes {
+        for gio in [true, false] {
+            let h = home();
+            let t = h.p.home.join(".local/share/Trash");
+            file(&t.join("files/folder/deep/a.txt"), 10);
+            let store = PreviewStore::new(PromptGate::new());
+            let r = Tools::new(&h, fake());
+            let r: &dyn Runner = if gio { &r.others } else { &r };
+            let p = prev(&h, r, &[], &store);
+            change(&t);
+            let res = run(&h, &p.token, &sel(&["trash"]), &store, r).unwrap();
+            assert!(res[0].skipped && res[0].message.contains("did not show"), "{what}: {res:?}");
+            assert!(t.join("files/folder/deep/a.txt").exists() && t.join("files/old.txt").exists(), "{what}");
+        }
+    }
+    // Less than was shown is no reason.
+    let h = home();
+    let t = h.p.home.join(".local/share/Trash");
+    file(&t.join("files/folder/a.txt"), 10);
+    file(&t.join("files/folder/b.txt"), 10);
+    let (store, r) = (PreviewStore::new(PromptGate::new()), Tools::new(&h, FakeRunner::new()));
+    let p = prev(&h, &r, &[], &store);
+    fs::remove_file(t.join("files/folder/b.txt")).unwrap();
+    assert!(run(&h, &p.token, &sel(&["trash"]), &store, &r).unwrap()[0].ok);
+}
+
+#[test]
+fn gio_is_not_started_when_another_trash_came_in_since() {
+    let h = home();
+    let store = trash_store(usb_trash);
+    let p = prev(&h, &fake(), &[], &store);
+    let film = h.p.home.join("usb/.Trash-1000/files/film.mkv");
+    file(&film, 5000);
+    let now = fake().reply(&["gio", "trash", "--list"], 0, format!("trash:///old.txt\t/x\n{}", gio_names(&film)).as_bytes(), b"");
+    let res = run(&h, &p.token, &sel(&["trash"]), &store, &now).unwrap();
+    assert!(res[0].skipped && res[0].message.contains("more than one drive"), "{res:?}");
+    assert!(!emptied(&now));
+    // The same when gio does not name it (yet).
+    let p = {
+        fs::rename(film.parent().unwrap(), h.p.home.join("away")).unwrap();
+        prev(&h, &fake(), &[], &store)
+    };
+    fs::rename(h.p.home.join("away"), film.parent().unwrap()).unwrap();
+    let now = fake();
+    assert!(run(&h, &p.token, &sel(&["trash"]), &store, &now).unwrap()[0].skipped && !emptied(&now));
+    // It comes in while the home trash is read.
+    fs::remove_dir_all(film.parent().unwrap()).unwrap();
+    let p = prev(&h, &fake(), &[], &store);
+    let late = film.clone();
+    contents::AFTER_THE_WALK.with(|f| f.set(Some(Box::new(move || file(&late, 10)))));
+    let res = run(&h, &p.token, &sel(&["trash"]), &store, &now).unwrap();
+    assert!(res[0].skipped && res[0].message.contains("changed") && !emptied(&now), "{res:?}");
+}
+
+#[test]
+fn a_trash_that_gio_would_empty_on_a_far_away_drive_keeps_it_from_being_used() {
+    let h = home();
+    let store = trash_store(|p| store::TrashPlaces { look: vec![trash_dir(p)], far: vec!["/mnt/nas".into(), "/mnt/ssh".into()], ..Default::default() });
+    let there = |file: &str| fake().reply(&["gio", "trash", "--list"], 0, gio_names(Path::new(file)).as_bytes(), b"");
+    let shown = |r: &dyn Runner| item(&prev(&h, r, &[], &store), "trash").clone();
+    let t = shown(&there("/mnt/nas/.Trash-1000/files/film.mkv"));
+    let why = t.disabled_reason.as_deref().unwrap();
+    assert!(why.contains("/mnt/nas") && !why.contains("/mnt/ssh") && t.commands.is_empty(), "{why}");
+    // Nothing there: nothing would go that is not shown.
+    let t = shown(&fake());
+    assert!(t.disabled_reason.is_none() && !t.at_least, "{t:?}");
+    // Something is put there while the question is open.
+    let p = prev(&h, &fake(), &[], &store);
+    let now = there("/mnt/ssh/.Trash-1000/files/a");
+    let res = run(&h, &p.token, &sel(&["trash"]), &store, &now).unwrap();
+    assert!(res[0].skipped && res[0].message.contains("/mnt/ssh") && !emptied(&now), "{res:?}");
+    // The other tool can be told to leave it, and says so.
+    let t = shown(&Tools::new(&h, there("/mnt/nas/.Trash-1000/files/film.mkv")));
+    assert!(t.disabled_reason.is_none() && t.explain.ends_with(" A trash on /mnt/nas and /mnt/ssh is left as it is."), "{t:?}");
+}
+
+#[test]
+fn a_very_full_trash_is_counted_by_lunaris_itself() {
+    let h = home();
+    let store = trash_store(usb_trash);
+    file(&trash_dir(&h.p).join("files/film.mkv"), 300_000);
+    // More than Lunaris keeps of an answer.
+    let many = "trash:///some%20thing%20with%20a%20rather%20long%20name.txt\t/home/maren/there\n".repeat(60_000);
+    let r = fake().reply(&["gio", "trash", "--list"], 0, many.as_bytes(), b"");
+    let p = prev(&h, &r, &[], &store);
+    let t = item(&p, "trash");
+    assert_eq!((t.disabled_reason.as_deref(), t.upper_bound, t.size), (None, true, Some(trash_size(&usb_trash(&h.p).look))));
+    assert_eq!(t.details.len(), 2);
+    file(&trash_dir(&h.p).join("files/new.mkv"), 10);
+    let res = run(&h, &p.token, &sel(&["trash"]), &store, &r).unwrap();
+    assert!(res[0].skipped && res[0].message.contains("did not show") && !emptied(&r), "{res:?}");
+    // As it was shown, it is emptied.
+    fs::remove_file(trash_dir(&h.p).join("files/new.mkv")).unwrap();
+    let p = prev(&h, &r, &[], &store);
+    run(&h, &p.token, &sel(&["trash"]), &store, &r).unwrap();
+    assert!(emptied(&r));
+    // The trash of a drive may be named in the part that was cut off.
+    let again = prev(&h, &r, &[], &store);
+    file(&h.p.home.join("usb/.Trash-1000/files/film.mkv"), 10);
+    assert!(run(&h, &again.token, &sel(&["trash"]), &store, &r).unwrap()[0].skipped);
+    assert!(item(&prev(&h, &r, &[], &store), "trash").disabled_reason.as_deref().unwrap().contains("trash-cli"));
+    // With a drive that is not looked at, nobody can tell what is in that part.
+    fs::remove_dir_all(h.p.home.join("usb")).unwrap();
+    let far = trash_store(|p| store::TrashPlaces { far: vec!["/mnt/nas".into()], ..usb_trash(p) });
+    assert!(item(&prev(&h, &r, &[], &far), "trash").disabled_reason.as_deref().unwrap().contains("/mnt/nas"));
+}
+
+#[test]
+fn a_trash_that_is_a_link_is_never_emptied() {
+    for part in ["", "files", "info"] {
+        for gio in [true, false] {
+            let h = home();
+            let (trash, away) = (h.p.home.join(".local/share/Trash"), h.p.home.join("precious"));
+            for d in ["files", "info"] {
+                file(&away.join(d).join("letter.txt"), 5000);
+            }
+            file(&away.join("letter.txt"), 5000);
+            let r = Tools::new(&h, fake());
+            let r: &dyn Runner = if gio { &r.others } else { &r };
+            let store = PreviewStore::new(PromptGate::new());
+            let early = prev(&h, r, &[], &store);
+            let at = if part.is_empty() { trash.clone() } else { trash.join(part) };
+            fs::rename(&at, h.p.home.join("moved")).unwrap();
+            std::os::unix::fs::symlink(&away, &at).unwrap();
+            // It became one after the list was shown.
+            let res = run(&h, &early.token, &sel(&["trash"]), &store, r).unwrap();
+            assert!(res[0].skipped && res[0].message.contains("is a link"), "{part}: {res:?}");
+            let p = prev(&h, r, &[], &store);
+            let t = item(&p, "trash");
+            assert!(t.disabled_reason.as_deref().unwrap().contains("is a link") && t.size.is_none() && t.commands.is_empty(), "{part}: {t:?}");
+            assert!(["files/letter.txt", "info/letter.txt", "letter.txt"].iter().all(|f| away.join(f).exists()), "{part}");
+        }
+    }
+}
+
 fn trash_store(trashes: fn(&Paths) -> store::TrashPlaces) -> PreviewStore {
     PreviewStore::new(PromptGate::new()).with_hooks(store::Hooks { trashes, ..Default::default() })
 }
 
 #[test]
-fn a_trash_that_is_a_link_is_looked_at_where_it_really_is() {
+fn another_trash_that_leads_nowhere_switches_the_trash_off_too() {
     let h = home();
-    let store = PreviewStore::new(PromptGate::new());
-    let trash = h.p.home.join(".local/share/Trash");
-    let real = h.p.home.join("elsewhere/Trash");
-    let m = model(real.join("files/base.gguf"));
-    let why = |store: &PreviewStore| item(&prev(&h, &fake(), &[], store), "trash").disabled_reason.clone();
-    // Only its files folder is a link.
-    fs::remove_dir_all(trash.join("files")).unwrap();
-    std::os::unix::fs::symlink(real.join("files"), trash.join("files")).unwrap();
-    assert!(why(&store).unwrap().contains("holds AI model files"));
-    // The whole trash is one.
-    fs::remove_dir_all(&trash).unwrap();
-    std::os::unix::fs::symlink(&real, &trash).unwrap();
-    assert!(why(&store).unwrap().contains("holds AI model files"));
-    fs::remove_file(m).unwrap();
-    assert_eq!(why(&store), None);
-    // Another trash is a link that leads nowhere (or round in a circle): it cannot be looked at.
-    let broken = trash_store(|p| store::TrashPlaces { look: vec![trash_dir(p), p.home.join("usb/.Trash-1000")], ..Default::default() });
-    assert_eq!(why(&broken), None, "a trash that is not there is no reason");
+    let store = trash_store(usb_trash);
+    let why = || item(&prev(&h, &fake(), &[], &store), "trash").disabled_reason.clone();
+    assert_eq!(why(), None, "a trash that is not there is no reason");
     fs::create_dir_all(h.p.home.join("usb")).unwrap();
     std::os::unix::fs::symlink(h.p.home.join("gone"), h.p.home.join("usb/.Trash-1000")).unwrap();
-    assert!(why(&broken).unwrap().contains("cannot tell"));
+    assert!(why().unwrap().contains("usb/.Trash-1000 is a link"));
 }
 
 #[test]
-fn a_list_of_drives_that_cannot_be_read_switches_the_trash_off_and_a_far_away_drive_is_named() {
+fn a_list_of_drives_that_cannot_be_read_switches_the_trash_off() {
     let h = home();
     let r = fake();
-    let unread = trash_store(|p| store::trash_places(None, 1000, trash_dir(p)));
-    let ok = prev(&h, &r, &[], &trash_store(|p| store::trash_places(Some("/dev/a / ext4 rw 0 0\n"), 1000, trash_dir(p))));
+    let unread = trash_store(|p| store::trash_places(None, store::TrashPlaces::default().me, trash_dir(p)));
+    let ok = prev(&h, &r, &[], &trash_store(|p| store::trash_places(Some("/dev/a / ext4 rw 0 0\n"), store::TrashPlaces::default().me, trash_dir(p))));
     assert_eq!(item(&ok, "trash").disabled_reason, None);
-    assert!(!item(&ok, "trash").explain.contains("look into"));
     assert!(item(&prev(&h, &r, &[], &unread), "trash").disabled_reason.as_deref().unwrap().contains("could not read the list of drives"));
-    let far = prev(&h, &r, &[], &trash_store(|p| store::trash_places(Some("nas:/x /mnt/nas nfs4 rw 0 0\nsrv:/z /mnt/ssh fuse.sshfs rw 0 0\n"), 1000, trash_dir(p))));
-    assert_eq!(item(&far, "trash").disabled_reason, None);
-    assert!(item(&far, "trash").explain.ends_with(" Lunaris does not look into /mnt/nas and /mnt/ssh, where a trash may be emptied too, with any AI model files in it."), "{}", item(&far, "trash").explain);
+    let far = prev(&h, &r, &[], &trash_store(|p| store::trash_places(Some("nas:/x /mnt/nas nfs4 rw 0 0\nsrv:/z /mnt/ssh fuse.sshfs rw 0 0\n"), store::TrashPlaces::default().me, trash_dir(p))));
+    assert_eq!(item(&far, "trash").disabled_reason, None, "gio names nothing there");
     let places = store::trash_places(Some("/dev/a /mnt/win fuseblk rw 0 0\n"), 1000, "/h/u/Trash".into());
     assert_eq!(places.look, ["/h/u/Trash", "/mnt/win/.Trash-1000", "/mnt/win/.Trash/1000"].map(PathBuf::from));
+    assert_eq!((places.no_owners, places.me), (vec![PathBuf::from("/mnt/win")], 1000));
 }
 
 #[test]
@@ -1570,4 +2083,146 @@ fn a_scan_for_running_games_that_runs_out_of_time_refuses() {
     let r = run(&h, &p.token, &sel(&["game:shader:200"]), &store, &fake()).unwrap();
     assert!(r[0].skipped && r[0].message.contains("which games are running"), "{r:?}");
     assert!(s.join("steamapps/shadercache/200/a.bin").exists());
+}
+
+// ---- Flatpak parts ----
+
+use crate::flatparts::{tests::part, Found, Place, FLAG};
+
+/// A made-up Flatpak below the home folder: what it lists, and what its program does.
+struct Flatpak {
+    found: std::sync::Mutex<Found>,
+    status: i32,
+    said: &'static str,
+    /// The references its program leaves where they are.
+    leaves: Vec<&'static str>,
+    calls: std::sync::Mutex<Vec<Vec<String>>>,
+}
+
+fn flatpak(h: &Home, refs: &[(&str, u64)]) -> Flatpak {
+    let at = h.p.home.join("flatpak");
+    let parts = refs.iter().map(|(r, size)| {
+        let dir = at.join(format!("runtime/{r}/c1"));
+        file(&dir.join("files/lib.so"), *size as usize);
+        part(false, &format!("runtime/{r}"), None, None, *size, &dir)
+    });
+    let found = Found { library: true, parts: parts.collect(), places: vec![Place { user: false, main: true, path: at }] };
+    Flatpak { found: found.into(), status: 0, said: "", leaves: vec![], calls: Default::default() }
+}
+
+impl Runner for Flatpak {
+    fn run(&self, argv: &[String]) -> std::io::Result<crate::runner::Output> {
+        let out = |status, stdout: Vec<u8>, err: &str| Ok(crate::runner::Output { status, stdout, stderr: err.as_bytes().to_vec() });
+        if argv.get(1).is_some_and(|a| a == FLAG) {
+            return out(0, serde_json::to_vec(&*self.found.lock().unwrap()).unwrap(), "");
+        }
+        if argv[0] != "flatpak" {
+            return fake().run(argv);
+        }
+        self.calls.lock().unwrap().push(argv.to_vec());
+        for p in self.found.lock().unwrap().parts.iter().filter(|p| argv.contains(&p.reference) && !self.leaves.iter().any(|l| p.reference.contains(l))) {
+            fs::remove_dir_all(&p.dir).unwrap();
+        }
+        out(self.status, vec![], self.said)
+    }
+    fn stream(&self, _: &[String]) -> std::io::Result<crate::runner::StreamHandle> {
+        unreachable!()
+    }
+}
+
+const PLATFORM: &str = "org.example.Platform/x86_64/40";
+const GRAPHICS: &str = "org.freedesktop.Platform.GL.default/x86_64/25.08";
+
+#[test]
+fn flatpak_parts_are_the_owners_choice_and_the_sum_is_a_ceiling() {
+    let h = home();
+    let store = PreviewStore::new(PromptGate::new());
+    assert!(!prev(&h, &fake(), &[], &store).items.iter().any(|i| i.id == "flatpak-parts"), "no Flatpak, no row");
+    let f = flatpak(&h, &[(PLATFORM, 40_000), (GRAPHICS, 90_000)]);
+    let p = prev(&h, &f, &[], &store);
+    let i = item(&p, "flatpak-parts");
+    assert_eq!((i.tier, i.ticked_by_default, i.size, i.upper_bound, i.prompts), (Tier::Choice, false, Some(130_000), true, 0));
+    assert!(i.disabled_reason.is_none() && i.explain.ends_with("when an app needs them."));
+    let d = &i.details[0];
+    assert_eq!((d.name.as_str(), d.size, d.key.as_deref(), d.note.as_deref()), ("org.freedesktop.Platform.GL.default 25.08", 90_000, Some("system:runtime/org.freedesktop.Platform.GL.default/x86_64/25.08"), Some("org.freedesktop.Platform.GL.default 25.08 (x86_64)")));
+    assert_eq!(i.commands, [format!("flatpak uninstall --system --noninteractive -y --no-related -- runtime/{GRAPHICS} runtime/{PLATFORM}")]);
+    assert!(f.calls.lock().unwrap().is_empty(), "looking removes nothing");
+    let none = flatpak(&h, &[]);
+    assert_eq!(item(&prev(&h, &none, &[], &store), "flatpak-parts").disabled_reason.as_deref(), Some("Nothing to clean right now."));
+    let odd = fake().reply(&["/proc/self/exe"], 1, b"", b"");
+    assert!(item(&prev(&h, &odd, &[], &store), "flatpak-parts").disabled_reason.as_deref().unwrap().contains("could not read"));
+}
+
+#[test]
+fn only_the_ticked_flatpak_parts_go() {
+    let h = home();
+    let store = PreviewStore::new(PromptGate::new());
+    let f = flatpak(&h, &[(PLATFORM, 40_000), (GRAPHICS, 90_000)]);
+    let p = prev(&h, &f, &[], &store);
+    let one = |exclude: &str| vec![Selection { id: "flatpak-parts".into(), exclude: vec![exclude.to_string()] }];
+    assert!(describe(&p.token, &one("system:runtime/org.example.Other/x86_64/1"), &store).unwrap_err().contains("was not in the list"));
+    let ticked = one(&format!("system:runtime/{GRAPHICS}"));
+    let d = describe(&p.token, &ticked, &store).unwrap().remove(0);
+    assert_eq!((d.commands, d.prompts), (vec![format!("flatpak uninstall --system --noninteractive -y --no-related -- runtime/{PLATFORM}")], 0));
+    let r = run(&h, &p.token, &ticked, &store, &f).unwrap().remove(0);
+    assert!(r.ok && r.message == "Done. The size is approximate." && r.freed >= 40_000 && r.freed < 90_000, "{r:?}");
+    assert_eq!(f.calls.lock().unwrap().len(), 1);
+    assert!(h.p.home.join(format!("flatpak/runtime/{GRAPHICS}/c1")).exists() && !h.p.home.join(format!("flatpak/runtime/{PLATFORM}/c1")).exists());
+    let log = fs::read_to_string(actionlog::log_path(&h.p)).unwrap();
+    assert!(log.contains(&format!("flatpak-parts: system:runtime/{PLATFORM}")) && !log.contains(GRAPHICS), "{log}");
+}
+
+#[test]
+fn a_flatpak_part_that_is_needed_updated_or_in_the_middle_of_something_stays() {
+    let h = home();
+    let store = PreviewStore::new(PromptGate::new());
+    let f = flatpak(&h, &[(PLATFORM, 40_000), (GRAPHICS, 90_000), ("org.example.Codecs/x86_64/2", 5000)]);
+    let p = prev(&h, &f, &[], &store);
+    // Since the list was made: an app that runs on the platform, and a new version of the codecs.
+    let meta = h.p.home.join("flatpak/app/org.example.Viewer/x86_64/stable/active/metadata");
+    file(&meta, 1);
+    fs::write(&meta, format!("[Application]\nname=org.example.Viewer\nruntime={PLATFORM}\n")).unwrap();
+    f.found.lock().unwrap().parts[2].dir.set_file_name("c2");
+    let r = run(&h, &p.token, &sel(&["flatpak-parts"]), &store, &f).unwrap().remove(0);
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.message, "Done. The size is approximate. Left alone: org.example.Codecs 2 (it is needed again, or already gone), org.example.Platform 40 (org.example.Viewer runs on it).");
+    assert_eq!(f.calls.lock().unwrap()[0][7..], [format!("runtime/{GRAPHICS}")]);
+    // Flatpak is at work: nothing is started.
+    let hooks = store::Hooks { root: h.p.home.join("pc"), ..Default::default() };
+    file(&hooks.root.join("proc/77/cmdline"), 1);
+    let store = PreviewStore::new(PromptGate::new()).with_hooks(hooks.clone());
+    let p = prev(&h, &f, &[], &store);
+    fs::write(hooks.root.join("proc/77/cmdline"), "flatpak\0update\0").unwrap();
+    let r = run(&h, &p.token, &sel(&["flatpak-parts"]), &store, &f).unwrap().remove(0);
+    assert!(r.skipped && r.message.starts_with("Flatpak is installing"), "{r:?}");
+    assert!(item(&prev(&h, &f, &[], &store), "flatpak-parts").disabled_reason.is_some());
+    assert_eq!(f.calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn what_flatpak_did_not_remove_is_said() {
+    let h = home();
+    let store = PreviewStore::new(PromptGate::new());
+    let go = |f: &Flatpak| {
+        let p = prev(&h, f, &[], &store);
+        run(&h, &p.token, &sel(&["flatpak-parts"]), &store, f).unwrap().remove(0)
+    };
+    let no = Flatpak { status: 1, said: "Info: applications using the runtime\nWarning: something\nError: Failed to uninstall org.example.Platform: Flatpak system operation Uninstall not allowed for user\nerror: There were one or more errors\n", leaves: vec!["org"], ..flatpak(&h, &[(PLATFORM, 40_000)]) };
+    let r = go(&no);
+    assert!(!r.ok && r.freed == 0);
+    assert_eq!(r.message, "The system does not let this account remove parts that are installed for everyone. Nothing was removed.\nError: Failed to uninstall org.example.Platform: Flatpak system operation Uninstall not allowed for user");
+    let half = Flatpak { status: 1, said: "error: boom", leaves: vec!["GL.default"], ..flatpak(&h, &[(PLATFORM, 40_000), (GRAPHICS, 90_000)]) };
+    let r = go(&half);
+    assert!(!r.ok && r.freed >= 40_000 && r.freed < 90_000);
+    assert_eq!(r.message, "Flatpak stopped before it was done. 1 part is still there.\nerror: boom");
+    // "Done" from the tool is not taken for it.
+    let lies = Flatpak { leaves: vec!["org"], ..flatpak(&h, &[(PLATFORM, 40_000)]) };
+    assert!(!go(&lies).ok);
+    // With snapshots of the drive the space is not back yet, and the technical line stays last.
+    let store = PreviewStore::new(PromptGate::new()).with_hooks(store::Hooks { snapshots: |_, _| Some(vec![shelf_on(&std::env::temp_dir().to_string_lossy())]), ..Default::default() });
+    let half = Flatpak { status: 1, said: "error: boom", leaves: vec!["GL.default"], ..flatpak(&h, &[(PLATFORM, 40_000), (GRAPHICS, 90_000)]) };
+    let p = prev(&h, &half, &[], &store);
+    let r = run(&h, &p.token, &sel(&["flatpak-parts"]), &store, &half).unwrap().remove(0);
+    assert_eq!(r.held, Held::May);
+    assert_eq!(r.message, "Flatpak stopped before it was done. 1 part is still there. Your snapshots may still hold it; if so, the space comes back as they are deleted.\nerror: boom");
 }

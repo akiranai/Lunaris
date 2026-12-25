@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { withConversion, worthItems, createAdviceList } from '../js/lib/advicelist.js';
+import { withConversion, worthItems, createAdviceList, cardKey, actionsKey } from '../js/lib/advicelist.js';
 
 const card = (kind, o = {}) => ({ kind, text: `${kind} text`, page: 'overview', severity: 1, ...o });
 
@@ -31,4 +31,16 @@ test('everyone who listens gets the same list at the same moment, and a late ans
   await first;
   list.subscribe((l) => page.push(l.length));
   assert.deepEqual([badge, page], [[2], [2]]);
+});
+
+test('a card whose numbers change is still the same card with the same buttons', () => {
+  const c = (o = {}) => card('drive_full', { page: 'cleanup', page_arg: null, button: 'Open Clean up', why: 'w', can_hide_for_good: false, hide_days: 1, help: true, ...o });
+  const [a, b] = [c({ text: 'It is 91% full.' }), c({ text: 'It is 92% full.', why: 'other', severity: 2 })];
+  assert.equal(cardKey(a), cardKey(b));
+  assert.equal(actionsKey(a), actionsKey(b));
+  // Two alerts at once are two cards; another button is drawn again, on the same card.
+  assert.notEqual(cardKey(card('look_alert', { page: 'history', page_arg: 'metric=cpu_temp' })), cardKey(card('look_alert', { page: 'drives' })));
+  assert.equal(cardKey(a), cardKey(c({ help: false })));
+  assert.notEqual(actionsKey(a), actionsKey(c({ help: false })));
+  assert.notEqual(actionsKey(c({ fans: [{ id: '1', name: 'Fan 1', again: 'x' }] })), actionsKey(c({ fans: [{ id: '2', name: 'Fan 2', again: 'x' }] })));
 });
