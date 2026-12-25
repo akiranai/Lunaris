@@ -145,7 +145,10 @@ pub fn lines(kind: Kind, t: &Threshold, known: &Known) -> Lines {
     let hot = known.limit.and_then(|l| l.held).map(f64::from).or(max).map_or(d.notice, |m| d.notice.min(m));
     let very_hot = max.map_or(d.alarm, |m| d.alarm.min(m));
     let [notice, alarm] = automatic(kind, t);
-    Lines { notice: if notice { hot } else { t.notice }, alarm: if alarm { very_hot } else { t.alarm }, hot, very_hot, at: max.map(|m| m - 2.0) }
+    let alarm = if alarm { very_hot } else { t.alarm };
+    // "Worth a look" is never above "not good": it gives way downwards, so that nothing is told later than chosen.
+    let notice = if notice { hot } else { t.notice }.min(alarm);
+    Lines { notice, alarm, hot, very_hot, at: max.map(|m| m - 2.0) }
 }
 
 fn default_of(kind: Kind) -> Threshold {

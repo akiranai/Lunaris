@@ -231,7 +231,7 @@ fn history_facts_are_worked_out_once_per_five_minutes() {
 
 #[test]
 fn the_hidden_list_has_labels_and_skips_expired_and_unknown() {
-    let h = Hidden { until: [("cleanable".to_string(), NOW + 10), ("slow_start".to_string(), NOW - 1), ("alien".to_string(), i64::MAX)].into(), level: Default::default() };
+    let h = Hidden { until: [("cleanable".to_string(), NOW + 10), ("slow_start".to_string(), NOW - 1), ("alien".to_string(), i64::MAX)].into(), ..Default::default() };
     let v = hidden_list(&h, NOW);
     assert_eq!(v.len(), 1);
     assert_eq!((v[0].kind.as_str(), v[0].label.as_str()), ("cleanable", "Things Clean up can clear"));
@@ -240,7 +240,7 @@ fn the_hidden_list_has_labels_and_skips_expired_and_unknown() {
 #[test]
 fn one_fan_can_be_left_alone_for_good_and_brought_back_while_the_others_stay_watched() {
     use fanwatch::{FanFact, StoppedFan};
-    let stopped = |id: &str, label: &str| StoppedFan { id: id.into(), label: label.into(), part: "the processor".into(), temp_c: 80.0, named: false, very_hot: false, at_top: false, long_rest: false, again: ("the processor", 92.0) };
+    let stopped = |id: &str, label: &str| StoppedFan { id: id.into(), label: label.into(), part: "the processor".into(), temp_c: 80.0, named: false, very_hot: false, at_top: false, long_rest: false, again: ("the processor", 92.0), hot: true, always: false, last_day: None };
     let fact = FanFact { stopped: vec![stopped("nct6799/fan3", "Fan 3"), stopped("nct6799/fan6", "Fan 6")], loud: vec![] };
     let mut st = crate::config::State::default();
     leave_fan_alone(&mut st, "nct6799/fan3", Some("Fan 3".into())).unwrap();
@@ -255,6 +255,57 @@ fn one_fan_can_be_left_alone_for_good_and_brought_back_while_the_others_stay_wat
     show_again(&shared, "fan:nct6799/fan3", 5);
     assert!(shared.state.lock().unwrap().fans_left_alone.is_empty());
     show_again(&shared, "fan:nothing", 5);
+}
+
+
+#[test]
+fn fans_left_alone_under_an_id_that_held_for_one_start_do_not_pile_up() {
+    let mut st = crate::config::State::default();
+    let ids = |st: &crate::config::State| st.fans_left_alone.keys().cloned().collect::<Vec<_>>();
+    for id in ["board/fan2", "hub@hwmon3~one 0005/fan1", "hub@hwmon4~one 0006/fan1"] {
+        leave_fan_alone(&mut st, id, Some("Fan".into())).unwrap();
+    }
+    assert_eq!(ids(&st).len(), 3);
+    leave_fan_alone(&mut st, "hub@hwmon3~two 0005/fan1", Some("Fan".into())).unwrap();
+    assert_eq!(ids(&st), ["board/fan2", "hub@hwmon3~two 0005/fan1"]);
+    leave_fan_alone(&mut st, "board/fan5", Some("Fan".into())).unwrap();
+    assert_eq!(ids(&st).len(), 3);
+}
+
+#[test]
+fn not_now_on_a_dead_fan_does_not_hide_the_next_one_that_dies() {
+    use fanwatch::{FanFact, StoppedFan};
+    let dead = |n: u8| StoppedFan { id: format!("board/fan{n}"), label: format!("Fan {n}"), part: "the processor".into(), temp_c: 45.0, named: false, very_hot: false, at_top: false, long_rest: false, again: ("the processor", 92.0), hot: false, always: true, last_day: None };
+    let shown = |h: &Hidden, fans: &[u8], now: i64| cards(&Facts { fans: Some(&FanFact { stopped: fans.iter().map(|n| dead(*n)).collect(), loud: vec![] }), ..Default::default() }, h, now).into_iter().find(|c| c.kind == "fan_stopped");
+    let card = shown(&Hidden::default(), &[2, 3], NOW).unwrap();
+    assert_eq!(card.about, ["board/fan2", "board/fan3"]);
+    let put_away = |about: Vec<String>| {
+        let mut h = Hidden::default();
+        h.hide("fan_stopped", false, NOW, card.severity).unwrap();
+        h.spoke_of("fan_stopped", about);
+        h
+    };
+    let h = put_away(card.about.clone());
+    assert!(shown(&h, &[2, 3], NOW + 60).is_none() && shown(&h, &[3], NOW + 60).is_none());
+    // Another one stops an hour later: the card is back, with all of them.
+    assert_eq!(shown(&h, &[2, 3, 4], NOW + 3600).unwrap().about.len(), 3);
+    assert!(shown(&h, &[4], NOW + 3600).is_some());
+    // As the state file keeps it. What an older version saved says nothing of the fans, so that any of them is hidden.
+    let mut st = crate::config::State::default();
+    h.write_to(&mut st);
+    let file = serde_json::to_value(&st).unwrap();
+    let back: crate::config::State = serde_json::from_value(file.clone()).unwrap();
+    assert_eq!(Hidden::from_state(&back), h);
+    let mut old = file;
+    old.as_object_mut().unwrap().remove("advice_hidden_about");
+    let old = Hidden::from_state(&serde_json::from_value(old).unwrap());
+    assert!(old.about.is_empty() && shown(&old, &[2, 3, 4], NOW + 3600).is_none() && shown(&old, &[4], NOW + 86_400).is_some());
+    // Put away again, brought back, run out: nothing of it stays.
+    let mut h = h;
+    h.hide("fan_stopped", false, NOW, 0).unwrap();
+    assert!(h.about.is_empty());
+    let mut h = put_away(card.about.clone());
+    assert!(h.prune(NOW + 86_400) && h.about.is_empty());
 }
 
 

@@ -8,7 +8,9 @@ import { pageName } from './lib/pagearg.js';
 import { startMotion, arrive, reduced, onReduceMotion, setSavedReduceMotion } from './lib/motion.js';
 import { startSky } from './lib/sky.js';
 import { startLogo } from './lib/logo.js';
+import { startStrip } from './lib/strip.js';
 import { askQuit, askClose } from './lib/quit.js';
+import { focusLost, watchPresses } from './lib/focus.js';
 import { startKeys } from './keys.js';
 import { openReady } from './pages/overview-ready.js';
 import { startContextMenu } from './ctxmenu.js';
@@ -60,10 +62,23 @@ function readUptime() {
   }).catch(() => {});
 }
 
+// The page is what scrolls, so after it is opened it has the keyboard: Page Down, End, Space and the arrows work at once.
+const page = document.getElementById('page');
+page.tabIndex = -1;
+
+/** Gives the open page the keyboard, unless something on it or a window over it has it already. */
+function focusPage() {
+  const over = document.querySelector('dialog[open]');
+  // A window that is over the page keeps it; once it is shut and nothing else took it, the page does.
+  if (over) over.addEventListener('close', () => queueMicrotask(() => { if (focusLost()) focusPage(); }), { once: true });
+  else if (document.activeElement === page || !page.contains(document.activeElement)) page.focus({ preventScroll: true });
+}
+
 /** Marks the open page in the sidebar; the entry of a page with tabs leads to the tab it was left on. */
 function markMenu(name) {
   for (const a of document.querySelectorAll('.sidebar a')) {
     a.classList.toggle('active', a.dataset.page === name);
+    if (a.dataset.page === name) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
     if (TABS[a.dataset.page]) a.href = openAddress(`#${a.dataset.page}`);
   }
 }
@@ -93,6 +108,11 @@ async function route() {
   current = null;
   el.replaceChildren();
   markMenu(name);
+  // Read out with the page. The window's own title stays "Lunaris": window rules of the desktop go by it.
+  el.setAttribute('aria-label', TITLES[name]);
+  document.title = `${TITLES[name]} - Lunaris`;
+  el.blur(); // so that the new name is read out
+  focusPage();
   // The new page fades in and rises a little; its cards arrive one after another.
   stopArrive?.();
   el.classList.remove('page-in');
@@ -122,9 +142,9 @@ const themed = (t) => { applyTheme(t); document.dispatchEvent(new Event('lunaris
 call('get_theme').then(themed).catch(() => {});
 listen('theme', themed);
 
-// The window being hidden or shown (every page stops its timers while hidden).
-wire(listen, document, () => call('is_window_visible'));
-// While hidden, any stylesheet animation still running (a page's arrival) is paused too.
+// The window being hidden, on no screen, or shown (every page stops its timers while nobody sees it).
+wire(listen, document, () => call('is_window_visible'), () => call('is_window_away'));
+// Meanwhile, any stylesheet animation still running (a page's arrival) is paused too.
 visibility.subscribe((hidden) => document.documentElement.classList.toggle('is-hidden', hidden));
 
 // Motion: the system's reduce-motion preference until the saved choice is read.
@@ -145,6 +165,10 @@ readUptime();
 everyWhileShown(readUptime, 60000);
 // Ctrl+1…9, Ctrl+0, Ctrl+, Ctrl+K and "?": they only open pages.
 startKeys();
+// A button that is off for a moment after its press keeps the keyboard.
+watchPresses(document);
+// Under 800 px the menu is a strip of icons: their names, and the sign that there is more above or below.
+startStrip(document.querySelector('.sidebar'));
 // The app's own right-click menu in place of the browser's.
 startContextMenu();
 // The soft light under the pointer on cards (off with Reduce motion and on touch screens).
@@ -160,6 +184,8 @@ listen('quit-blocked', (text) => {
 listen('quit-asked', () => askQuit());
 listen('close-asked', () => askClose());
 
+// The open page chosen again changes no address, but the keyboard still belongs to it.
+for (const a of document.querySelectorAll('.sidebar a')) a.addEventListener('click', () => { if (!shouldRemount(openKey, a.hash)) focusPage(); });
 window.addEventListener('hashchange', route);
 // A page with tabs put another tab in the address.
 document.addEventListener('lunaris-address', route);

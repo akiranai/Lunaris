@@ -60,3 +60,24 @@ export function duration(secs) {
 export function count(n) {
   return missing(n) ? DASH : Math.round(n).toLocaleString('en-US');
 }
+
+// One way to write dates and times, in English whatever the system's language is: "24 December 2026", short "24 Dec", "14:17".
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const two = (n) => String(n).padStart(2, '0');
+
+export function longDate(atS) {
+  const d = new Date(atS * 1000);
+  return `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
+}
+
+export function shortDate(atS) {
+  const d = new Date(atS * 1000);
+  return `${d.getDate()} ${MONTHS[d.getMonth()].slice(0, 3)}`;
+}
+
+export function timeOfDay(atS, { seconds = false } = {}) {
+  const d = new Date(atS * 1000);
+  return `${two(d.getHours())}:${two(d.getMinutes())}${seconds ? `:${two(d.getSeconds())}` : ''}`;
+}
+
+export const dateAndTime = (atS, opts) => `${shortDate(atS)}, ${timeOfDay(atS, opts)}`;

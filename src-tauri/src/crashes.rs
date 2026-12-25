@@ -172,32 +172,56 @@ pub struct Told {
     pub more: bool,
 }
 
-/// The programs told of lately: when, and how long further crashes of theirs wait.
-#[derive(Default)]
-pub struct Lately(BTreeMap<String, (i64, i64)>);
+/// The programs told of lately, by a salted hash of each: when, and how long further crashes of theirs wait. Kept in the
+/// state file, so that a program that keeps crashing is not told anew at every start of Lunaris.
+#[derive(Clone, Default)]
+pub struct Lately {
+    told: BTreeMap<String, (i64, i64)>,
+    salt: String,
+}
+
+/// How many of them are kept at most.
+const KEPT: usize = 200;
 
 impl Lately {
+    /// Goes on from what `saved` gave when Lunaris was last open.
+    pub fn after(told: BTreeMap<String, (i64, i64)>, salt: String) -> Lately {
+        Lately { told, salt }
+    }
+
+    pub fn saved(&self) -> BTreeMap<String, (i64, i64)> {
+        let mut newest: Vec<_> = self.told.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        newest.sort_by_key(|(_, (at, _))| std::cmp::Reverse(*at));
+        newest.truncate(KEPT);
+        newest.into_iter().collect()
+    }
+
+    fn name(&self, program: &str) -> String {
+        crate::health::udisks::short_id(&format!("crash:{program}"), "", &self.salt)
+    }
+
     /// Splits the new crashes into those to tell now, one entry per program, and those that wait (left out).
     pub fn due(&mut self, fresh: &[Crash], now_s: i64) -> Vec<Told> {
         let mut out: Vec<Told> = Vec::new();
         for c in fresh.iter().filter(|c| !self.waits(c.program(), now_s)) {
             match out.iter_mut().find(|t| t.program == c.program()) {
                 Some(t) => t.times += 1,
-                None => out.push(Told { program: c.program().into(), times: 1, more: self.0.contains_key(c.program()) }),
+                None => out.push(Told { program: c.program().into(), times: 1, more: self.told.contains_key(&self.name(c.program())) }),
             }
         }
         // A program that was quiet for its whole wait starts afresh.
-        self.0.retain(|p, (at, wait)| (*at..*at + *wait).contains(&now_s) || out.iter().any(|t| t.program == *p));
-        for t in &out {
-            let wait = self.0.get(&t.program).map_or(AGAIN_S, |(_, w)| (w * 2).min(AGAIN_AT_MOST_S));
-            self.0.insert(t.program.clone(), (now_s, wait));
+        let names: HashSet<String> = out.iter().map(|t| self.name(&t.program)).collect();
+        self.told.retain(|p, (at, wait)| (*at..at.saturating_add(*wait)).contains(&now_s) || names.contains(p));
+        for name in names {
+            let wait = self.told.get(&name).map_or(AGAIN_S, |(_, w)| w.saturating_mul(2).clamp(AGAIN_S, AGAIN_AT_MOST_S));
+            self.told.insert(name, (now_s, wait));
         }
         out
     }
 
     /// Its crashes are kept for later. (A clock that was set back ends the wait.)
     fn waits(&self, program: &str, now_s: i64) -> bool {
-        self.0.get(program).is_some_and(|(at, wait)| (*at..*at + *wait).contains(&now_s))
+        self.told.get(&self.name(program)).is_some_and(|(at, wait)| (*at..at.saturating_add((*wait).min(AGAIN_AT_MOST_S))).contains(&now_s))
     }
 }
 

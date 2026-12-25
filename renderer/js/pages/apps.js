@@ -11,6 +11,9 @@ import { mountNews } from './apps-news.js';
 import { mountExtras } from './apps-extras.js';
 import { rememberApps } from '../lib/appnames.js';
 import { copyField } from '../lib/copyfield.js';
+import { patch } from '../lib/patch.js';
+import { keepRows, setText } from '../lib/keeprows.js';
+import { nextAfter } from '../lib/focus.js';
 import { NEVER_INSTALLS, checkTitle, checkedText, commandNote, errorLine, kindText, lastUpdateText, sharedText, summaryLine, versionText } from '../lib/updatesmodel.js';
 import { ORIGINS, originLabel, sortApps, filterApps, notUsedChip, applyUnusedArg, originCounts, totalSize, lastUsedText, basisText, sizeText } from '../lib/appsmodel.js';
 
@@ -63,7 +66,8 @@ function updatesBox(me) {
   check.type = 'button';
   check.disabled = me.checking;
   check.title = checkTitle(v);
-  check.addEventListener('click', () => checkNow(me));
+  check.dataset.key = 'check';
+  check.onclick = () => checkNow(me);
   top.append(check);
   box.append(top);
   box.append(h('p', 'ap-up-summary', summaryLine(v)));
@@ -74,11 +78,16 @@ function updatesBox(me) {
     const list = h('div', 'ap-up-list');
     for (const u of v.updates) {
       const r = h('div', 'ap-up-row');
+      r.dataset.key = `${u.kind} ${u.name}`;
       r.append(h('span', 'ap-up-name', u.name), h('span', 'ap-up-ver num', versionText(u)), h('span', `ap-up-kind muted${u.kind === 'community' ? ' ap-up-community' : ''}`, kindText(u)));
       list.append(r);
     }
     if (v.shared_parts) list.append(h('div', 'ap-up-row', sharedText(v)));
-    box.append(list, h('p', 'muted ap-up-note', commandNote(v)), copyField(v.command));
+    // The line to copy is left alone while it says the same: it may be selected, or have the keyboard.
+    const line = copyField(v.command);
+    line.dataset.key = v.command;
+    line.dataset.keep = '';
+    box.append(list, h('p', 'muted ap-up-note', commandNote(v)), line);
   }
   box.append(h('p', 'muted ap-up-never', NEVER_INSTALLS));
   return box;
@@ -86,7 +95,7 @@ function updatesBox(me) {
 
 function drawUpdates(me) {
   if (!me.upBox) return;
-  me.upBox.replaceChildren(updatesBox(me));
+  patch(me.upBox, [updatesBox(me)]);
 }
 
 async function loadUpdates(me) {
@@ -150,6 +159,7 @@ export async function mount(el) {
   const notes = h('div', 'ap-notes');
   const controls = h('div', 'ap-controls');
   const list = h('section', 'ap-list panel');
+  const rows = h('div', 'ap-rows');
   const upWrap = h('div', 'ap-up-wrap');
   const newsWrap = h('div', 'ap-news-wrap');
   // Under the waiting updates: restart, settings files and firmware, each drawn again only when it changed.
@@ -161,7 +171,7 @@ export async function mount(el) {
   top.append(newsWrap, upWrap);
   root.append(head, top, extras, notes, controls, list);
   el.append(root);
-  const me = (S = { alive: true, root, sub, notes, controls, list, inv: null, busy: false, input: null, upWrap, upBox, updates: null, checking: false, checkError: '' });
+  const me = (S = { alive: true, root, sub, notes, controls, list, rows, inv: null, busy: false, upWrap, upBox, updates: null, checking: false, checkError: '' });
   // The update list is cached in the backend (no command runs to show it); it is read again while the page shows.
   loadUpdates(me);
   // The cards about updates open the page with `updates`.
@@ -201,17 +211,19 @@ function drawAll(me) {
   const inv = me.inv;
   const n = inv.apps.length;
   me.sub.textContent = `${n} ${n === 1 ? 'app' : 'apps'} · ${bytes(totalSize(inv.apps))} in all, not counting launcher files`;
-  me.notes.replaceChildren(...inv.notes.map((t) => h('p', 'ap-note muted', t)));
+  patch(me.notes, inv.notes.map((t) => h('p', 'ap-note muted', t)));
   drawControls(me);
   drawList(me);
 }
 
-function pick(label, on, onClick, title) {
+/** A choice of the bar; `id` says which one it is, since its words change (an arrow, a count). */
+function pick(id, label, on, onClick, title) {
   const b = h('button', `pick${on ? ' on' : ''}`, label);
   b.type = 'button';
+  b.dataset.key = id;
   if (title) b.title = title;
   b.setAttribute('aria-pressed', String(on));
-  b.addEventListener('click', onClick);
+  b.onclick = onClick;
   return b;
 }
 
@@ -220,17 +232,19 @@ function drawControls(me) {
   const t = nowS();
   const search = h('input', 'log-input wide ap-search');
   search.type = 'search';
+  search.dataset.key = 'search';
   search.placeholder = 'Search apps';
   search.setAttribute('aria-label', 'Search apps');
   search.value = view.query;
   search.addEventListener('input', () => { view.query = search.value; drawList(me); });
 
   const sorts = h('div', 'ap-group');
+  sorts.dataset.key = 'sort';
   sorts.append(h('span', 'ap-group-name', 'Sort by'));
   for (const s of SORTS) {
     const on = view.sort === s.id;
     const label = on ? `${s.label} ${view.dir > 0 ? '↓' : '↑'}` : s.label;
-    sorts.append(pick(label, on, () => {
+    sorts.append(pick(s.id, label, on, () => {
       if (view.sort === s.id) view.dir = -view.dir; else { view.sort = s.id; view.dir = 1; }
       drawControls(me);
       drawList(me);
@@ -239,30 +253,28 @@ function drawControls(me) {
 
   const counts = originCounts(apps);
   const origins = h('div', 'ap-group');
+  origins.dataset.key = 'show';
   origins.append(h('span', 'ap-group-name', 'Show'));
   for (const o of ORIGINS.filter((x) => counts[x.id])) {
-    origins.append(pick(`${o.label} ${counts[o.id]}`, view.origins.has(o.id), () => {
+    origins.append(pick(o.id, `${o.label} ${counts[o.id]}`, view.origins.has(o.id), () => {
       if (view.origins.has(o.id)) view.origins.delete(o.id); else view.origins.add(o.id);
       drawControls(me);
       drawList(me);
     }));
   }
   const chip = notUsedChip(apps, t);
-  origins.append(pick(chip.label, view.notUsed, () => { view.notUsed = !view.notUsed; drawControls(me); drawList(me); },
+  origins.append(pick('unused', chip.label, view.notUsed, () => { view.notUsed = !view.notUsed; drawControls(me); drawList(me); },
     chip.partial ? 'Lunaris only knows about the time since it started watching, so this is not yet three months.' : null));
-  origins.append(pick('Over 500 MB', view.big, () => { view.big = !view.big; drawControls(me); drawList(me); }));
-  origins.append(pick('Can be removed', view.removable, () => { view.removable = !view.removable; drawControls(me); drawList(me); }));
+  origins.append(pick('big', 'Over 500 MB', view.big, () => { view.big = !view.big; drawControls(me); drawList(me); }));
+  origins.append(pick('removable', 'Can be removed', view.removable, () => { view.removable = !view.removable; drawControls(me); drawList(me); }));
 
-  const hadFocus = document.activeElement === me.input;
-  me.input = search;
-  me.controls.replaceChildren(search, sorts, origins);
-  if (hadFocus) search.focus();
+  // Brought up to date in place: the button just pressed, and the search box, stay the same ones.
+  patch(me.controls, [search, sorts, origins]);
 }
 
 function drawList(me) {
   const t = nowS();
   const shown = sortApps(filterApps(me.inv.apps, view, t), view.sort, view.dir);
-  const rows = h('div', 'ap-rows');
   // Two copies of the column names: on a very wide window the rows flow into two columns.
   const header = h('div', 'ap-headwrap');
   for (let i = 0; i < 2; i++) {
@@ -270,12 +282,13 @@ function drawList(me) {
     for (const [cls, text] of [['ap-c-name', 'Name'], ['ap-c-origin', 'Where from'], ['ap-c-size', 'Size'], ['ap-c-last', 'Last used']]) hr.append(h('span', cls, text));
     header.append(hr);
   }
-  if (!shown.length) {
-    me.list.replaceChildren(header, h('p', 'muted ap-empty', me.inv.apps.length ? 'No app matches that.' : 'No apps were found.'));
-    return;
-  }
-  for (const a of shown) rows.append(rowFor(me, a, t));
-  me.list.replaceChildren(header, rows);
+  if (me.rows.parentElement !== me.list) me.list.replaceChildren(header, me.rows);
+  const none = me.inv.apps.length ? 'No app matches that.' : 'No apps were found.';
+  // A row keeps its element while the list is sorted, filtered or read again.
+  keepRows(me.rows, shown.length
+    ? shown.map((a) => [a.id, () => rowFor(me, a, t), (el) => patch(el, [...rowFor(me, a, t).childNodes])])
+    : [['none', () => h('p', 'muted ap-empty'), (p) => setText(p, none)]]);
+  if (!shown.length) setText(me.rows.firstChild, none);
 }
 
 function rowFor(me, a, t) {
@@ -296,12 +309,10 @@ function rowFor(me, a, t) {
   origin.append(h('span', `ap-chip ap-o-${a.origin}`, originLabel(a.origin)));
   const last = lastUsedText(a.last_used, t);
   row.append(name, origin, h('span', 'ap-c-size num', sizeText(a)), h('span', `ap-c-last${a.last_used?.kind === 'running_now' ? ' ap-running' : ''}`, last));
-  row.addEventListener('click', () => {
+  row.onclick = () => {
     if (view.open.has(a.id)) view.open.delete(a.id); else view.open.add(a.id);
-    const next = rowFor(me, a, nowS());
-    wrap.replaceWith(next);
-    next.querySelector('.ap-row')?.focus();
-  });
+    drawList(me);
+  };
   lineEl.append(row, actionCell(me, a));
   wrap.append(lineEl);
   if (open) wrap.append(details(a, t));
@@ -315,7 +326,13 @@ function actionCell(me, a) {
     const b = h('button', 'btn btn-tiny ap-remove', 'Remove…');
     b.type = 'button';
     b.setAttribute('aria-label', `Remove ${a.name}`);
-    b.addEventListener('click', () => startRemove(a, () => { if (S === me) load(me, true); }));
+    b.dataset.key = 'remove';
+    b.onclick = (e) => {
+      // The row may be gone when the window shuts: the keyboard then goes to the one that took its place.
+      const at = [...me.rows.children].indexOf(e.currentTarget.closest('.ap-item'));
+      let read = null;
+      startRemove(a, () => { if (S === me) read = load(me, true); }, () => Promise.resolve(read).then(() => { if (S === me) nextAfter(me.rows, at, me.root.querySelector('h1')); }));
+    };
     cell.append(b);
   }
   return cell;

@@ -1,6 +1,7 @@
 // History: the graphs of the last week, what changed, what Lunaris told you, and the monthly letters, one tab each.
 // This file holds the page and its first tab, "Graphs": a week of readings in one large graph. Readings, times and
 // alert texts all go in with textContent only.
+import { showFailed } from '../lib/readfail.js';
 import { call } from '../api.js';
 import { everyWhileShown } from '../lib/visibility.js';
 import { pageArg } from '../lib/pagearg.js';
@@ -10,6 +11,8 @@ import * as messages from './messages.js';
 import * as letters from './history-letters.js';
 import { normalStrip } from '../lib/normalmodel.js';
 import { openBatteryDialog } from './overview-battery.js';
+import { keepRows } from '../lib/keeprows.js';
+import { patch } from '../lib/patch.js';
 import { NO_DEVICES, batteriesTitle, deviceLine, isLow, noChartText, sortBatteries } from '../lib/batterymodel.js';
 import { drawUnlisted, unlistedBox } from '../lib/batteryrows.js';
 import { METRICS, GROUPS, MAX_PICKED, EMPTY_TEXT, emptyText, index, toggle, formatValue, linear, valueRange, valueTicks, segments, linePath, bandPath, pointAt, nearestIndex, axisRange, axisTicks, whenText, summaryLines } from '../lib/historygraph.js';
@@ -101,7 +104,8 @@ async function mountGraphs(el) {
   tip.hidden = true;
   const empty = h('p', 'hist-empty', EMPTY_TEXT);
   empty.hidden = true;
-  graph.append(svg, tip, empty);
+  const failed = h('div', 'hist-failed');
+  graph.append(svg, tip, empty, failed);
 
   const lines = h('div', 'hist-lines');
   const lineEls = [h('p'), h('p'), h('p')];
@@ -113,16 +117,17 @@ async function mountGraphs(el) {
   const bats = h('section', 'hist-bats');
   bats.hidden = true;
   const batRows = h('div');
+  const batsFailed = h('div');
   const unlisted = unlistedBox();
   const batsHead = h('h2', null, 'Device batteries');
-  bats.append(batsHead, batRows, unlisted);
+  bats.append(batsHead, batsFailed, batRows, unlisted);
   // One under the other, or side by side in a wide window.
   const cards = h('div', 'hist-cards');
   cards.append(normal, bats);
   root.append(spans, note, chips, hint, graph, lines, cards);
   el.append(root);
 
-  const me = (S = { alive: true, root, at: 0, svg, tip, empty, note, tabFor, chipFor, hint, lineEls, view: null, summary: null, w: 0, h: 0, hover: null, normal, normalKey: '', bats, batsHead, batRows, unlisted, batsKey: '' });
+  const me = (S = { alive: true, root, at: 0, failed, batsFailed, svg, tip, empty, note, tabFor, chipFor, hint, lineEls, view: null, summary: null, w: 0, h: 0, hover: null, normal, normalKey: '', bats, batsHead, batRows, unlisted, batsKey: '' });
   me.obs = new ResizeObserver(() => {
     const r = graph.getBoundingClientRect();
     me.w = Math.round(r.width);
@@ -167,18 +172,22 @@ function sync(me) {
 async function load(me) {
   const asked = span;
   try {
-    const [view, summary, base, devices, silent] = await Promise.all([call('history_range', { span: asked }), call('history_summary'), call('temp_baseline').catch(() => null), call('battery_devices').catch(() => []), call('battery_unlisted').catch(() => [])]);
+    const [view, summary, base, devices, silent] = await Promise.all([call('history_range', { span: asked }), call('history_summary'), call('temp_baseline').catch(() => null), call('battery_devices').catch(() => null), call('battery_unlisted').catch(() => [])]);
     if (!me.alive || S !== me || asked !== span) return;
     me.at = Date.now();
     me.view = view;
+    me.viewSpan = asked;
+    me.failed.replaceChildren();
     me.summary = summary;
     drawNormal(me, base);
-    drawBats(me, devices);
+    if (devices) { me.batsFailed.replaceChildren(); drawBats(me, devices); }
+    else if (!me.batsKey) { me.bats.hidden = false; showFailed(me.batsFailed, () => load(me)); }
     drawUnlisted(me.unlisted, silent);
   } catch (err) {
     console.error(err);
-    if (!me.alive || S !== me) return;
-    me.view = null;
+    if (!me.alive || S !== me || asked !== span) return;
+    // A graph of this span that is there stays; else say that nothing could be read, not leave the box empty.
+    if (!me.view || me.viewSpan !== asked) { me.view = null; showFailed(me.failed, () => load(me)); }
   }
   me.note.hidden = !me.view?.note;
   me.note.textContent = me.view?.note ?? '';
@@ -211,7 +220,7 @@ function drawBats(me, devices) {
   me.batsKey = key;
   me.bats.hidden = false;
   me.batsHead.textContent = batteriesTitle(list);
-  const rows = list.map((r) => {
+  const make = (r) => {
     const row = h('div', 'hist-bat-row');
     row.append(h('span', r.present && isLow(r) ? 'is-low' : null, deviceLine(r)));
     const none = noChartText(r);
@@ -221,11 +230,14 @@ function drawBats(me, devices) {
     }
     const btn = h('button', 'btn btn-tiny', 'Charge history');
     btn.type = 'button';
-    btn.addEventListener('click', () => openBatteryDialog(r.key));
+    btn.onclick = () => openBatteryDialog(r.key);
     row.append(btn);
     return row;
-  });
-  me.batRows.replaceChildren(...(rows.length ? rows : [h('p', 'muted', NO_DEVICES)]));
+  };
+  // A device's row stays while its level changes, and with it the keyboard.
+  keepRows(me.batRows, list.length
+    ? list.map((r) => [r.key, () => make(r), (row) => patch(row, [...make(r).childNodes])])
+    : [['none', () => h('p', 'muted', NO_DEVICES)]]);
 }
 
 // ---- drawing ----

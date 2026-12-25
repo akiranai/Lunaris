@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 pub const HISTORY_LEN: usize = 300;
@@ -23,6 +23,14 @@ pub struct HistoryPoint {
 /// How long to wait between samples.
 pub fn pace_for(visible: bool) -> Duration {
     Duration::from_millis(if visible { 1000 } else { 5000 })
+}
+
+/// For how many seconds a reading stands in an average: since the one before it. The pace changes when the window goes in
+/// and out of sight, and if every reading counted once, the average would be that of the busier part. Over a longer gap (the
+/// PC slept) nothing is known, so no reading, and not the first one either, stands for more than one slow round.
+pub fn stands_for(last_ms: &mut Option<i64>, now_ms: i64) -> f64 {
+    let most = pace_for(false).as_secs_f64();
+    last_ms.replace(now_ms).map_or(most, |l| (now_ms - l) as f64 / 1000.0).clamp(0.1, most)
 }
 
 type Subscriber = Box<dyn Fn(&Sample) + Send + Sync>;
@@ -86,6 +94,7 @@ impl Sampler {
     fn run(&self, mut collector: Collector, emit: impl Fn(&Sample)) {
         let mut logged = false;
         loop {
+            let began = Instant::now();
             if !self.round(&mut collector, &emit) && !logged {
                 logged = true; // once, so a reader that always fails does not flood the log
                 eprintln!("lunaris: a sampling round failed; carrying on");
@@ -94,6 +103,9 @@ impl Sampler {
             let guard = lock(flag);
             let (mut guard, _) = cv.wait_timeout_while(guard, pace_for(self.visible.load(Ordering::Relaxed)), |kicked| !*kicked).unwrap_or_else(|e| e.into_inner());
             *guard = false;
+            drop(guard);
+            // In sight again right after a round: loads and rates over a few milliseconds would be noise.
+            std::thread::sleep(pace_for(true).saturating_sub(began.elapsed()));
         }
     }
 
@@ -101,7 +113,7 @@ impl Sampler {
     /// A panic anywhere in it is caught; returns false if that happened.
     fn round(&self, collector: &mut Collector, emit: &impl Fn(&Sample)) -> bool {
         catch_unwind(AssertUnwindSafe(|| {
-            let sample = collector.collect(now_ms());
+            let sample = collector.collect_now(now_ms);
             let shown = self.visible.load(Ordering::Relaxed).then(|| sample.clone());
             self.record(sample);
             // Last, so that what the window asks for with a reading (the alerts that hold) knows that reading too.
@@ -173,6 +185,12 @@ mod tests {
     }
 
     #[test]
+    fn a_reading_stands_for_the_time_since_the_one_before_and_never_for_a_long_gap() {
+        let mut last = None;
+        assert_eq!([0, 1000, 6000, 3_600_000, 3_601_000, 3_500_000].map(|t| stands_for(&mut last, t)), [5.0, 1.0, 5.0, 5.0, 1.0, 0.1]);
+    }
+
+    #[test]
     fn history_keeps_the_last_300_and_latest_is_newest() {
         let s = Sampler::new(false);
         let mut c = minimal();
@@ -214,6 +232,20 @@ mod tests {
         };
         assert!(!s.round(&mut c, &emit));
         assert!(s.round(&mut c, &emit));
+    }
+
+    #[test]
+    fn going_in_and_out_of_sight_takes_no_two_readings_close_together() {
+        let s = Sampler::start_with(minimal(), true, |_| {});
+        for _ in 0..60 {
+            s.set_visible(false);
+            std::thread::sleep(Duration::from_millis(20));
+            s.set_visible(true);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let t: Vec<i64> = s.history().iter().map(|p| p.t_ms).collect();
+        assert!((2..=4).contains(&t.len()), "{t:?}");
+        assert!(t.windows(2).all(|w| w[1] - w[0] >= 950), "{t:?}");
     }
 
     #[test]

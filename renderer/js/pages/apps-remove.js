@@ -19,8 +19,8 @@ function button(label, cls, onClick) {
   return b;
 }
 
-/** Opens the dialog for one row. `refresh` re-reads the app list behind it after any outcome. */
-export function startRemove(app, refresh) {
+/** Opens the dialog for one row. `refresh` re-reads the app list behind it after any outcome; `closed` is told when the dialog shuts. */
+export function startRemove(app, refresh, closed = () => {}) {
   const dlg = h('dialog', 'dialog confirm-dialog rm-dialog');
   dlg.setAttribute('aria-labelledby', 'rm-title');
   const title = h('h2');
@@ -33,7 +33,7 @@ export function startRemove(app, refresh) {
   let plan = null;
   dlg.addEventListener('cancel', (e) => { if (busy) e.preventDefault(); });
   dlg.addEventListener('click', (e) => { if (e.target === dlg && !busy) dlg.close(); });
-  dlg.addEventListener('close', () => dlg.remove());
+  dlg.addEventListener('close', () => { dlg.remove(); closed(); });
   const close = () => dlg.close();
 
   const show = (heading, tone, nodes, buttons) => {

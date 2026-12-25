@@ -38,6 +38,7 @@ pub mod mini;
 pub mod mounting;
 pub mod netwatch;
 pub mod notify;
+pub mod onscreen;
 pub mod paths;
 pub mod procs;
 pub mod quiet;
@@ -63,6 +64,7 @@ pub mod games;
 pub mod letter;
 pub mod tempbase;
 pub mod timeutil;
+pub mod told;
 pub mod worker;
 
 use sampler::Sampler;
@@ -86,23 +88,40 @@ pub fn parse_hidden<I: IntoIterator<Item = String>>(args: I) -> bool {
 /// The main window is shown or hidden. The sampler stays at its quick pace while the mini window
 /// is still up; the scan map and the window's own timers follow the main window alone.
 fn set_visible(app: &tauri::AppHandle, v: bool) {
-    let sampler = app.try_state::<Arc<Sampler>>();
-    let apply = |shown: mini::Shown| {
-        if let Some(s) = &sampler {
-            s.set_visible(shown.sampler_visible());
-        }
-    };
     match app.try_state::<Arc<mini::ViewState>>() {
         Some(vs) => {
-            vs.set_main(v, apply);
+            vs.set_main(v, |s| set_pace(app, s));
         }
-        None => apply(mini::Shown { main: v, mini: false }),
+        None => set_pace(app, mini::Shown { main: v, ..Default::default() }),
     }
     if let Some(s) = app.try_state::<Arc<scan::ScanState>>() {
         s.window_hidden(!v);
     }
-    // The window's pages stop (or restart) every timer of their own.
-    let _ = tauri::Emitter::emit(app, if v { "shown" } else { "hidden" }, ());
+    tell_page(app);
+}
+
+fn set_pace(app: &tauri::AppHandle, shown: mini::Shown) {
+    if let Some(s) = app.try_state::<Arc<Sampler>>() {
+        s.set_visible(shown.sampler_visible());
+    }
+}
+
+/// Nobody can see the open main window, or somebody can again (`onscreen`). The page and the readings rest as if it were
+/// closed. What closing it lets go of after a while (a duplicate check, the scan map) stays: `ScanState` hears nothing.
+fn set_away(app: &tauri::AppHandle, v: bool) {
+    if app.try_state::<Arc<mini::ViewState>>().is_some_and(|vs| vs.set_away(v, |s| set_pace(app, s))) {
+        tell_page(app);
+    }
+}
+
+/// The window's pages stop (or restart) every timer of their own. The state is read with the lock held, so when two
+/// threads change it at the same moment, the last word the page hears is the true one.
+fn tell_page(app: &tauri::AppHandle) {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(vs) = app.try_state::<Arc<mini::ViewState>>() {
+        let _ = tauri::Emitter::emit(app, vs.get().word(), ());
+    }
 }
 
 /// Whether a password-asking action (a password window or an elevated job) holds the gate.
@@ -330,7 +349,7 @@ pub fn run(hidden: bool) {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![commands::get_latest, commands::get_history, commands::drives_health, commands::drive_checked, commands::selftest_start, commands::selftest_stop, commands::selftest_status, commands::test_alert, commands::top_programs, commands::memory_detail, commands::ready_to_play, commands::end_program, commands::busy_list, commands::get_autostart, commands::set_autostart, commands::start_line_check, commands::scan_home, commands::scan_whole_drive, commands::scan_status, commands::storage_list, commands::cancel_scan, commands::big_files, commands::logs_summary, commands::logs_raw, commands::logs_context, commands::logs_ignore, commands::logs_unignore, commands::open_in_file_manager, commands::trash_preview, commands::trash_confirm, commands::trash_batch_preview, commands::trash_batch_confirm, commands::trash_cancel, commands::get_theme, commands::get_config, commands::set_config, commands::heat_levels, commands::get_settings_info, commands::open_action_log, commands::clean_preview, commands::clean_describe, commands::clean_execute, commands::settings_are_fine, commands::is_window_visible, commands::toggle_mini, commands::close_mini, commands::show_overview, commands::mini_rule, commands::report_preview, commands::report_save, commands::snap_configs, commands::snap_load, commands::snap_cached, commands::snap_delete_preview, commands::snap_delete_confirm, commands::snap_create, commands::unlock_info, commands::unlock_status, commands::unlock_try, commands::startup_info, commands::startup_switch_preview, commands::startup_switch_confirm, commands::startup_undo, commands::startup_open_in_editor, commands::history_range, commands::history_summary, commands::week_summary, commands::updates_view, commands::updates_check_now, commands::news_view, commands::news_way_back, commands::news_open, commands::restart_view, commands::left_files, commands::left_file_diff, commands::firmware_view, commands::apps_list, commands::apps_remove_preview, commands::apps_remove_confirm, commands::apps_leftovers, commands::apps_leftovers_preview, commands::apps_leftovers_confirm, commands::advice_list, commands::advice_hide, commands::advice_hidden, commands::advice_show_again, commands::mount_list, commands::mount_start, commands::unmount_start, commands::network_poll, commands::network_close, commands::network_week, commands::dupes_start, commands::dupes_status, commands::dupes_results, commands::dupes_cancel, commands::dupes_clear, commands::dupes_remove_preview, commands::dupes_remove_confirm, commands_v5::games_list, commands_v5::games_can_see, commands_v5::game_sessions_of, commands_v5::temp_baseline, commands_v5::battery_devices, commands_v5::battery_unlisted, commands_v5::battery_history, commands_v5::changes_timeline, commands_v5::game_overlay_view, commands_v5::game_overlay_preview, commands_v5::game_overlay_confirm, commands_v5::game_overlay_open_folder, commands_v5::fixit_open, commands_v5::fixit_explain, commands_convert::convert_candidates, commands_convert::convert_choose, commands_convert::convert_view, commands_convert::convert_act, commands_convert::convert_trash_preview, commands_convert::convert_trash_confirm, commands_convert::convert_card, commands_v5::game_page, commands_v5::letter_status, commands_v5::letter_get, commands_v5::letter_dismiss, commands::mute_alerts, commands::set_mini_view, commands_v7::diagnose_check, commands_v7::logs_ignore_many, commands_v7::ask_status, commands_v7::ask_forget, commands_v7::ask_forget_all, commands_v7::ask_stop_allowing, commands_v7::ask_test_again, commands_v7::ask_preview, commands_v7::ask_reselect, commands_v7::ask_send, commands_v7::ask_cancel, commands_v7::ask_close, commands_quit::tray_there, commands_quit::quit_note, commands_quit::quit_app, commands_quit::close_dialog_up, commands_quit::set_close_keeps, commands_quit::close_answer, commands::messages_list, commands::services_look, commands::service_ask, commands::service_start, commands::files_checks, commands::files_check_start, commands::files_check_stop])
+        .invoke_handler(tauri::generate_handler![commands::get_latest, commands::get_history, commands::drives_health, commands::drive_checked, commands::selftest_start, commands::selftest_stop, commands::selftest_status, commands::test_alert, commands::top_programs, commands::memory_detail, commands::ready_to_play, commands::end_program, commands::busy_list, commands::get_autostart, commands::set_autostart, commands::start_line_check, commands::scan_home, commands::scan_whole_drive, commands::scan_status, commands::storage_list, commands::cancel_scan, commands::big_files, commands::logs_summary, commands::logs_raw, commands::logs_context, commands::logs_ignore, commands::logs_unignore, commands::open_in_file_manager, commands::trash_preview, commands::trash_confirm, commands::trash_batch_preview, commands::trash_batch_confirm, commands::trash_cancel, commands::get_theme, commands::get_config, commands::set_config, commands::heat_levels, commands::get_settings_info, commands::open_action_log, commands::clean_preview, commands::clean_describe, commands::clean_execute, commands::settings_are_fine, commands::is_window_visible, commands::toggle_mini, commands::close_mini, commands::show_overview, commands::mini_rule, commands::report_preview, commands::report_save, commands::snap_configs, commands::snap_load, commands::snap_cached, commands::snap_delete_preview, commands::snap_delete_confirm, commands::snap_create, commands::unlock_info, commands::unlock_status, commands::unlock_try, commands::startup_info, commands::startup_switch_preview, commands::startup_switch_confirm, commands::startup_undo, commands::startup_open_in_editor, commands::history_range, commands::history_summary, commands::week_summary, commands::updates_view, commands::updates_check_now, commands::news_view, commands::news_way_back, commands::news_open, commands::restart_view, commands::left_files, commands::left_file_diff, commands::firmware_view, commands::apps_list, commands::apps_remove_preview, commands::apps_remove_confirm, commands::apps_leftovers, commands::apps_leftovers_preview, commands::apps_leftovers_confirm, commands::advice_list, commands::advice_hide, commands::advice_hidden, commands::advice_show_again, commands::mount_list, commands::mount_start, commands::unmount_start, commands::network_poll, commands::network_close, commands::network_week, commands::dupes_start, commands::dupes_status, commands::dupes_results, commands::dupes_cancel, commands::dupes_clear, commands::dupes_remove_preview, commands::dupes_remove_confirm, commands_v5::games_list, commands_v5::games_can_see, commands_v5::game_sessions_of, commands_v5::temp_baseline, commands_v5::battery_devices, commands_v5::battery_unlisted, commands_v5::battery_history, commands_v5::changes_timeline, commands_v5::game_overlay_view, commands_v5::game_overlay_preview, commands_v5::game_overlay_confirm, commands_v5::game_overlay_open_folder, commands_v5::fixit_open, commands_v5::fixit_explain, commands_convert::convert_candidates, commands_convert::convert_choose, commands_convert::convert_view, commands_convert::convert_act, commands_convert::convert_trash_preview, commands_convert::convert_trash_confirm, commands_convert::convert_card, commands_v5::game_page, commands_v5::letter_status, commands_v5::letter_get, commands_v5::letter_dismiss, commands::mute_alerts, commands::set_mini_view, commands_v7::diagnose_check, commands_v7::logs_ignore_many, commands_v7::ask_status, commands_v7::ask_forget, commands_v7::ask_forget_all, commands_v7::ask_stop_allowing, commands_v7::ask_test_again, commands_v7::ask_preview, commands_v7::ask_reselect, commands_v7::ask_send, commands_v7::ask_cancel, commands_v7::ask_close, commands_quit::tray_there, commands_quit::quit_note, commands_quit::quit_app, commands_quit::close_dialog_up, commands_quit::set_close_keeps, commands_quit::close_answer, commands::messages_list, commands::services_look, commands::service_ask, commands::service_start, commands::files_checks, commands::files_check_start, commands::files_check_stop, commands::is_window_away])
         .setup(move |app| {
             let paths = paths::Paths::from_env();
             runner::clean_old_run_files(&paths.state_dir.join("run"), std::time::SystemTime::now());
@@ -377,7 +396,9 @@ pub fn run(hidden: bool) {
             watch_lifetime(app.handle().clone(), scan_state, trashcan, dupe_store);
             app.manage(Arc::new(mini::ViewState::new(!hidden)));
             shared.heat.set_cpu(heat::cpu_limit(std::path::Path::new("/")));
-            let fan_watch = Arc::new(advice::fanwatch::FanWatch::new(sample::hwmon::cpu_crit_c(std::path::Path::new("/"))).built_for(shared.heat.cpu().map(|l| l.max)));
+            let fan_watch = advice::fanwatch::FanWatch::new(sample::hwmon::cpu_crit_c(std::path::Path::new("/"))).built_for(shared.heat.cpu().map(|l| l.max));
+            // What each fan did in the last weeks: one that always turned is missed when it stands still.
+            let fan_watch = Arc::new(fan_watch.remembering(paths.state_dir.join(advice::fandays::FILE), Box::new(|id| sample::hwmon::place_of(std::path::Path::new("/"), id))));
             app.manage(fan_watch.clone());
             // Batteries of connected devices from UPower and HeadsetControl: the sampler only merges their last answers.
             let devices = Arc::new(devbat::Devices::new("/".into(), Arc::new(runner::RealRunner)));
@@ -386,7 +407,7 @@ pub fn run(hidden: bool) {
             shared.space_since(now_s());
             // Which graphics cards may be asked: a laptop's second one is left to sleep.
             let cards = Arc::new(sample::cards::Cards::new("/".into()));
-            let sampler = Sampler::start(app.handle().clone(), sample::Collector::system(cards.clone()).with_devices(devices.clone()).with_heat(shared.heat.clone()).with_tried(Box::new({ let s = shared.clone(); move || s.drivers_tried() })), !hidden);
+            let sampler = Sampler::start(app.handle().clone(), sample::Collector::system(cards.clone()).with_devices(devices.clone()).with_heat(shared.heat.clone()).with_tried(Box::new({ let s = shared.clone(); move || s.drivers_tried() })).with_expected_fans(Box::new({ let w = fan_watch.clone(); move |id, label, t_ms| w.expects(id, label, t_ms) })), !hidden);
             // The checks of a Btrfs drive's files: read from the system's log; started and stopped behind the same gate.
             let file_checks = Arc::new(scrub::Checks::new(Arc::new(runner::RealRunner), prompt_gate_for_files, paths.clone(), alert_hub.install_salt(), health::fscount::Places::system(), "/".into()));
             app.manage(file_checks.clone());
@@ -550,7 +571,13 @@ pub fn run(hidden: bool) {
             let alert_hub_for_tray = alert_hub.clone();
             let h = alert_hub.clone();
             sampler.subscribe(Box::new(move |s| h.on_sample(s)));
-            sampler.subscribe(Box::new(move |s| fan_watch.update(s)));
+            {
+                let ah = app.handle().clone();
+                sampler.subscribe(Box::new(move |s| {
+                    fan_watch.update(s);
+                    fan_watch.tick(now_s(), || gate_busy(&ah) || ah.try_state::<Arc<games::Games>>().is_some_and(|g| g.is_open()));
+                }));
+            }
             // A week of readings: folded in memory on every sample, written in one batch every five minutes.
             let (history, _) = history::History::open(&paths.state_dir, now_s());
             let history = Arc::new(history);
@@ -620,8 +647,10 @@ pub fn run(hidden: bool) {
                         let main = sp2.latest().and_then(|s| s.drives.iter().find(|d| d.mount == std::path::Path::new("/")).cloned());
                         let points = a2.try_state::<Arc<history::History>>().map(|h| history::one_rule(h.range(history::Span::Week), sh2.space_since(now_s()), main.as_ref())).unwrap_or_default();
                         let total = main.map(|d| d.usable_bytes());
-                        let cache = a2.try_state::<Arc<apps::AppsCache>>();
-                        changes::gather::observe(&sh2.paths, &runner::RealRunner, cache.as_deref().map(|c| &**c), points, total, now_s())
+                        // Read now, whether the window is open or not. Unknown (never "gone") while packages are being changed.
+                        let starts = || changes::gather::startup_checked(&sh2.paths, &runner::RealRunner);
+                        let (apps, startup) = a2.try_state::<Arc<apps::AppsCache>>().and_then(|c| c.look_again(|| apps::live(&sh2), &runner::RealRunner, starts, now_s())).unzip();
+                        changes::gather::observe(&runner::RealRunner, apps, startup.flatten(), points, total, now_s())
                     });
                 }));
             }
@@ -639,12 +668,19 @@ pub fn run(hidden: bool) {
             if let Some(w) = app.get_webview_window("main") {
                 engine::prefer_screen_rate(&w);
                 let handle = app.handle().clone();
-                w.on_window_event(move |ev| {
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
+                w.on_window_event(move |ev| match ev {
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
                         commands_quit::close_window(&handle);
                     }
+                    // Who works in it sees it, whatever the desktop said last.
+                    tauri::WindowEvent::Focused(true) => set_away(&handle, false),
+                    _ => {}
                 });
+                if let Some(desk) = onscreen::Desk::here() {
+                    let (open, told) = (app.handle().clone(), app.handle().clone());
+                    desk.watch(move || open.try_state::<Arc<mini::ViewState>>().is_some_and(|v| v.get().main), move |v| set_away(&told, v));
+                }
                 if !hidden {
                     show_main(app.handle());
                 }
@@ -671,6 +707,9 @@ pub fn run(hidden: bool) {
                 }
                 if let Some(c) = app.try_state::<Arc<changes::ChangeLog>>() {
                     c.flush();
+                }
+                if let Some(w) = app.try_state::<Arc<advice::fanwatch::FanWatch>>() {
+                    w.flush();
                 }
             }
             if let tauri::RunEvent::ExitRequested { api, .. } = event {

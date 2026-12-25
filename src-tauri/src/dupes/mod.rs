@@ -174,7 +174,7 @@ pub fn validate_root(raw: &Path, home: &Path, protected: &[PathBuf]) -> Result<P
 }
 
 /// This worker thread reads in the background: be last in line for the processor and the disk.
-fn be_gentle() {
+pub(crate) fn be_gentle() {
     // Best effort: a failure only means the thread keeps the normal priority.
     unsafe {
         let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;

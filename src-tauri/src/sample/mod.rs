@@ -106,6 +106,9 @@ struct Previous {
     energy_uj: Option<u64>,
 }
 
+/// Asked of a fan that reads 0 and has not turned since the start (its id, its name, the time in ms).
+type Expected = Box<dyn Fn(&str, &str, i64) -> bool + Send>;
+
 pub struct Collector {
     root: PathBuf,
     gpus: Vec<Box<dyn GpuSource>>,
@@ -115,6 +118,7 @@ pub struct Collector {
     heat: Option<Arc<crate::heat::Book>>,
     /// The sensor drivers that were tried on this PC and showed nothing.
     tried: Box<dyn Fn() -> Vec<String> + Send>,
+    expected: Expected,
     prev: Option<Previous>,
     /// The fastest each fan (by its id) has been seen since Lunaris started (for the Overview's fan bars).
     fan_max: std::collections::BTreeMap<String, u32>,
@@ -156,9 +160,35 @@ fn per_second(delta: u64, dt_ms: i64) -> u64 {
     }
 }
 
+/// The clock on the wall (ms) and the time since the PC started (s), of the same moment: a PC that goes to sleep between
+/// the two would look like one whose clock was set back (see `told::Clock`).
+fn same_moment(mut up: impl FnMut() -> u64, mut wall: impl FnMut() -> i64) -> (i64, u64) {
+    let mut before = up();
+    for _ in 0..5 {
+        let now = wall();
+        let after = up();
+        if after.saturating_sub(before) <= 1 {
+            return (now, after);
+        }
+        before = after;
+    }
+    // It never came to rest: better nothing about the start than something wrong.
+    (wall(), 0)
+}
+
+fn uptime(root: &Path) -> u64 {
+    read_trim(&root.join("proc/uptime")).and_then(|u| u.split_whitespace().next()?.split('.').next()?.parse().ok()).unwrap_or(0)
+}
+
 impl Collector {
+    /// Everything as it is now.
+    pub fn collect_now(&mut self, wall: impl FnMut() -> i64) -> Sample {
+        let (now_ms, uptime_secs) = same_moment(|| uptime(&self.root), wall);
+        Sample { uptime_secs, ..self.collect(now_ms) }
+    }
+
     pub fn new(root: PathBuf, gpus: Vec<Box<dyn GpuSource>>) -> Self {
-        Self { root, gpus, devices: None, heat: None, tried: Box::new(Vec::new), prev: None, fan_max: Default::default(), fans: Vec::new(), own_battery: Default::default() }
+        Self { root, gpus, devices: None, heat: None, tried: Box::new(Vec::new), expected: Box::new(|_, _, _| false), prev: None, fan_max: Default::default(), fans: Vec::new(), own_battery: Default::default() }
     }
 
     pub fn with_devices(mut self, devices: Arc<crate::devbat::Devices>) -> Self {
@@ -173,6 +203,12 @@ impl Collector {
 
     pub fn with_tried(mut self, tried: Box<dyn Fn() -> Vec<String> + Send>) -> Self {
         self.tried = tried;
+        self
+    }
+
+    /// Which fans that have not turned since the start belong in the readings all the same (see `FanWatch::expects`).
+    pub fn with_expected_fans(mut self, expected: Expected) -> Self {
+        self.expected = expected;
         self
     }
 
@@ -214,8 +250,8 @@ impl Collector {
         self.own_battery.fill(root, now_ms, &mut batteries);
         let (mut fans, volts) = (self.fans.iter().map(|(_, f)| f.clone()).collect::<Vec<_>>(), hwmon::volts(root));
         let locked = locked_from(root, &fans, volts.is_empty(), &self.tried);
-        // A 0 from a fan that was never seen turning is an empty header, as a rule.
-        fans.retain(|f| f.rpm > 0 || self.fan_max.contains_key(&f.id));
+        // A 0 from a fan that was never seen turning is an empty header, as a rule. Not from one that turned every day before.
+        fans.retain(|f| f.rpm > 0 || self.fan_max.contains_key(&f.id) || !f.graphics && (self.expected)(&f.id, &f.label, now_ms));
         for f in &mut fans {
             let top = self.fan_max.entry(f.id.clone()).or_insert(0);
             *top = (*top).max(f.rpm);
@@ -234,7 +270,7 @@ impl Collector {
             locked,
             fans,
             volts,
-            uptime_secs: read_trim(&root.join("proc/uptime")).and_then(|u| u.split_whitespace().next()?.split('.').next()?.parse().ok()).unwrap_or(0),
+            uptime_secs: uptime(root),
         };
         // Which temperature each fan sits next to: a guess from its name, worded as such in the window.
         let temps = fanheat::temps_of(&sample);
@@ -394,6 +430,28 @@ mod tests {
     }
 
     #[test]
+    fn a_sleep_in_the_middle_of_a_reading_is_not_a_clock_that_was_set_back() {
+        use std::cell::Cell;
+        // Eight hours of sleep before the clock is read, after it, and not at all.
+        for asleep_at in [1, 2, 9] {
+            let (t, step) = (Cell::new(1000i64), Cell::new(0));
+            let pass = || {
+                step.set(step.get() + 1);
+                t.set(t.get() + if step.get() == asleep_at { 28_800 } else { 0 });
+                t.get()
+            };
+            let (wall_ms, up) = same_moment(|| pass() as u64, || pass() * 1000 + 500);
+            assert_eq!(wall_ms / 1000, up as i64, "asleep at step {asleep_at}");
+        }
+        // One that never comes to rest says nothing about the start, and hangs nothing.
+        let n = Cell::new(0);
+        assert_eq!(same_moment(|| { n.set(n.get() + 100); n.get() }, || 7), (7, 0));
+        let t = temp_copy("sysroot-amd");
+        let s = Collector::new(t.path().to_path_buf(), vec![]).collect_now(|| 10_000);
+        assert_eq!((s.t_ms, s.uptime_secs), (10_000, 1000));
+    }
+
+    #[test]
     fn collector_first_sample_has_zero_rates_then_real_rates() {
         let t = temp_copy("sysroot-amd");
         put(t.path(), "sys/block/sda/size", "1000\n");
@@ -430,6 +488,29 @@ mod tests {
         put(t.path(), "sys/class/hwmon/hwmon3/fan1_input", "0\n");
         let c = c.collect(3000);
         assert_eq!(c.fans.iter().map(|f| f.rpm).collect::<Vec<_>>(), [0, 812, 640, 905]);
+    }
+
+    #[test]
+    fn a_fan_that_stood_still_from_the_start_is_there_only_when_it_is_expected() {
+        let t = temp_copy("sysroot-board");
+        let zeros = |c: Collector| {
+            let mut c = c;
+            c.collect(0);
+            c.collect(1000).fans.iter().filter(|f| f.rpm == 0).map(|f| (f.id.clone(), f.max_rpm)).collect::<Vec<_>>()
+        };
+        assert!(zeros(Collector::new(t.path().into(), vec![])).is_empty());
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let c = Collector::new(t.path().into(), vec![]).with_expected_fans(Box::new(move |id, label, t_ms| {
+            seen.lock().unwrap().push((id.to_string(), label.to_string(), t_ms));
+            id.ends_with("/fan4")
+        }));
+        let got = zeros(c);
+        assert!(got.len() == 1 && got[0].0.ends_with("/fan4") && got[0].1 == 0, "{got:?}");
+        // Asked at each reading of the empty header, once of the one that is there from then on, never of a graphics card's fan.
+        let asked = asked.lock().unwrap();
+        let of = |n: &str| asked.iter().filter(|(id, _, _)| id.ends_with(n)).map(|a| a.2).collect::<Vec<_>>();
+        assert_eq!((of("/fan3"), of("/fan4"), of("/fan1")), (vec![0, 1000], vec![0], vec![]));
     }
 
     #[test]

@@ -458,6 +458,96 @@ pub fn settle(drives: &mut [DriveHealth], remembered: &BTreeMap<String, Remember
     }
 }
 
+/// What there is to tell of one file system's counter, in numbers: more of it that comes before this was told is added.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rise {
+    /// The counter, by its salted hash.
+    pub key: String,
+    /// Whose count it is (`FsCount::owner`).
+    pub owner: String,
+    pub grown: u64,
+    /// New damaged places that checks found, and how many of them had no good copy; whether Lunaris started those checks.
+    pub places: usize,
+    pub left: usize,
+    pub ours: bool,
+    /// A check found damage in the file system's own records, wrote a warning, or could not read or write.
+    pub own: bool,
+    pub odd: bool,
+    pub io: bool,
+    /// It counts files whose check failed; or only that reading or writing did.
+    pub checks: bool,
+    pub only_io: bool,
+    /// The system's warning is news of its own, added to other news.
+    pub warned: bool,
+}
+
+impl Rise {
+    /// This and what came after it.
+    pub fn with(&self, newer: &Rise) -> Rise {
+        let warning_alone = |r: &Rise| r.odd && r.grown == 0 && r.places == 0 && !r.own;
+        Rise {
+            warned: self.warned || newer.warned || warning_alone(self) != warning_alone(newer),
+            grown: self.grown.saturating_add(newer.grown),
+            places: self.places.saturating_add(newer.places),
+            left: self.left.saturating_add(newer.left),
+            // Only when it is true of both.
+            ours: (self.ours || self.places == 0) && (newer.ours || newer.places == 0),
+            own: self.own || newer.own,
+            odd: self.odd || newer.odd,
+            io: self.io || newer.io || self.only_io != newer.only_io,
+            checks: self.checks || newer.checks,
+            only_io: self.only_io && newer.only_io,
+            ..newer.clone()
+        }
+    }
+
+    /// What is left of it once `told` of it was told.
+    pub fn after(&self, told: &Rise) -> Rise {
+        Rise { grown: self.grown.saturating_sub(told.grown), places: self.places.saturating_sub(told.places), left: self.left.saturating_sub(told.left), ..self.clone() }
+    }
+
+    pub fn event(&self) -> AlertEvent {
+        let Rise { grown, .. } = *self;
+        let places = format!("{} damaged place{}", self.places, if self.places == 1 { "" } else { "s" });
+        const OWN: &str = "found damage in the file system's own records";
+        let title = if grown > 0 {
+            format!("its file system counted {grown} more error{}", if grown == 1 { "" } else { "s" })
+        } else if self.places > 0 {
+            format!("a check found {places}")
+        } else if self.own {
+            format!("a check {OWN}")
+        } else {
+            "the system wrote a warning during a check".into()
+        };
+        let mut what: Vec<String> = Vec::new();
+        if self.places > 0 {
+            what.push(if grown > 0 { format!("A check of the files found {places}.") } else { "Some files there may be damaged.".into() });
+            if self.left == 0 {
+                what.push(if self.ours { "The system reports them as repaired." } else { "The system had a good copy to repair them from." }.into());
+            }
+        }
+        if self.own && (grown > 0 || self.places > 0) {
+            what.push(format!("A check {OWN}."));
+        }
+        if self.warned {
+            what.push("The system wrote a warning during a check.".into());
+        }
+        if self.io || (self.only_io && grown > 0) {
+            what.push("Reading or writing failed.".into());
+        }
+        if what.is_empty() && self.checks && grown > 0 {
+            what.push("Damaged spots were met again, or new ones appeared. A check tells which; the Drives page says how.".into());
+        } else {
+            if self.own || self.io || self.warned || self.places == 0 {
+                what.push("Back up what matters.".into());
+            }
+            what.push("The Drives page says more.".into());
+        }
+        AlertEvent { kind: Kind::Health, level: AlertLevel::Notice, subject: self.owner.clone(), value: grown.max(self.places as u64) as f64, title: format!("{}: {title}", self.owner), body: what.join(" ") }
+    }
+}
+
 /// Compares every counter with what is remembered and saves what is new: a notice for each file system whose total rose,
 /// none for a total seen for the first time. With `wait` (alerts are muted, or a game is open) a rise is given but not
 /// marked as told, so the next look gives it again. `true` when the saved map changed.
@@ -470,6 +560,12 @@ pub fn observe(saved: &mut BTreeMap<String, Remembered>, drives: &[DriveHealth],
 /// damage again that the owner was told of is remembered without a word; a damaged place that is new is told, also when
 /// the counter does not move. The last list says for each of them whether it was told.
 pub fn observe_with(saved: &mut BTreeMap<String, Remembered>, drives: &[DriveHealth], wait: bool, news: &BTreeMap<String, News>) -> (Vec<AlertEvent>, bool, Vec<(String, bool)>) {
+    let (out, changed, came) = rises(saved, drives, wait, news);
+    (out.iter().map(Rise::event).collect(), changed, came)
+}
+
+/// The same in numbers, as the hub keeps what waits.
+pub fn rises(saved: &mut BTreeMap<String, Remembered>, drives: &[DriveHealth], wait: bool, news: &BTreeMap<String, News>) -> (Vec<Rise>, bool, Vec<(String, bool)>) {
     let before = saved.clone();
     let mut done: Vec<&str> = Vec::new();
     let mut out = Vec::new();
@@ -501,40 +597,7 @@ pub fn observe_with(saved: &mut BTreeMap<String, Remembered>, drives: &[DriveHea
         if !tell {
             continue;
         }
-        let places = format!("{} damaged place{}", new.places, if new.places == 1 { "" } else { "s" });
-        const OWN: &str = "found damage in the file system's own records";
-        let title = if grown > 0 {
-            format!("its file system counted {grown} more error{}", if grown == 1 { "" } else { "s" })
-        } else if new.places > 0 {
-            format!("a check found {places}")
-        } else if new.own {
-            format!("a check {OWN}")
-        } else {
-            "the system wrote a warning during a check".into()
-        };
-        let mut what: Vec<String> = Vec::new();
-        if new.places > 0 {
-            what.push(if grown > 0 { format!("A check of the files found {places}.") } else { "Some files there may be damaged.".into() });
-            if new.left == 0 {
-                what.push(if new.ours { "The system reports them as repaired." } else { "The system had a good copy to repair them from." }.into());
-            }
-        }
-        if new.own && (grown > 0 || new.places > 0) {
-            what.push(format!("A check {OWN}."));
-        }
-        if new.io || (f.checks == 0 && f.io > 0 && grown > 0) {
-            what.push("Reading or writing failed.".into());
-        }
-        if what.is_empty() && f.checks > 0 && grown > 0 {
-            what.push("Damaged spots were met again, or new ones appeared. A check tells which; the Drives page says how.".into());
-        } else {
-            if new.own || new.io || new.places == 0 {
-                what.push("Back up what matters.".into());
-            }
-            what.push("The Drives page says more.".into());
-        }
-        let what = what.join(" ");
-        out.push(AlertEvent { kind: Kind::Health, level: AlertLevel::Notice, subject: f.owner(&d.model), value: grown.max(new.places as u64) as f64, title: format!("{}: {title}", f.owner(&d.model)), body: what });
+        out.push(Rise { key: first.clone(), owner: f.owner(&d.model), grown, places: new.places, left: new.left, ours: new.ours, own: new.own, odd: new.odd, io: new.io, checks: f.checks > 0, only_io: f.checks == 0 && f.io > 0, warned: false });
     }
     (out, *saved != before, came)
 }

@@ -12,6 +12,8 @@ pub struct Temps {
     pub gpu: Option<(String, f32)>,
     /// The hottest part of all: its name and temperature.
     pub hottest: Option<(String, f32)>,
+    /// The hottest drive or memory module.
+    pub others: Option<(String, f32)>,
 }
 
 /// What a fan sits next to. `kind` is "processor", "graphics" or "hottest"; `name` is for people.
@@ -61,6 +63,7 @@ pub fn temps_of(s: &super::Sample) -> Temps {
             all.push((g.name.clone(), t));
         }
     }
+    let parts = all.len();
     for d in &s.drives {
         if let Some(t) = d.temp_c {
             all.push((d.model.clone().unwrap_or_else(|| d.device.clone()), t));
@@ -69,9 +72,8 @@ pub fn temps_of(s: &super::Sample) -> Temps {
     for t in s.mem.stick_temps_c.iter().copied() {
         all.push(("the memory".into(), t));
     }
-    all.retain(|(_, t)| t.is_finite());
-    let hottest = all.into_iter().reduce(|a, b| if b.1 > a.1 { b } else { a });
-    Temps { cpu: s.cpu.temp_c.filter(|c| c.is_finite()), gpu: gpu.filter(|(_, t)| t.is_finite()), hottest }
+    let top = |of: &[(String, f32)]| of.iter().filter(|(_, t)| t.is_finite()).cloned().reduce(|a, b| if b.1 > a.1 { b } else { a });
+    Temps { cpu: s.cpu.temp_c.filter(|c| c.is_finite()), gpu: gpu.filter(|(_, t)| t.is_finite()), hottest: top(&all), others: top(&all[parts..]) }
 }
 
 #[cfg(test)]
@@ -79,7 +81,7 @@ mod tests {
     use super::*;
 
     fn temps() -> Temps {
-        Temps { cpu: Some(68.0), gpu: Some(("Example Card".into(), 55.0)), hottest: Some(("Example SSD".into(), 71.0)) }
+        Temps { cpu: Some(68.0), gpu: Some(("Example Card".into(), 55.0)), hottest: Some(("Example SSD".into(), 71.0)), others: Some(("Example SSD".into(), 71.0)) }
     }
 
     #[test]

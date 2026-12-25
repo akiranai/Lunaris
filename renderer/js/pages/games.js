@@ -2,6 +2,7 @@
 // the last year (peak temperatures per session as a small chart, then a list). Game names come from windows
 // and are untrusted: they go in with textContent only. The page asks once when it opens and then every five
 // minutes while it is on screen (a session only ends now and then).
+import { showFailed } from '../lib/readfail.js';
 import { call } from '../api.js';
 import { everyWhileShown } from '../lib/visibility.js';
 import { pageArg, hashFor } from '../lib/pagearg.js';
@@ -9,6 +10,7 @@ import { rememberGames } from '../lib/appnames.js';
 import { constellation, starCard, cardPlacement, SKY_TITLE, SKY_HELP } from '../lib/constellationmodel.js';
 import { weekBars, weekTitle, sinceView, RELATED_HEAD, RELATED_LINE, NOTHING_BETWEEN } from '../lib/gamepage.js';
 import { confirm } from '../lib/dialog.js';
+import { focusLost, keepSpot, toHeading } from '../lib/focus.js';
 import { copyField } from '../lib/copyfield.js';
 import { NO_GAMES, gamesNote, HOT_HELP, SLOW_HELP, OVERLAY_MODES, overlayIntro, RECORD_LABEL, RECORD_HELP, gameRows, sessionRows, chartModel, fpsChartModel, seriesPath, shortDate, hotterText, slowerText, overlayModel, previewWords, findGame, openGameChange } from '../lib/gamesmodel.js';
 
@@ -59,13 +61,18 @@ async function load(me) {
     console.error(e);
   }
   if (S !== me) return;
+  if (!Array.isArray(list)) {
+    // What is drawn stays; with nothing drawn yet, say so. "No games" would be a guess.
+    if (!me.games) showFailed(me.body, () => load(me));
+    return;
+  }
   me.canSee = canSee;
   me.note.textContent = gamesNote(canSee);
   const key = JSON.stringify([list, canSee]);
   if (key === me.key) return;
   me.key = key;
   const was = me.games;
-  me.games = Array.isArray(list) ? list : [];
+  me.games = list;
   rememberGames(me.games);
   me.sessions.clear();
   // The open game's overlay panel may hold choices that are not saved yet: a refresh never rebuilds it, and does
@@ -74,7 +81,10 @@ async function load(me) {
     const change = openGameChange(was, me.games, me.pick);
     if (change === 'same') return;
   }
+  // A refresh builds the list anew: the row with the keyboard keeps it.
+  const back = keepSpot(me.body);
   draw(me);
+  back();
 }
 
 function draw(me) {
@@ -83,6 +93,10 @@ function draw(me) {
     me.pick = open.key; // a link made from an older key is resolved to the game's key now
     return drawGame(me, open);
   }
+  const sky = me.games.length ? drawSky(me) : null;
+  // A refresh fills the sky before the old page goes: the page never gets shorter, so it does not jump, and the sky does
+  // not fade in a second time.
+  if (sky && me.skyW) fillSky(me, sky.wrap, me.skyW, true);
   me.body.replaceChildren();
   me.obs?.disconnect();
   me.pick = null;
@@ -95,7 +109,6 @@ function draw(me) {
   }
   const now = Math.floor(Date.now() / 1000);
   const rows = gameRows(me.games, now);
-  const sky = drawSky(me);
   if (sky) me.body.append(sky.panel);
   const panel = h('section', 'panel games-panel');
   const head = h('div', 'games-row games-row-head');
@@ -104,6 +117,7 @@ function draw(me) {
   for (const r of rows) {
     const b = h('button', 'games-row games-item');
     b.type = 'button';
+    b.dataset.key = r.key;
     b.setAttribute('aria-label', `${r.name}: ${r.hours}, ${r.sessions}. Open its sessions.`);
     const name = h('span', 'games-name');
     const top = h('span', 'games-nm');
@@ -134,12 +148,11 @@ function draw(me) {
   if (sky) {
     // Drawn at the width it has, and again when that width changes, so its stars and names keep their size.
     // The heading is watched, not the drawing: it is as wide, and drawing never changes its height.
-    let drawnW = 0;
     me.obs = new ResizeObserver(() => {
       const w = sky.wrap.clientWidth;
-      if (!w || Math.abs(w - drawnW) < 8) return;
-      fillSky(me, sky.wrap, w, drawnW > 0);
-      drawnW = w;
+      if (!w || Math.abs(w - (me.skyW ?? 0)) < 8) return;
+      fillSky(me, sky.wrap, w, me.skyW > 0);
+      me.skyW = w;
     });
     me.obs.observe(sky.title);
   }
@@ -159,7 +172,7 @@ function drawSky(me) {
 function fillSky(me, wrap, width, again) {
   // Drawn smaller by the page's text scale and shown at full width, so the names are as big as the rest of the page.
   const fs = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--fs')) || 1;
-  const W = Math.max(480, Math.min(1400, Math.round(width / fs)));
+  const W = Math.max(280, Math.min(1400, Math.round(width / fs)));
   // Beside the list (a wide window) there is room for a taller sky.
   const H = width < me.body.clientWidth * 0.6 ? 330 : 250;
   const m = constellation(me.games, W, H);
@@ -265,7 +278,11 @@ async function drawGame(me, g) {
   if (S !== me || me.pick !== g.key) return;
   if (!page) {
     panel.remove();
-    list.replaceChildren(h('p', 'muted', 'The sessions could not be read just now.'));
+    showFailed(list, async () => {
+      if (!await pageOf(me, g.key) || S !== me || me.pick !== g.key) return;
+      await drawGame(me, g);
+      toHeading(me.body.querySelector('.games-back'));
+    });
     return;
   }
   const lines = page.sessions;
@@ -317,7 +334,7 @@ async function fillOverlay(me, host, key) {
   if (S !== me || me.pick !== key) return;
   const head = [h('h3', null, 'In-game overlay'), h('p', 'muted games-help', overlayIntro(v?.installed))];
   if (!v) {
-    host.replaceChildren(...head, h('p', 'muted', 'The overlay settings could not be read just now.'));
+    showFailed(host, () => fillOverlay(me, host, key), ...head);
     return;
   }
   const sel = { mode: v.mode, record: v.record };
@@ -395,6 +412,8 @@ async function fillOverlay(me, host, key) {
         return;
       }
       await fillOverlay(me, host, key);
+      // The panel is built anew after the change.
+      if (S === me && focusLost()) toHeading(host.querySelector('button') ?? host.querySelector('h3'));
     };
     apply.addEventListener('click', run);
     refresh();

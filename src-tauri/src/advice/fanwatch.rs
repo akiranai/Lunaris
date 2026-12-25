@@ -7,6 +7,18 @@
 //! seen turning is never accused: many boards report unconnected headers as 0. One that is no
 //! longer in the readings at all did not stop either: its chip or driver went away.
 //!
+//! Two rules speak of a fan that stands still. The one about heat is below. The other one (version 13) knows from the
+//! days before that a fan always turns (`fandays`) and says so after three minutes, whatever the heat, and five after
+//! the start or a wake-up; also when it never turned since the start. For the heat rules such a fan is one that was
+//! seen turning. Of one fan only one card speaks: the heat's, once it does.
+//!
+//! When two or more fans of one chip stand still from the same moment on, only the heat rules speak: their sensor, the
+//! cable they share or a new quiet mode of the board stopped them, not wear. This cannot hide a single dead fan: it
+//! takes a second one of the same chip that stopped within the same seconds after it turned, or that always turns and
+//! stood still from the start. A dead fan beside one that rests is told: the resting one stopped at its own moment, and
+//! if that was the same by chance, the card comes once the other one turns again. One that was dead before the start
+//! did not stop at the start either: how long it stood still is remembered.
+//!
 //! Many fans stand still on purpose: a graphics card's own (never spoken of here) and those of a
 //! board with a quiet mode. A fan named for the processor or a pump is reported whenever its part
 //! is hot. Any other one may be the processor's too (many boards name none), so once the processor
@@ -18,10 +30,14 @@
 //! still for a quarter of an hour and far longer than it ever did (a worn fan sticks for some minutes, some times over,
 //! before it dies; a quiet mode lets a fan stop once things have cooled).
 
+use super::fandays::{self, Reading};
 use crate::sample::fanheat::{is_graphics, is_processor, pair, temps_of};
 use crate::sample::Sample;
+use crate::worker::{self, Flight};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Mutex;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 /// A part above this with its fan not turning is worth a card.
 pub const HOT_C: f32 = 70.0;
@@ -73,6 +89,10 @@ const MAX_STEP_S: i64 = 30;
 const MAX_BUCKETS: usize = 400;
 /// Readings older than this are not talked about.
 const STALE_S: i64 = 120;
+/// Fans of one chip that stopped this close together stopped together: they take some seconds to run out.
+const SAME_MOMENT_S: i64 = 15;
+/// How often what is remembered of the days is written at most. After its first hour a day adds nothing worth writing.
+const WRITE_EVERY_S: i64 = 1200;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoppedFan {
@@ -91,6 +111,12 @@ pub struct StoppedFan {
     pub long_rest: bool,
     /// Left alone, it is told again when this part is this hot for a minute.
     pub again: (&'static str, f32),
+    /// The heat rules speak of it. If not, all there is to say is that it always turned; `part` is then the hottest one.
+    pub hot: bool,
+    /// It turned every day before it stopped.
+    pub always: bool,
+    /// The local day it last turned on (see `timeutil::day_of`), when that is not today.
+    pub last_day: Option<i64>,
 }
 
 /// The two heats in which no fan should stand still.
@@ -113,6 +139,9 @@ impl Limits {
         Limits { top: TOP_C.min(c - TOP_BELOW_CRIT).max(HOT_C), high: HIGH_C.min(c - HIGH_BELOW_CRIT).max(HOT_C) }
     }
 }
+
+/// What a card calls it.
+pub const PROCESSOR: &str = "the processor";
 
 /// What a board's fans can follow. A part that gave hardly a reading counts as 0.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -149,9 +178,10 @@ pub struct FanFact {
 }
 
 impl FanFact {
-    /// Leaves out the fans the owner said may stand still (by id), unless the processor gets as hot as it may.
+    /// Leaves out the fans the owner said may stand still (by id), unless the processor gets as hot as it may. The
+    /// processor's own fan or pump may only rest while the processor is not warm.
     pub fn without(mut self, quiet: &BTreeMap<String, String>) -> FanFact {
-        self.stopped.retain(|f| f.at_top || !quiet.contains_key(&f.id));
+        self.stopped.retain(|f| f.at_top || f.named && f.hot && f.part == PROCESSOR || !quiet.contains_key(&f.id));
         self
     }
 }
@@ -160,6 +190,8 @@ impl FanFact {
 struct FanState {
     label: String,
     seen_spinning: bool,
+    /// Not seen since Lunaris started, but it turned every day before.
+    known: bool,
     max: u32,
     /// When this session first saw it turn, when it last did, and when it was last read at all.
     first_s: i64,
@@ -167,9 +199,10 @@ struct FanState {
     read_s: i64,
     /// Seconds spent at each speed (bucketed), to tell "ran slower for a while" from "ramped up once".
     spent: BTreeMap<u32, i64>,
-    /// Turning without a break since then, or else standing still since then.
+    /// Turning without a break since then, or else standing still since then, and whether it was seen to stop.
     turning_since: Option<i64>,
     still_since: Option<i64>,
+    fell: bool,
     /// The last reading said something else (this), and was the first to do so: one alone is not believed.
     odd: Option<(i64, bool)>,
     /// The most heat (averaged) it was seen turning at.
@@ -208,6 +241,10 @@ impl FanState {
     fn slow_secs(&self) -> i64 {
         // A bucket counts as slow only when its fastest possible speed is slow.
         self.spent.iter().filter(|(k, _)| u64::from(**k * BUCKET_RPM + BUCKET_RPM - 1) * 100 <= u64::from(self.max) * u64::from(VARIED_PCT)).map(|(_, s)| *s).sum()
+    }
+
+    fn seen(&self) -> bool {
+        self.seen_spinning || self.known
     }
 
     /// Not standing still in the heat.
@@ -277,6 +314,82 @@ struct Inner {
     /// The last three minutes of readings (processor, graphics card), and the averages over one minute of the last five.
     heat: VecDeque<(i64, [Option<f32>; 2])>,
     means: VecDeque<(i64, Heat)>,
+    /// The hottest part of all; the processor and the graphics card with their averages.
+    hottest: Option<(String, f32)>,
+    days: Days,
+}
+
+/// Where the chip of a fan sits, by the fan's id (see `hwmon::place_of`).
+type PlaceOf = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// What is remembered of the days before (see `fandays`). Without a file nothing is.
+#[derive(Default)]
+struct Days {
+    file: Option<(PathBuf, PlaceOf)>,
+    data: fandays::Data,
+    /// Where each fan's chip sits, looked up when the fan comes into the readings.
+    places: BTreeMap<String, Option<String>>,
+    /// The fans that read 0 and were left out of the readings: since when, and until when.
+    left_out: BTreeMap<String, (i64, i64)>,
+    /// The fans of another PC were looked for since the start (see `has_room`): once is enough, and it reads many files.
+    sorted_out: bool,
+    today: i64,
+    /// Something was noted since the last write, and something that is worth one.
+    noted: bool,
+    worth: bool,
+}
+
+impl Days {
+    /// The fan's memory, begun when it is first read (`new`). In another place or under another name it may be another fan:
+    /// nothing is known of that one.
+    fn of(&mut self, id: &str, label: &str, new: bool) -> Option<&mut fandays::Fan> {
+        let (_, place_of) = self.file.as_ref()?;
+        let name = || crate::apps::clean_text(label, 60);
+        if !self.places.contains_key(id) {
+            let place = place_of(id);
+            if self.data.fans.get(id).is_some_and(|f| Some(&f.place) != place.as_ref() || f.label != name()) {
+                self.data.fans.remove(id);
+            }
+            self.places.insert(id.to_string(), place);
+        }
+        if new && !self.data.fans.contains_key(id) {
+            let place = self.places.get(id)?.clone()?;
+            if !self.has_room() {
+                return None;
+            }
+            self.data.fans.insert(id.to_string(), fandays::Fan { label: name(), place, ..Default::default() });
+        }
+        self.data.fans.get_mut(id)
+    }
+
+    /// Whether one more fan can be remembered. A table that is full first loses the fans this PC does not have: at the
+    /// start they cannot be told from those whose driver comes later, or that were not read while the PC was off.
+    fn has_room(&mut self) -> bool {
+        if self.data.fans.len() >= fandays::MAX_FANS && !std::mem::replace(&mut self.sorted_out, true) {
+            let Some((_, place_of)) = self.file.as_ref() else { return false };
+            self.data.fans.retain(|id, f| place_of(id).as_ref() == Some(&f.place));
+        }
+        self.data.fans.len() < fandays::MAX_FANS
+    }
+
+    /// The fan came into the readings, or back after a while: its driver was loaded, or the computer woke up.
+    fn arrived(&mut self, id: &str, label: &str, t: i64, turning: bool) {
+        self.places.remove(id);
+        self.left_out.remove(id);
+        if let Some(f) = self.of(id, label, turning) {
+            f.arrived(t);
+        }
+    }
+
+    fn note(&mut self, id: &str, label: &str, r: Reading) {
+        let Some(f) = self.of(id, label, r.turning) else { return };
+        let worth = f.note(r);
+        (self.noted, self.worth) = (true, self.worth || worth);
+    }
+
+    fn always(&self, id: &str) -> bool {
+        self.data.fans.get(id).is_some_and(|f| f.always(self.today))
+    }
 }
 
 impl Inner {
@@ -297,12 +410,30 @@ impl Inner {
         let over = |secs: i64| Heat { cpu: part(secs, 0), gpu: part(secs, 1) };
         (over(MEAN_S), over(HIGH_FOR_S))
     }
+
+    /// Another fan of the same chip stands still from the same moment on, and not because it rests anyway: it was
+    /// turning until then, or it always turns.
+    fn stopped_together(&self, id: &str, last: i64) -> bool {
+        let chip = |id: &str| id.rsplit_once('/').map(|(c, _)| c.to_string());
+        let began = |id: &str| self.days.data.fans.get(id).and_then(|f| f.stood).or(self.fans.get(id)?.still_since);
+        let Some(at) = began(id) else { return false };
+        let others = self.fans.iter().filter(|(o, st)| *o != id && chip(o) == chip(id) && st.read_s == last && st.still_since.is_some());
+        others.filter(|(o, st)| st.fell || self.days.always(o)).any(|(o, _)| began(o).is_some_and(|b| (b - at).abs() <= SAME_MOMENT_S))
+    }
+
+    /// The hottest part, if it is known that nothing is hotter.
+    fn hottest(&self) -> (String, f32) {
+        let hot = self.hottest.iter().find(|(_, c)| *c > HOT_C || self.means.back().is_some_and(|(_, h)| h.cpu > 0.0));
+        hot.cloned().unwrap_or_default()
+    }
 }
 
 #[derive(Default)]
 pub struct FanWatch {
     inner: Mutex<Inner>,
     limits: Limits,
+    pace: Mutex<Option<i64>>,
+    flight: Arc<AtomicBool>,
 }
 
 impl FanWatch {
@@ -320,12 +451,108 @@ impl FanWatch {
         self
     }
 
+    /// With what the fans did in the days before, from `file`. `place_of` says where a fan's chip sits.
+    pub fn remembering(mut self, file: PathBuf, place_of: PlaceOf) -> FanWatch {
+        let g = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        g.days = Days { data: fandays::load(&file), file: Some((file, place_of)), ..Default::default() };
+        self
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A fan reads 0 and has not turned since the start: an empty header, as a rule, and left out of the readings. Not
+    /// when it turned every day before. The collector asks this for each such fan at each reading.
+    pub fn expects(&self, id: &str, label: &str, t_ms: i64) -> bool {
+        let t = t_ms.div_euclid(1000);
+        let mut g = self.lock();
+        let days = &mut g.days;
+        days.today = crate::timeutil::day_of(t, &crate::timeutil::local_offset_s);
+        let (from, to) = days.left_out.entry(id.to_string()).or_insert((t, t));
+        if t < *to || t - *to > MAX_STEP_S {
+            *from = t;
+        }
+        let (step, stood) = (t - *to, t - *from);
+        *to = t;
+        let (always, today) = (days.always(id), days.today);
+        let Some(f) = days.of(id, label, !always) else { return false };
+        if !always {
+            let worth = f.rests(today, step, stood);
+            (days.noted, days.worth) = (true, days.worth || worth);
+        }
+        always
+    }
+
+    /// The owner said it may stand still: what it did before says nothing any more, and where it sits is kept.
+    pub fn leave(&self, id: &str) {
+        let mut g = self.lock();
+        let days = &mut g.days;
+        days.data.fans.remove(id);
+        days.data.left_alone.remove(id);
+        if let Some(place) = days.places.get(id).cloned().flatten().filter(|_| days.data.left_alone.len() < fandays::MAX_FANS) {
+            days.data.left_alone.insert(id.to_string(), place);
+        }
+        (days.noted, days.worth) = (true, true);
+    }
+
+    /// Of the fans left alone (by id) those that sit where they sat then. Another one can have the id by now: the other
+    /// one of two equal hubs, or one on a new board. Without a place it is known by its id alone, as before.
+    pub fn still_meant(&self, mut quiet: BTreeMap<String, String>) -> BTreeMap<String, String> {
+        let g = self.lock();
+        quiet.retain(|id, _| g.days.data.left_alone.get(id).is_none_or(|at| g.days.places.get(id).is_some_and(|now| now.as_ref() == Some(at))));
+        quiet
+    }
+
+    /// Called after every reading: only decides. A worker writes what is worth it, every twenty minutes at most.
+    pub fn tick(self: &Arc<Self>, now_s: i64, skip: impl Fn() -> bool) {
+        if !self.lock().days.worth {
+            return;
+        }
+        {
+            let mut p = self.pace.lock().unwrap_or_else(|e| e.into_inner());
+            if p.is_none() {
+                *p = Some(now_s);
+            }
+            if !worker::every(&mut p, now_s, WRITE_EVERY_S) {
+                return;
+            }
+            if skip() {
+                *p = Some(now_s - WRITE_EVERY_S);
+                return;
+            }
+        }
+        let Some(flight) = Flight::take(&self.flight) else { return };
+        let me = self.clone();
+        worker::spawn("fan-days", move || {
+            let _flight = flight;
+            me.flush();
+        });
+    }
+
+    /// Writes what is remembered if anything was noted (also at quit). The copy is made under the lock, the write is not.
+    pub fn flush(&self) {
+        let (path, copy) = {
+            let mut g = self.lock();
+            let days = &mut g.days;
+            let Some((path, _)) = days.file.as_ref().filter(|_| days.noted) else { return };
+            let path = path.clone();
+            days.data.tidy(days.today);
+            (days.noted, days.worth) = (false, false);
+            (path, days.data.clone())
+        };
+        if fandays::save(&path, &copy).is_err() {
+            let mut g = self.lock();
+            (g.days.noted, g.days.worth) = (true, true);
+        }
+    }
+
     /// Folds one reading in. Cheap: a few fans, a few hundred kept averages, no allocation beyond new names.
     pub fn update(&self, s: &Sample) {
         let t = s.t_ms.div_euclid(1000);
         let temps = temps_of(s);
         let cool = temps.hottest.as_ref().is_some_and(|(_, h)| *h < COOL_C);
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.lock();
         let g = &mut *g;
         // After a break (the computer slept, or the clock was set) what was before says nothing about now.
         if g.last_s.is_some_and(|l| broke(l, t)) {
@@ -333,21 +560,31 @@ impl FanWatch {
             g.means.clear();
         }
         g.last_s = Some(t);
+        g.days.today = crate::timeutil::day_of(t, &crate::timeutil::local_offset_s);
         let now = [temps.cpu, temps.gpu.as_ref().map(|(_, c)| *c)];
         let (mean, longer) = g.mean(t, now);
         let hot = mean.hottest() > HOT_C;
+        let card = temps.gpu.as_ref().map(|(name, _)| (name.clone(), mean.gpu));
+        g.hottest = [Some((PROCESSOR.to_string(), mean.cpu)), card, temps.others.clone()].into_iter().flatten().reduce(|a, b| if b.1 > a.1 { b } else { a });
         for fan in &s.fans {
             let turning = fan.rpm > 0;
             if !g.fans.contains_key(&fan.id) {
                 // The readings leave a fan out until it turns: one that turns up later stood still until now.
                 let still_since = (g.heat.len() > 1).then_some(t);
                 g.fans.insert(fan.id.clone(), FanState { label: fan.label.clone(), read_s: t, still_since, ..Default::default() });
+                if !fan.graphics {
+                    g.days.arrived(&fan.id, &fan.label, t, turning);
+                }
             }
             let Some(st) = g.fans.get_mut(&fan.id) else { continue };
+            if !fan.graphics && (t < st.read_s || t - st.read_s > MAX_STEP_S) {
+                g.days.arrived(&fan.id, &fan.label, t, turning);
+            }
             // The same break for one fan: its chip or driver was away, which is not a fan that stopped.
             if broke(st.read_s, t) {
                 st.all_well();
                 (st.turning_since, st.still_since, st.odd, st.before_stop, st.loud_since) = (None, None, None, None, None);
+                st.fell = false;
                 (st.rest, st.warm, st.rest_warm) = (Heat::default(), 0, 0);
             }
             let step = (t - st.read_s).clamp(0, MAX_STEP_S);
@@ -355,6 +592,12 @@ impl FanWatch {
             let (was_turning, was_still) = (st.turning_since, st.still_since);
             if !st.believe(turning, t) {
                 continue;
+            }
+            let (since, first) = if turning { (st.turning_since, was_turning.is_none()) } else { (st.still_since, was_still.is_none()) };
+            let since = since.unwrap_or(t);
+            st.fell = !turning && (st.fell || was_turning.is_some());
+            if !fan.graphics {
+                g.days.note(&fan.id, &fan.label, Reading { t, day: g.days.today, step: if first { (t - since).min(MAX_STEP_S) } else { step }, turning, since });
             }
             if turning {
                 if let Some(since) = was_still {
@@ -385,7 +628,9 @@ impl FanWatch {
                 continue;
             }
             st.loud_since = None;
-            if fan.graphics || !st.seen_spinning {
+            st.known = !fan.graphics && !st.seen_spinning && g.days.always(&fan.id);
+            if fan.graphics || !st.seen() {
+                st.all_well();
                 continue;
             }
             // A fan on the board that is named for the graphics card goes by the card's heat, and only by that.
@@ -440,23 +685,23 @@ impl FanWatch {
                 Some(f) if own_hot || st.very_hot => Some((f.name, f.temp_c, true)),
                 // Said a moment ago, and just out of the warmth: it is still about the same part.
                 _ if !(st.very_hot || rests || news) => st.part.take().filter(|_| st.long_rest),
-                _ if !card && (st.very_hot || mean.cpu >= mean.gpu) => Some(("the processor".into(), mean.cpu, named)),
+                _ if !card && (st.very_hot || mean.cpu >= mean.gpu) => Some((PROCESSOR.into(), mean.cpu, named)),
                 _ => temps.gpu.as_ref().map(|(name, _)| (name.clone(), mean.gpu, named)).or_else(|| st.part.take()),
             };
         }
         g.means.push_back((t, mean));
     }
 
-    /// The name shown for a fan, if it was seen turning since Lunaris started. The chip's name goes with it when
-    /// another fan has the same label.
+    /// The name shown for a fan, if it was seen turning since Lunaris started or every day before. The chip's name goes
+    /// with it when another fan has the same label.
     pub fn name_of(&self, id: &str) -> Option<String> {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.fans.get(id).is_some_and(|f| f.seen_spinning).then(|| shown_name(&g.fans, id))
+        let g = self.lock();
+        g.fans.get(id).is_some_and(FanState::seen).then(|| shown_name(&g.fans, id))
     }
 
     /// What has held for long enough, as of the last reading. Nothing when the readings stopped coming.
     pub fn fact(&self, now_s: i64) -> FanFact {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.lock();
         let Some(last) = g.last_s else { return FanFact::default() };
         if now_s - last > STALE_S || last > now_s + STALE_S {
             return FanFact::default();
@@ -465,19 +710,30 @@ impl FanWatch {
         // A fan that is not in the last reading, or turned in it, is not one that reads 0.
         for (id, st) in g.fans.iter().filter(|(_, st)| st.read_s == last && st.odd.is_none()) {
             let long = |since: Option<i64>, secs: i64| since.is_some_and(|s| last - s >= secs);
+            let (days, named) = (g.days.data.fans.get(id), is_processor(&st.label));
+            let always = days.is_some_and(|f| f.always(g.days.today));
+            let last_day = days.and_then(|f| f.last_day(g.days.today)).filter(|d| always && *d != g.days.today);
+            let card = is_graphics(&st.label);
             if let Some((part, temp_c, named)) = &st.part {
                 let sooner = st.very_hot || long(st.stopped_since, STOPPED_FOR_S) || st.warmed && long(st.rested_since, RESTED_FOR_S);
                 if sooner || st.warmed && st.long_rest {
-                    let again = if is_graphics(&st.label) { ("the graphics card", TOP_C) } else { ("the processor", self.limits.top) };
-                    out.stopped.push(StoppedFan { id: id.clone(), label: shown_name(&g.fans, id), part: part.clone(), temp_c: *temp_c, named: *named, very_hot: st.very_hot, at_top: st.at_top, long_rest: !sooner, again });
+                    let again = if card { ("the graphics card", TOP_C) } else { (PROCESSOR, self.limits.top) };
+                    out.stopped.push(StoppedFan { id: id.clone(), label: shown_name(&g.fans, id), part: part.clone(), temp_c: *temp_c, named: *named, very_hot: st.very_hot, at_top: st.at_top, long_rest: !sooner, again, hot: true, always, last_day });
+                    continue;
                 }
+            }
+            // Not in the heat, or not for long enough: what is left is whether it always turned.
+            if st.still_since.is_some() && days.is_some_and(|f| f.stopped(last, g.days.today)) && !g.stopped_together(id, last) {
+                let again = if card { ("the graphics card", TOP_C) } else if named { (PROCESSOR, HOT_C) } else { (PROCESSOR, self.limits.top) };
+                let (part, temp_c) = g.hottest();
+                out.stopped.push(StoppedFan { id: id.clone(), label: shown_name(&g.fans, id), part, temp_c, named, very_hot: false, at_top: false, long_rest: false, again, hot: false, always, last_day });
             }
             if long(st.loud_since, LOUD_FOR_S) && st.max_is_trusted(last) {
                 out.loud.push(shown_name(&g.fans, id));
             }
         }
-        // The fan that cools the processor comes first: the card names one.
-        out.stopped.sort_by_key(|f| (!f.named, !f.very_hot, f.long_rest));
+        // What is hot comes first, then the fan that cools the processor: the card names one.
+        out.stopped.sort_by_key(|f| (!f.hot, !f.named, !f.very_hot, f.long_rest));
         out
     }
 }
@@ -489,10 +745,10 @@ fn broke(before: i64, now: i64) -> bool {
 
 fn shown_name(fans: &BTreeMap<String, FanState>, id: &str) -> String {
     let Some(st) = fans.get(id) else { return String::new() };
-    if fans.values().filter(|o| o.seen_spinning && o.label == st.label).count() < 2 {
+    if fans.values().filter(|o| o.seen() && o.label == st.label).count() < 2 {
         return st.label.clone();
     }
-    format!("{} ({})", st.label, id.split('/').next().unwrap_or_default())
+    format!("{} ({})", st.label, id.split(['/', crate::sample::hwmon::ONLY_NOW]).next().unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -1160,5 +1416,431 @@ mod tests {
         assert_eq!(w.fact(805).loud.len(), 1);
         assert_eq!(w.fact(805 + 3600), FanFact::default());
         assert_eq!(FanWatch::default().fact(100), FanFact::default());
+    }
+
+    /// Ten o'clock in the morning of a local day.
+    fn at(day: i64) -> i64 {
+        let t = day * 86_400 + 36_000;
+        t - crate::timeutil::local_offset_s(t)
+    }
+
+    fn knows(dir: &std::path::Path) -> Arc<FanWatch> {
+        placed(dir, "the board")
+    }
+
+    fn placed(dir: &std::path::Path, place: &str) -> Arc<FanWatch> {
+        let place = place.to_string();
+        Arc::new(FanWatch::default().remembering(dir.join(fandays::FILE), Box::new(move |_| Some(place.clone()))))
+    }
+
+    /// One session: readings every 5 s from `from` for `secs`, with the fans the collector would hand over (one that reads
+    /// 0 is left out until it turned, unless it is expected). The time and the facts at the end come back.
+    fn session(w: &FanWatch, from: i64, secs: i64, cpu_c: f32, fans: impl Fn(i64) -> Vec<Fan>) -> (i64, FanFact) {
+        let mut t = from;
+        while t < from + secs {
+            let mut now = fans(t - from);
+            now.retain(|f| f.rpm > 0 || w.inner.lock().unwrap().fans.contains_key(&f.id) || !f.graphics && w.expects(&f.id, &f.label, t * 1000));
+            w.update(&sample(t, cpu_c, now));
+            t += 5;
+        }
+        (t, w.fact(t - 5))
+    }
+
+    /// Seven days (100 to 106) of two hours, each a session of its own.
+    fn week(dir: &std::path::Path, fans: impl Fn(i64) -> Vec<Fan>) {
+        for d in 100..107 {
+            let w = knows(dir);
+            let (_, f) = session(&w, at(d), 7200, 45.0, &fans);
+            assert!(f.stopped.is_empty(), "day {d}: {f:?}");
+            w.flush();
+        }
+    }
+
+    fn names(f: &FanFact) -> Vec<(&str, bool)> {
+        f.stopped.iter().map(|s| (s.label.as_str(), s.hot)).collect()
+    }
+
+    fn two(a: u32, b: u32) -> Vec<Fan> {
+        vec![fan("Case Fan 2", a), fan("Fan 3", b)]
+    }
+
+    #[test]
+    fn a_fan_that_turned_every_day_is_told_three_minutes_after_it_stops_however_cool() {
+        let dir = tempfile::tempdir().unwrap();
+        week(dir.path(), |_| two(800, 700));
+        let w = knows(dir.path());
+        let (t, f) = session(&w, at(107), 1000, 45.0, |_| two(800, 700));
+        assert!(f.stopped.is_empty());
+        let (t, f) = session(&w, t, 170, 45.0, |_| two(0, 700));
+        assert!(f.stopped.is_empty(), "not yet three minutes");
+        let (t, f) = session(&w, t, 20, 45.0, |_| two(0, 700));
+        let s = &f.stopped[0];
+        assert_eq!((names(&f), s.always, s.last_day, s.part.as_str(), s.temp_c, s.named), (vec![("Case Fan 2", false)], true, None, PROCESSOR, 45.0, false));
+        // It turns again: the card goes at once, and it is not a fan that always turns any more.
+        let (t, f) = session(&w, t, 10, 45.0, |_| two(800, 700));
+        assert!(f.stopped.is_empty());
+        let (t, _) = session(&w, t, 600, 45.0, |_| two(800, 700));
+        let (_, f) = session(&w, t, 3000, 45.0, |_| two(0, 700));
+        assert!(f.stopped.is_empty(), "{f:?}");
+    }
+
+    #[test]
+    fn one_that_is_dead_from_the_first_reading_on_is_told_after_five_minutes_and_every_day_after() {
+        let dir = tempfile::tempdir().unwrap();
+        week(dir.path(), |_| two(800, 700));
+        for d in [107, 108, 160] {
+            let w = knows(dir.path());
+            let (t, f) = session(&w, at(d), 295, 40.0, |_| two(0, 700));
+            assert!(f.stopped.is_empty(), "{d}: {f:?}");
+            let (t, f) = session(&w, t, 20, 40.0, |_| two(0, 700));
+            assert_eq!((names(&f), f.stopped[0].last_day), (vec![("Case Fan 2", false)], Some(106)), "{d}");
+            assert_eq!(w.name_of("board/Case Fan 2").as_deref(), Some("Case Fan 2"));
+            // In the heat it is the heat's card, and there is only one. Before, such a fan was never told at all.
+            let (t, f) = session(&w, t, 1000, 80.0, |_| two(0, 700));
+            assert_eq!((names(&f), f.stopped[0].always), (vec![("Case Fan 2", true)], true), "{d}");
+            assert!(f.stopped[0].temp_c > 79.0);
+            // Cool again: back to what is known without the heat.
+            let (_, f) = session(&w, t, 2000, 45.0, |_| two(0, 700));
+            assert_eq!(names(&f), [("Case Fan 2", false)], "{d}");
+            w.flush();
+        }
+    }
+
+    #[test]
+    fn a_wake_up_and_a_sensor_driver_that_comes_late_get_five_minutes() {
+        let dir = tempfile::tempdir().unwrap();
+        week(dir.path(), |_| two(800, 700));
+        let w = knows(dir.path());
+        let (t, _) = session(&w, at(107), 1000, 45.0, |_| two(800, 700));
+        // Asleep for an hour; the fan starts four minutes after the rest.
+        let (t, f) = session(&w, t + 3600, 240, 45.0, |_| two(0, 700));
+        assert!(f.stopped.is_empty());
+        let (t, _) = session(&w, t, 900, 45.0, |_| two(800, 700));
+        // The driver is unloaded: no fan is accused of being gone.
+        let (t, f) = session(&w, t, 1800, 45.0, |_| vec![]);
+        assert!(f.stopped.is_empty());
+        let (t, f) = session(&w, t, 295, 45.0, |_| two(0, 700));
+        assert!(f.stopped.is_empty());
+        let (_, f) = session(&w, t, 20, 45.0, |_| two(0, 700));
+        assert_eq!(names(&f), [("Case Fan 2", false)], "a dead one is told all the same");
+        // Asleep and dead: it was dead before, and is told again after the five minutes.
+        let (t, f) = session(&w, t + 7200, 295, 45.0, |_| two(0, 700));
+        assert!(f.stopped.is_empty());
+        assert_eq!(names(&session(&w, t, 20, 45.0, |_| two(0, 700)).1), [("Case Fan 2", false)]);
+    }
+
+    #[test]
+    fn single_false_readings_change_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let flicker = |t: i64| two(if t % 300 == 0 { 0 } else { 800 }, 700);
+        week(dir.path(), flicker);
+        let w = knows(dir.path());
+        let (t, _) = session(&w, at(107), 1000, 45.0, flicker);
+        assert_eq!(names(&session(&w, t, 200, 45.0, |_| two(0, 700)).1), [("Case Fan 2", false)]);
+        // And one false speed does not take a dead fan's standing still away.
+        let (_, f) = session(&w, t + 200, 100, 45.0, |t| two(if t == 50 { 800 } else { 0 }, 700));
+        assert_eq!(names(&f), [("Case Fan 2", false)]);
+    }
+
+    #[test]
+    fn in_the_first_week_and_without_a_file_only_the_heat_speaks() {
+        let dir = tempfile::tempdir().unwrap();
+        for d in 100..106 {
+            let w = knows(dir.path());
+            session(&w, at(d), 7200, 45.0, |_| two(800, 700));
+            w.flush();
+        }
+        for w in [knows(dir.path()), Arc::new(FanWatch::default())] {
+            let (t, _) = session(&w, at(106), 1000, 45.0, |_| two(800, 700));
+            let (t, f) = session(&w, t, 3000, 45.0, |_| two(0, 700));
+            assert!(f.stopped.is_empty(), "{f:?}");
+            assert_eq!(names(&session(&w, t, 1000, 80.0, |_| two(0, 700)).1), [("Case Fan 2", true)], "as before");
+        }
+    }
+
+    #[test]
+    fn a_fan_that_rests_is_never_said_to_always_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        // It rests for half an hour in the middle of each session; the other one only on the first day.
+        for d in 100..110 {
+            let w = knows(dir.path());
+            session(&w, at(d), 7200, 45.0, |t| two(if (3000..4800).contains(&t) { 0 } else { 800 }, if d == 100 && (3600..5000).contains(&t) { 0 } else { 700 }));
+            w.flush();
+        }
+        let w = knows(dir.path());
+        let (_, f) = session(&w, at(110), 3000, 45.0, |_| two(0, 0));
+        assert!(f.stopped.is_empty(), "{f:?}");
+        assert!(w.inner.lock().unwrap().fans.is_empty(), "and it is left out until it turns, as before");
+    }
+
+    #[test]
+    fn fans_of_one_chip_that_stop_together_are_not_told_and_a_single_dead_one_beside_them_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let four = |a, b, c, d| vec![fan("Fan 1", a), fan("Fan 2", b), fan("Fan 3", c), on("hub", "Fan 1", d)];
+        week(dir.path(), |_| four(800, 800, 800, 800));
+        // The board's sensor reads 0 for all; the hub's fan is told.
+        let w = knows(dir.path());
+        let (t, _) = session(&w, at(107), 1000, 45.0, |_| four(800, 800, 800, 800));
+        let (t, f) = session(&w, t, 600, 45.0, |_| four(0, 0, 0, 0));
+        assert_eq!(names(&f), [("Fan 1 (hub)", false)]);
+        // In the heat each of them is told.
+        assert_eq!(session(&w, t, 1000, 95.0, |_| four(0, 0, 0, 0)).1.stopped.len(), 4);
+        // Two of three from the same moment on, one ten seconds after the other: not said. A third later: told.
+        let w = knows(dir.path());
+        let (t, _) = session(&w, at(107), 1000, 45.0, |_| four(800, 800, 800, 800));
+        let (t, f) = session(&w, t, 600, 45.0, |t| four(0, if t < 10 { 800 } else { 0 }, 800, 800));
+        assert!(f.stopped.is_empty(), "{f:?}");
+        assert_eq!(names(&session(&w, t, 600, 45.0, |_| four(0, 0, 0, 800)).1), [("Fan 3", false)]);
+        // Once one of the two turns again, the sensor is not at fault: the other one is told.
+        assert_eq!(names(&session(&w, t, 600, 45.0, |t| four(0, if t < 100 { 0 } else { 800 }, 800, 800)).1), [("Fan 1 (board)", false)]);
+    }
+
+    #[test]
+    fn a_dead_fan_is_told_beside_one_that_rests_and_beside_one_that_was_dead_before() {
+        let dir = tempfile::tempdir().unwrap();
+        // Fan 3 rests every day; Case Fan 2 dies while the PC is off, so both read 0 from the start.
+        let rests = |t: i64| if t < 3000 { 0 } else { 700 };
+        week(dir.path(), |t| two(800, rests(t)));
+        let w = knows(dir.path());
+        assert_eq!(names(&session(&w, at(107), 320, 45.0, |t| two(0, rests(t))).1), [("Case Fan 2", false)]);
+        // Or it dies while the PC sleeps, and Fan 3 rests from the wake-up on: the same moment, but one of them rests anyway.
+        let w = knows(dir.path());
+        let (t, _) = session(&w, at(107), 4000, 45.0, |t| two(800, rests(t)));
+        assert_eq!(names(&session(&w, t + 3600, 320, 45.0, |t| two(0, rests(t))).1), [("Case Fan 2", false)]);
+        // Both always turned; one dies today, the other one overnight.
+        let dir = tempfile::tempdir().unwrap();
+        week(dir.path(), |_| two(800, 700));
+        let w = knows(dir.path());
+        let (_, f) = session(&w, at(107), 4000, 45.0, |t| two(if t < 1000 { 800 } else { 0 }, 700));
+        assert_eq!(names(&f), [("Case Fan 2", false)]);
+        w.flush();
+        let w = knows(dir.path());
+        assert_eq!(names(&session(&w, at(108), 320, 45.0, |_| two(0, 0)).1), [("Case Fan 2", false), ("Fan 3", false)]);
+    }
+
+    #[test]
+    fn on_another_board_or_under_another_name_a_fan_is_learned_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        week(dir.path(), |_| two(800, 700));
+        let file = std::fs::read(dir.path().join(fandays::FILE)).unwrap();
+        let w = placed(dir.path(), "another board");
+        let (t, f) = session(&w, at(107), 1000, 45.0, |_| two(0, 700));
+        assert!(f.stopped.is_empty() && !w.inner.lock().unwrap().fans.contains_key("board/Case Fan 2"), "{f:?}");
+        assert!(session(&w, t, 1000, 45.0, |_| two(0, 0)).1.stopped.is_empty());
+        // A name the driver gives it since an update.
+        std::fs::write(dir.path().join(fandays::FILE), &file).unwrap();
+        let renamed = |rpm| vec![Fan { label: "Pump".into(), ..fan("Case Fan 2", rpm) }];
+        assert!(session(&knows(dir.path()), at(107), 1000, 45.0, |_| renamed(0)).1.stopped.is_empty());
+        // The system names no place for its chip: not remembered, not told.
+        let nowhere = Arc::new(FanWatch::default().remembering(dir.path().join("other.json"), Box::new(|_| None)));
+        for d in 100..108 {
+            session(&nowhere, at(d), 7200, 45.0, |_| two(800, 700));
+        }
+        assert!(session(&nowhere, at(108), 1000, 45.0, |t| two(if t < 300 { 800 } else { 0 }, 700)).1.stopped.is_empty());
+    }
+
+    #[test]
+    fn a_graphics_cards_own_fan_is_never_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        week(dir.path(), |_| vec![on("amdgpu", "GPU Fan", 900)]);
+        let w = knows(dir.path());
+        assert!(!dir.path().join(fandays::FILE).exists());
+        assert!(session(&w, at(107), 1000, 45.0, |t| vec![on("amdgpu", "GPU Fan", if t < 300 { 900 } else { 0 })]).1.stopped.is_empty());
+    }
+
+    #[test]
+    fn the_processors_fan_comes_first_and_one_said_to_rest_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let fans = |a, b| vec![fan("Case Fan 2", a), on("cooler", "CPU Fan", b)];
+        week(dir.path(), |_| fans(800, 900));
+        let w = knows(dir.path());
+        let (t, _) = session(&w, at(107), 1000, 45.0, |_| fans(800, 900));
+        let (t, f) = session(&w, t, 200, 45.0, |_| fans(0, 0));
+        assert_eq!(names(&f), [("CPU Fan", false), ("Case Fan 2", false)]);
+        assert_eq!((f.stopped[0].named, f.stopped[0].again, f.stopped[1].again), (true, (PROCESSOR, HOT_C), (PROCESSOR, TOP_C)));
+        // Both may rest. While it is cool nothing is said; the processor's own is told again once that is warm.
+        let quiet: BTreeMap<String, String> = [("cooler/CPU Fan", "CPU Fan"), ("board/Case Fan 2", "Case Fan 2")].map(|(a, b)| (a.to_string(), b.to_string())).into();
+        assert!(f.without(&quiet).stopped.is_empty());
+        w.leave("cooler/CPU Fan");
+        assert!(names(&w.fact(t - 5)) == [("Case Fan 2", false)], "what it did before is forgotten");
+        let (_, f) = session(&w, t, 100, 75.0, |_| fans(0, 0));
+        assert_eq!(names(&f.without(&quiet)), [("CPU Fan", true)]);
+        w.flush();
+        assert!(!fandays::load(&dir.path().join(fandays::FILE)).fans.contains_key("cooler/CPU Fan"));
+    }
+
+    #[test]
+    fn nothing_is_called_cool_when_the_heat_is_not_known() {
+        let dir = tempfile::tempdir().unwrap();
+        week(dir.path(), |_| two(800, 700));
+        let w = knows(dir.path());
+        let mut f = FanFact::default();
+        for n in 0..100 {
+            w.update(&Sample { cpu: CpuView { temp_c: None, ..sample(0, 0.0, vec![]).cpu }, ..sample(at(107) + n * 5, 0.0, two(if n < 20 { 800 } else { 0 }, 700)) });
+            f = w.fact(at(107) + n * 5);
+        }
+        assert_eq!((names(&f), f.stopped[0].part.as_str()), (vec![("Case Fan 2", false)], ""));
+    }
+
+    #[test]
+    fn it_is_written_seldom_by_a_worker_and_not_while_it_may_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(fandays::FILE);
+        let w = knows(dir.path());
+        let settled = |w: &Arc<FanWatch>| while w.flight.load(std::sync::atomic::Ordering::SeqCst) { std::thread::sleep(std::time::Duration::from_millis(5)) };
+        let mut writes = vec![];
+        for n in 0..(5 * 3600 / 5) {
+            let t = at(100) + n * 5;
+            w.update(&sample(t, 45.0, two(800, 700)));
+            // From the first write on, half an hour in which it may not.
+            w.tick(t, || (1800..3600).contains(&(n * 5)));
+            settled(&w);
+            if path.exists() {
+                writes.push(n * 5);
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+        assert_eq!(writes, [1205, 3600, 4800], "and after the first hour of a day nothing more");
+        // At quit what is left is written, once.
+        w.flush();
+        assert!(path.exists());
+        std::fs::remove_file(&path).unwrap();
+        w.flush();
+        assert!(!path.exists(), "nothing new");
+    }
+
+    #[test]
+    fn a_fan_that_rests_on_whole_days_is_never_said_to_turn_every_day() {
+        let dir = tempfile::tempdir().unwrap();
+        // It turns all day on one day and reads 0 all day on the next.
+        for d in 100..130 {
+            let w = knows(dir.path());
+            let (_, f) = session(&w, at(d), 7200, 45.0, |_| two(if d % 2 == 0 { 2400 } else { 0 }, 700));
+            assert!(f.stopped.is_empty(), "day {d}: {f:?}");
+            w.flush();
+        }
+        // One that turned for a week, rested for five and turned for another one has rested too.
+        let dir = tempfile::tempdir().unwrap();
+        week(dir.path(), |_| two(800, 700));
+        for d in 107..160 {
+            let w = knows(dir.path());
+            let rests = (107..142).contains(&d) || d >= 152;
+            let (_, f) = session(&w, at(d), 4000, 45.0, |_| two(if rests { 0 } else { 800 }, 700));
+            // The first rest of all cannot be told from a dead fan.
+            assert_eq!(f.stopped.len(), usize::from(d < 142), "day {d}: {f:?}");
+            w.flush();
+        }
+    }
+
+    #[test]
+    fn a_long_rest_of_one_that_is_not_known_to_always_turn_is_not_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        // Three days are not enough to know it, then it rests for five weeks and turns for ten days.
+        for d in 100..150 {
+            let w = knows(dir.path());
+            let (_, f) = session(&w, at(d), 4000, 45.0, |_| two(if (103..138).contains(&d) || d == 149 { 0 } else { 800 }, 700));
+            assert!(f.stopped.is_empty(), "day {d}: {f:?}");
+            w.flush();
+        }
+    }
+
+    #[test]
+    fn a_rest_before_a_sleep_counts_when_the_fan_turns_only_a_while_after_waking() {
+        let dir = tempfile::tempdir().unwrap();
+        for d in 100..107 {
+            let w = knows(dir.path());
+            session(&w, at(d), 3600, 45.0, |_| two(0, 700));
+            session(&w, at(d) + 7200, 7200, 45.0, |t| two(if t < 60 { 0 } else { 900 }, 700));
+            w.flush();
+        }
+        let (_, f) = session(&knows(dir.path()), at(107), 3600, 45.0, |_| two(0, 700));
+        assert!(f.stopped.is_empty(), "{f:?}");
+    }
+
+    #[test]
+    fn a_dead_fan_stays_told_for_months_also_with_a_loose_plug() {
+        for twitch in [0, 20, 40] {
+            let dir = tempfile::tempdir().unwrap();
+            week(dir.path(), |_| two(800, 700));
+            for d in 107..170 {
+                let w = knows(dir.path());
+                // The plug lets it turn for some seconds, three times in each session.
+                let (_, f) = session(&w, at(d), 4000, 45.0, |t| two(if t % 1300 >= 1000 && t % 1300 < 1000 + twitch { 800 } else { 0 }, 700));
+                assert_eq!((names(&f), f.stopped.first().and_then(|s| s.last_day)), (vec![("Case Fan 2", false)], Some(106)), "day {d}, {twitch} s");
+                w.flush();
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_full_of_fans_of_another_pc_makes_room() {
+        let dir = tempfile::tempdir().unwrap();
+        week(dir.path(), |_| two(800, 700));
+        let path = dir.path().join(fandays::FILE);
+        let mut d = fandays::load(&path);
+        let stranger = fandays::Fan { place: "elsewhere".into(), read_on: 107, ..d.fans["board/Fan 3"].clone() };
+        // This PC's own dead fan was read last before all of them; the other one is not in the file.
+        d.fans.remove("board/Fan 3");
+        (0..64).for_each(|n| _ = d.fans.insert(format!("a{n}/fan1"), stranger.clone()));
+        fandays::save(&path, &d).unwrap();
+        for d in 108..116 {
+            let w = knows(dir.path());
+            let (_, f) = session(&w, at(d), 4000, 45.0, |t| two(0, if d == 115 && t > 1000 { 0 } else { 700 }));
+            assert_eq!(f.stopped.len(), if d == 115 { 2 } else { 1 }, "day {d}: {f:?}");
+            w.flush();
+        }
+        let left = fandays::load(&path).fans;
+        assert_eq!(left.keys().collect::<Vec<_>>(), ["board/Case Fan 2", "board/Fan 3"]);
+    }
+
+    #[test]
+    fn it_may_rest_is_said_of_the_fan_in_that_place_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let quiet: BTreeMap<String, String> = [("board/Case Fan 2".to_string(), "Case Fan 2".to_string())].into();
+        let hot = |w: &FanWatch, d: i64| {
+            let (t, _) = session(w, at(d), 1000, 60.0, |_| two(800, 700));
+            session(w, t, 1000, 80.0, |_| two(0, 700)).1.without(&w.still_meant(quiet.clone())).stopped.len()
+        };
+        // Left alone by a version that did not keep the place: it holds as it did.
+        let w = placed(dir.path(), "socket 1");
+        assert_eq!(hot(&w, 100), 0);
+        w.leave("board/Case Fan 2");
+        w.flush();
+        assert_eq!(hot(&placed(dir.path(), "socket 1"), 101), 0);
+        // The other one of two equal hubs has the id now: that one is told.
+        let w = placed(dir.path(), "socket 2");
+        assert_eq!(hot(&w, 102), 1);
+        w.flush();
+        assert_eq!(hot(&placed(dir.path(), "socket 1"), 103), 0, "and the first one is still left alone");
+    }
+
+    #[test]
+    fn with_more_fans_than_are_kept_their_places_are_not_looked_up_over_and_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        let w = Arc::new(FanWatch::default().remembering(dir.path().join(fandays::FILE), Box::new(move |_| {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some("here".into())
+        })));
+        let all: Vec<_> = (0..80).map(|n| fan(&format!("Fan {n}"), if n % 2 == 0 { 800 } else { 0 })).collect();
+        session(&w, at(100), 3000, 45.0, |_| all.clone());
+        let n = asked.load(std::sync::atomic::Ordering::Relaxed);
+        assert!((80..=80 + fandays::MAX_FANS).contains(&n), "{n}");
+    }
+
+    #[test]
+    fn a_fan_whose_place_is_not_known_any_more_can_be_left_alone_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let quiet: BTreeMap<String, String> = [("board/Case Fan 2".to_string(), "Case Fan 2".to_string())].into();
+        let w = placed(dir.path(), "socket 1");
+        session(&w, at(100), 100, 45.0, |_| two(800, 700));
+        w.leave("board/Case Fan 2");
+        w.flush();
+        let w = Arc::new(FanWatch::default().remembering(dir.path().join(fandays::FILE), Box::new(|_| None)));
+        session(&w, at(101), 100, 45.0, |_| two(800, 700));
+        assert!(w.still_meant(quiet.clone()).is_empty());
+        w.leave("board/Case Fan 2");
+        assert_eq!(w.still_meant(quiet.clone()), quiet);
     }
 }

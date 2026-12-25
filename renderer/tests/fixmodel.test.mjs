@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EXPLAIN_INTRO, stepAction, stepButton, findServiceRow, newChecklist, progressText } from '../js/lib/fixmodel.js';
+import { FIX_BUTTON, fixWords, EXPLAIN_INTRO, stepAction, stepButton, findServiceRow, newChecklist, progressText } from '../js/lib/fixmodel.js';
 
 test('each kind of step does exactly one thing', () => {
   assert.deepEqual(stepAction({ kind: 'open_page', page: 'history', arg: 'metric=cpu_temp' }), { type: 'hash', hash: '#history?tab=graphs&metric=cpu_temp' });
@@ -61,4 +61,10 @@ test('the copy intro says only what the scrubber does and admits what may remain
 test('a step to do by hand has no action and no button', () => {
   assert.deepEqual(stepAction({ kind: 'by_hand', label: 'Unplug it' }), { type: 'none' });
   assert.equal(stepButton({ kind: 'by_hand', label: 'Unplug it' }), null);
+});
+
+test('the button that opens a guide says "What to check" on the card of a fan, where Lunaris cannot fix anything', () => {
+  assert.equal(fixWords('fan_stopped'), 'What to check');
+  assert.equal(fixWords('drive_full'), FIX_BUTTON);
+  assert.equal(fixWords(undefined), FIX_BUTTON);
 });

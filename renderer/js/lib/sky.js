@@ -791,7 +791,9 @@ export function startSky(canvas, { visibility, reduced, onReduce, area = documen
   }
 
   // ---- the loops ----
-  const shown = () => !visibility.hidden && document.visibilityState !== 'hidden';
+  // Open but on no screen (`away`) still counts as shown here: the sky is held where it is, not taken apart, so it
+  // stands there at once when the window comes back into view.
+  const shown = () => (!visibility.hidden || visibility.away) && document.visibilityState !== 'hidden';
   // What runs comes from skyPlan (tested): one still frame and no loop with Reduce motion or a style
   // that does not move; nothing at all while hidden.
   const plan = () => skyPlan(style, { reduced: reduced(), hidden: !shown() });
@@ -878,7 +880,7 @@ export function startSky(canvas, { visibility, reduced, onReduce, area = documen
   // Where the motion is (skyMotion, motionSwitch: tested), whatever order the focus, the window's
   // showing, the style and the settings changed in. Nothing else starts or stops the loops.
   const motion = motionSwitch({ start: startLive, stop: stopLive, hold: holdLive, resume: resumeLive });
-  const target = () => skyMotion(style, { reduced: reduced(), hidden: !shown(), focused, background });
+  const target = () => skyMotion(style, { reduced: reduced(), hidden: !shown(), away: visibility.away, focused, background });
   const held = () => motion.state === 'hold';
 
   /** Runs or stops the loops to match the current state; a still frame when motion is off. */
@@ -899,8 +901,8 @@ export function startSky(canvas, { visibility, reduced, onReduce, area = documen
         if (still()) { settleMood(); drawStill(); frames.want(frameKey()); frames.done(); } else drawLayers(STILL_T, true);
       }
     }
-    // The tint's clock: due again on showing, then every ten minutes while shown.
-    if (shown()) { if (tintDue(tintAt, now())) applyTint(); scheduleTint(); }
+    // The tint's clock: due again on showing, then every ten minutes while in view.
+    if (shown() && !visibility.away) { if (tintDue(tintAt, now())) applyTint(); scheduleTint(); }
     else if (tintTimer != null) { clearTimeout(tintTimer); tintTimer = null; }
   }
 
@@ -929,7 +931,7 @@ export function startSky(canvas, { visibility, reduced, onReduce, area = documen
   }
 
   function scheduleTint() {
-    if (tintTimer != null || !follow || forcedTint || !shown()) return;
+    if (tintTimer != null || !follow || forcedTint || !shown() || visibility.away) return;
     tintTimer = setTimeout(() => { tintTimer = null; if (!shown()) return; applyTint(); scheduleTint(); }, TINT_EVERY_MS);
   }
 

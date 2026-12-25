@@ -356,6 +356,24 @@ fn the_view_selects_news_published_after_the_last_full_update() {
 }
 
 #[test]
+fn the_news_line_and_the_updates_box_give_the_same_age() {
+    // Two days and an hour ago said "49 hours"-style ages in one place and whole days of 24 hours in the other.
+    for (ago, rig) in [(2 * 3600, Rig::new()), (30 * 3600, Rig::new()), (4 * 86_400 + 13 * 3600, Rig::new())] {
+        let last = now() - ago;
+        let (y, mo, d) = crate::letter::months::civil_from_days(last.div_euclid(86_400));
+        let s = last.rem_euclid(86_400);
+        rig.update_at(&format!("{y}-{mo:02}-{d:02}T{:02}:{:02}:{:02}+0000", s / 3600, s / 60 % 60, s % 60));
+        let said = match crate::timeutil::days_ago(last, now(), &crate::timeutil::local_offset_s) {
+            0 => "today".to_string(),
+            1 => "1 day ago".to_string(),
+            n => format!("{n} days ago"),
+        };
+        let v = rig.news().view(now(), false).unwrap();
+        assert!(v.scope.starts_with(&format!("News since your last full system update, {said}.")), "{said}: {}", v.scope);
+    }
+}
+
+#[test]
 fn with_no_known_update_the_last_thirty_days_are_shown() {
     let rig = Rig::new(); // no package log at all
     let v = rig.news().view(now(), false).unwrap();

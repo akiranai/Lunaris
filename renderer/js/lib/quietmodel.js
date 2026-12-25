@@ -1,6 +1,6 @@
 // Quiet hours on the Settings page: the sentence under them, and reading a typed time.
 
-export const QUIET_SENTENCE = 'During them only "Not good" messages and news of a failing drive appear, without a sound; the rest waits, and one short summary follows.';
+export const QUIET_SENTENCE = 'During them only "Not good" messages and news of a failing drive appear, without a sound; the rest waits, and a short summary follows.';
 
 /** "8:05" or "8.05" as "08:05"; null when it is not a time of day. */
 export function readTime(text) {

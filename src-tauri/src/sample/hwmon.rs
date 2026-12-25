@@ -118,13 +118,52 @@ fn label(h: &Hwmon, prefix: &str, n: u32) -> Option<String> {
 /// Chips that are a graphics card; their voltages are not the board's.
 const GPU_CHIPS: [&str; 5] = ["amdgpu", "radeon", "nouveau", "i915", "xe"];
 
-/// A chip's name; where two chips have the same one, also where each is connected.
+/// The name of a USB device without the count it gets anew at each start and each time it is plugged in
+/// ("0003:1E71:2007.0005"); None when it has no such count.
+fn uncounted(name: &str) -> Option<&str> {
+    let (device, n) = name.split_once('.')?;
+    (device.matches(':').count() == 2 && n.len() == 4 && n.bytes().all(|b| b.is_ascii_hexdigit())).then_some(device)
+}
+
+/// What the chip is connected to, as the system names it: the device, or the socket of one that is only counted.
+fn socket(h: &Hwmon) -> Option<String> {
+    let link = h.dir.join("device");
+    let at = fs::canonicalize(&link).or_else(|_| fs::read_link(&link)).ok()?;
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+    let device = name(&at)?;
+    if uncounted(&device).is_some() { name(at.parent()?) } else { Some(device) }
+}
+
+/// Ends what an id shows of a chip that nothing tells from another one of its name; the rest holds until the next start.
+pub const ONLY_NOW: char = '~';
+
+/// A chip's name; where two chips have the same one, also where each is connected. When that is the same too, an id that
+/// no chip has after the next start: which is which cannot be told then.
 fn chip_id(h: &Hwmon, all: &[Hwmon]) -> String {
-    if all.iter().filter(|o| o.name == h.name).count() < 2 {
+    let equal = || all.iter().filter(|o| o.name == h.name && o.dir != h.dir);
+    if equal().next().is_none() {
         return h.name.clone();
     }
-    let place = fs::read_link(h.dir.join("device")).ok().and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned()));
-    format!("{}@{}", h.name, place.unwrap_or_else(|| h.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()))
+    match socket(h) {
+        Some(at) if equal().all(|o| socket(o).as_ref() != Some(&at)) => format!("{}@{at}", h.name),
+        _ => {
+            let start = h.dir.ancestors().nth(4).and_then(|root| read_trim(&root.join("proc/sys/kernel/random/boot_id"))).unwrap_or_default();
+            let device = fs::read_link(h.dir.join("device")).unwrap_or_default();
+            format!("{}@{}{ONLY_NOW}{start} {}", h.name, h.dir.file_name().unwrap_or_default().to_string_lossy(), device.file_name().unwrap_or_default().to_string_lossy())
+        }
+    }
+}
+
+/// Where the chip of the fan `id` sits, the same after every restart: the board's name and the chip's path in the system,
+/// without the count of a USB device. None when the system names no place for it, or the same one for two.
+pub fn place_of(root: &Path, id: &str) -> Option<String> {
+    let chip = id.rsplit_once('/').map(|(c, _)| c).filter(|c| !c.contains(ONLY_NOW))?;
+    let chips = hwmons(root);
+    let at = fs::canonicalize(chips.iter().find(|h| chip_id(h, &chips) == chip)?.dir.join("device")).ok()?;
+    let sys = fs::canonicalize(root.join("sys")).ok()?;
+    let parts: Vec<String> = at.strip_prefix(&sys).ok()?.iter().map(|p| p.to_string_lossy()).map(|p| uncounted(&p).unwrap_or(&p).to_string()).collect();
+    let board = |what: &str| read_trim(&root.join("sys/class/dmi/id").join(what)).unwrap_or_default();
+    Some(format!("{} {}: {}", board("board_vendor"), board("board_name"), parts.join("/")).chars().take(400).collect())
 }
 
 /// Readings outside these are a broken sensor or a wrong scale, not a measurement: never shown.
@@ -165,10 +204,12 @@ pub fn fans_with(root: &Path, touch: &dyn Fn(&str) -> Touch, last: &[CardFan]) -
             }
             Touch::Asleep => continue,
         }
-        for n in indices(h, "fan") {
+        let fans = indices(h, "fan");
+        let chip = if fans.is_empty() { String::new() } else { chip_id(h, &chips) };
+        for n in fans {
             let Some(rpm) = read_trim(&h.dir.join(format!("fan{n}_input"))).and_then(|v| v.parse::<u32>().ok()) else { continue };
             if rpm <= MAX_RPM {
-                out.push((card.clone(), Fan { id: format!("{}/fan{n}", chip_id(h, &chips)), label: label(h, "fan", n).unwrap_or_else(|| format!("Fan {n}")), graphics, rpm, max_rpm: rpm, follows: None }));
+                out.push((card.clone(), Fan { id: format!("{chip}/fan{n}"), label: label(h, "fan", n).unwrap_or_else(|| format!("Fan {n}")), graphics, rpm, max_rpm: rpm, follows: None }));
             }
         }
     }
@@ -349,6 +390,31 @@ mod tests {
     }
 
     #[test]
+    fn a_fans_place_stays_the_same_over_restarts_and_changes_with_the_board_or_the_socket() {
+        let pc = |board: &str, n: u32, count: &str, port: &str| {
+            let t = tempfile::tempdir().unwrap();
+            put(t.path(), "sys/class/dmi/id/board_vendor", "Example\n");
+            put(t.path(), "sys/class/dmi/id/board_name", &format!("{board}\n"));
+            for (i, name, at) in [(n, "nct6799", "platform/nct6775.656".to_string()), (n + 1, "examplehub", format!("pci0000:00/usb1/{port}/{port}:1.0/0003:1E71:2007.{count}"))] {
+                let c = format!("sys/class/hwmon/hwmon{i}");
+                put(t.path(), &format!("{c}/name"), &format!("{name}\n"));
+                put(t.path(), &format!("sys/devices/{at}/uevent"), "");
+                std::os::unix::fs::symlink(t.path().join("sys/devices").join(at), t.path().join(&c).join("device")).unwrap();
+            }
+            put(t.path(), "sys/class/hwmon/hwmon99/name", "nowhere\n");
+            ["nct6799/fan2", "examplehub/fan1", "nowhere/fan1", "gone/fan1"].map(|id| place_of(t.path(), id))
+        };
+        let [board, hub, nowhere, gone] = pc("BOARD A", 2, "0005", "1-4");
+        assert_eq!(board.as_deref(), Some("Example BOARD A: devices/platform/nct6775.656"));
+        assert_eq!(hub.as_deref(), Some("Example BOARD A: devices/pci0000:00/usb1/1-4/1-4:1.0/0003:1E71:2007"));
+        assert_eq!((nowhere, gone), (None, None));
+        assert_eq!(pc("BOARD A", 7, "0011", "1-4")[..2], [board.clone(), hub.clone()], "other numbers, the same chips");
+        let other = pc("BOARD A", 2, "0005", "1-2");
+        assert!(other[0] == board && other[1] != hub, "the hub is in another socket, or it is another hub");
+        assert!(pc("BOARD B", 2, "0005", "1-4")[0] != board);
+    }
+
+    #[test]
     fn a_fan_that_reads_zero_is_only_in_the_full_list() {
         let root = fixture("sysroot-board");
         assert_eq!(all_fans(&root).iter().filter(|f| f.rpm == 0).map(|f| f.id.rsplit('/').next().unwrap().to_string()).collect::<Vec<_>>(), ["fan3", "fan4", "fan1"], "two empty headers and the graphics card's own");
@@ -374,5 +440,57 @@ mod tests {
         assert_eq!(rpms(&read(Touch::Rest, &first)), [900, 1500]);
         assert_eq!(rpms(&read(Touch::Asleep, &first)), [900]);
         assert_eq!(fans(pc.root()).iter().map(|f| f.rpm).collect::<Vec<_>>(), [900], "a reader without a count of its own leaves it alone");
+    }
+
+    /// Two equal USB hubs, each at a port with the running number its device got at this start; `boot` tells the starts apart.
+    fn hubs(boot: &str, at: &[(&str, &str)]) -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        put(t.path(), "sys/class/dmi/id/board_name", "BOARD\n");
+        put(t.path(), "proc/sys/kernel/random/boot_id", &format!("{boot}\n"));
+        for (i, (port, count)) in at.iter().enumerate() {
+            let real = format!("sys/devices/{port}/0003:1E71:2007.{count}");
+            put(t.path(), &format!("{real}/uevent"), "");
+            let c = format!("sys/class/hwmon/hwmon{i}");
+            put(t.path(), &format!("{c}/name"), "examplehub\n");
+            put(t.path(), &format!("{c}/fan1_input"), &format!("{}\n", 900 + port.len() + usize::from(port.contains("1-4"))));
+            std::os::unix::fs::symlink(t.path().join(real), t.path().join(&c).join("device")).unwrap();
+        }
+        t
+    }
+
+    #[test]
+    fn a_fan_on_one_of_two_equal_hubs_keeps_its_id_when_the_running_numbers_change() {
+        let ids = |boot: &str, at: &[(&str, &str)]| {
+            let t = hubs(boot, at);
+            let mut f: Vec<_> = all_fans(t.path()).into_iter().map(|f| (f.rpm, f.id.clone(), place_of(t.path(), &f.id))).collect();
+            f.sort();
+            f
+        };
+        let (a, b) = ("pci0000:00/usb1/1-2/1-2:1.0", "pci0000:00/usb1/1-4/1-4:1.0");
+        let first = ids("one", &[(a, "0005"), (b, "0006")]);
+        assert_eq!(first.iter().map(|f| f.1.as_str()).collect::<Vec<_>>(), ["examplehub@1-2:1.0/fan1", "examplehub@1-4:1.0/fan1"]);
+        assert!(first[0].2.is_some() && first[0].2 != first[1].2);
+        // The numbers change places, others come, and the chips are found in another order.
+        assert_eq!(ids("two", &[(a, "0006"), (b, "0005")]), first);
+        assert_eq!(ids("three", &[(b, "0009"), (a, "000A")]), first);
+    }
+
+    #[test]
+    fn equal_hubs_that_nothing_tells_apart_never_share_an_id_nor_keep_one_over_a_start() {
+        let at = [("virtual/uhid", "0005"), ("virtual/uhid", "0006")];
+        let ids = |boot: &str| all_fans(hubs(boot, &at).path()).into_iter().map(|f| f.id).collect::<Vec<_>>();
+        let (one, two) = (ids("one"), ids("two"));
+        assert_eq!(one, ids("one"), "the same as long as the PC is on");
+        assert!(one[0] != one[1] && one.iter().all(|id| !two.contains(id)), "{one:?} {two:?}");
+        let t = hubs("one", &at);
+        assert_eq!(place_of(t.path(), &one[0]), None, "nothing is remembered of them");
+        // Two equal chips without any device behind them are no better.
+        let t = tempfile::tempdir().unwrap();
+        for n in [3, 4] {
+            put(t.path(), &format!("sys/class/hwmon/hwmon{n}/name"), "nowhere\n");
+            put(t.path(), &format!("sys/class/hwmon/hwmon{n}/fan1_input"), "900\n");
+        }
+        let got: Vec<_> = all_fans(t.path()).into_iter().map(|f| f.id).collect();
+        assert!(got.len() == 2 && got[0] != got[1] && place_of(t.path(), &got[0]).is_none(), "{got:?}");
     }
 }

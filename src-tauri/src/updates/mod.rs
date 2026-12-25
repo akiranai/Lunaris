@@ -646,7 +646,7 @@ impl Updates {
             error: c.error.clone(),
             community_at: c.community_at,
             community_note: c.community_note.clone(),
-            days_since: c.last_full_update.map(|t| (now_s - t).max(0) / 86_400),
+            days_since: c.last_full_update.map(|t| crate::timeutil::days_ago(t, now_s, &crate::timeutil::local_offset_s)),
             last_update_s: c.last_full_update,
             command,
             paru: helper.is_some(),

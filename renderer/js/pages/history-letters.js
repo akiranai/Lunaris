@@ -1,5 +1,6 @@
 // History, "Letters": the list of months and the open letter beside it (`letter=2026-11` in the address names one).
 // The letter is plain sentences and one small hours-per-week row. Every text goes in with textContent.
+import { showFailed } from '../lib/readfail.js';
 import { call } from '../api.js';
 import { pageArg } from '../lib/pagearg.js';
 import { letterView, weekRow, letterHash, NO_LETTERS, LETTERS_HELP } from '../lib/lettermodel.js';
@@ -38,6 +39,11 @@ export async function mount(el) {
   root.append(side, card);
   el.append(root);
   const me = (S = { alive: true, root, side, card, links: new Map(), id: null });
+  await readList(me);
+}
+
+async function readList(me) {
+  const { root, side, card } = me;
   let status = null;
   try {
     status = await call('letter_status');
@@ -45,14 +51,21 @@ export async function mount(el) {
     console.error(e);
   }
   if (S !== me) return;
-  const list = status?.list ?? [];
-  if (!list.length) {
-    root.replaceChildren(emptyBox(status ? NO_LETTERS : 'The letters could not be read just now.'));
+  if (!status) {
     root.classList.add('is-empty');
-    // An address of a letter that is not there any more is answered as well.
-    if (status && pageArg().get('letter')) root.prepend(h('p', 'panel letter-gone', NOT_FOUND));
+    showFailed(root, () => readList(me));
     return;
   }
+  const list = status.list ?? [];
+  if (!list.length) {
+    root.replaceChildren(emptyBox(NO_LETTERS));
+    root.classList.add('is-empty');
+    // An address of a letter that is not there any more is answered as well.
+    if (pageArg().get('letter')) root.prepend(h('p', 'panel letter-gone', NOT_FOUND));
+    return;
+  }
+  root.classList.remove('is-empty');
+  root.replaceChildren(side, card);
   const months = h('div', 'letters-list');
   for (const i of list) {
     const a = h('a', 'letters-link', `${i.name} ${i.year}`);
@@ -85,15 +98,21 @@ async function open(me, id) {
     if (k === id) a.setAttribute('aria-current', 'true'); else a.removeAttribute('aria-current');
   }
   let l = null;
+  let failed = false;
   try {
     l = await call('letter_get', { id });
   } catch (e) {
     console.error(e);
+    failed = true;
   }
   if (S !== me || me.id !== id) return;
   me.links.get(id)?.querySelector('.letters-new')?.remove();
   const card = me.card;
   card.hidden = false;
+  if (failed) {
+    showFailed(card, () => open(me, id));
+    return;
+  }
   if (!l) {
     card.replaceChildren(h('p', 'muted', NOT_FOUND));
     return;

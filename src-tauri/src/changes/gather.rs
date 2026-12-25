@@ -1,4 +1,4 @@
-//! What a look reads: the app list Lunaris already has, the start-up entries, the failing services, the crash
+//! What a look reads: the installed apps, the start-up entries, the failing services, the crash
 //! list and the History readings. Runs on the changes worker only; anything it cannot read is `None` (kept
 //! as the last baseline), never "empty".
 
@@ -31,12 +31,12 @@ pub fn startup_checked(paths: &crate::paths::Paths, runner: &dyn Runner) -> Opti
     Some(startup)
 }
 
-pub fn observe(paths: &crate::paths::Paths, runner: &dyn Runner, apps: Option<&crate::apps::AppsCache>, points: Vec<Point>, total_bytes: Option<u64>, now_s: i64) -> Observed {
-    let (apps, installed, away) = match apps.and_then(|c| c.get()) {
+/// `apps` and `startup` come from one look at a moment when no packages were being changed (`AppsCache::look_again`).
+pub fn observe(runner: &dyn Runner, apps: Option<crate::apps::Inventory>, startup: Option<BTreeMap<String, (String, bool)>>, points: Vec<Point>, total_bytes: Option<u64>, now_s: i64) -> Observed {
+    let (apps, installed, away) = match apps {
         Some(inv) => (apps_checked(&inv), (!inv.installed.is_empty()).then(|| (*inv.installed).clone()), inv.away.clone()),
         None => (None, None, Default::default()),
     };
-    let startup = startup_checked(paths, runner);
     // `None` unless both scopes were read: "could not look" must never read as "nothing is failing".
     let units = crate::logs::failed_units_checked(runner);
     let failed = units.as_ref().map(|v| v.iter().map(|u| u.name.clone()).collect::<Vec<_>>());
@@ -67,7 +67,7 @@ mod tests {
         let paths = crate::paths::Paths::under(dir.path());
         let log = crate::changes::ChangeLog::open(dir.path().join("c.json"), 1_800_000_000);
         let off = |_: i64| 0;
-        let look = |r: &FakeRunner, t: i64| log.absorb(observe(&paths, r, None, vec![], None, t), t, &off);
+        let look = |r: &FakeRunner, t: i64| log.absorb(observe(r, None, startup_checked(&paths, r), vec![], None, t), t, &off);
         look(&good(), 1_800_000_000);
         assert!(log.notes_between(0, i64::MAX).0.is_empty(), "the first look is the baseline");
         look(&FakeRunner::new(), 1_800_001_800);
@@ -82,18 +82,18 @@ mod tests {
         let log = crate::changes::ChangeLog::open(dir.path().join("c.json"), 1_800_000_000);
         let off = |_: i64| 0;
         let both = good();
-        log.absorb(observe(&paths, &both, None, vec![], None, 1_800_000_000), 1_800_000_000, &off);
+        log.absorb(observe(&both, None, startup_checked(&paths, &both), vec![], None, 1_800_000_000), 1_800_000_000, &off);
         let system_only = FakeRunner::new().reply(&SYS, 0, FAILED3, b"").reply(&LIST, 0, b"sync.service enabled enabled\n", b"");
-        let o = observe(&paths, &system_only, None, vec![], None, 1_800_001_800);
+        let o = observe(&system_only, None, startup_checked(&paths, &system_only), vec![], None, 1_800_001_800);
         assert!(o.failed.is_none(), "the user scope could not be read");
         log.absorb(o, 1_800_001_800, &off);
-        log.absorb(observe(&paths, &both, None, vec![], None, 1_800_003_600), 1_800_003_600, &off);
+        log.absorb(observe(&both, None, startup_checked(&paths, &both), vec![], None, 1_800_003_600), 1_800_003_600, &off);
         // a good listing that really lost an entry is a change, once
         let titles: Vec<String> = log.notes_between(0, i64::MAX).0.into_iter().map(|e| e.title).collect();
         assert!(titles.is_empty() || titles.iter().all(|t| t.contains("vpn")), "{titles:?}");
         assert!(!both.calls().iter().any(|c| c.first().is_some_and(|x| x == "systemd-analyze")), "no blame");
         let no_list = FakeRunner::new().reply(&SYS, 0, FAILED3, b"").reply(&USR, 0, b"[]", b"");
-        assert!(observe(&paths, &no_list, None, vec![], None, 1).startup.is_none(), "a failed listing is unknown, not empty");
+        assert!(startup_checked(&paths, &no_list).is_none(), "a failed listing is unknown, not empty");
     }
 
     #[test]

@@ -133,8 +133,9 @@ pub fn name_devices(drives: &mut [DriveHealth], block: &Path, salt: &str) {
     }
 }
 
-fn nvme_numbers(runner: &dyn Runner, path: &str, raw: &mut RawDrive, h: &mut DriveHealth) {
-    let Some(a) = call(runner, &["call", BUS, path, NVME, "SmartGetAttributes", "a{sv}", "0"]).filter(Value::is_object) else { return };
+/// `false` when the drive did not give them this time.
+fn nvme_numbers(runner: &dyn Runner, path: &str, raw: &mut RawDrive, h: &mut DriveHealth) -> bool {
+    let Some(a) = call(runner, &["call", BUS, path, NVME, "SmartGetAttributes", "a{sv}", "0"]).filter(Value::is_object) else { return false };
     let n = |k: &str| non_neg(a.get(k).and_then(|x| x.get("data")));
     raw.attributes_read = true;
     raw.wear_pct = n("percent_used").and_then(|x| u8::try_from(x).ok());
@@ -146,12 +147,13 @@ fn nvme_numbers(runner: &dyn Runner, path: &str, raw: &mut RawDrive, h: &mut Dri
     h.written_bytes = n("total_data_written");
     h.power_cycles = n("power_cycles");
     h.unsafe_shutdowns = n("unsafe_shutdowns");
+    true
 }
 
-/// SATA attribute rows are `[id, name, flags, value, worst, threshold, pretty, unit, extra]`.
-fn sata_numbers(runner: &dyn Runner, path: &str, raw: &mut RawDrive, h: &mut DriveHealth) {
-    let Some(rows) = call(runner, &["call", BUS, path, ATA, "SmartGetAttributes", "a{sv}", "0"]) else { return };
-    let Some(rows) = rows.as_array() else { return };
+/// SATA attribute rows are `[id, name, flags, value, worst, threshold, pretty, unit, extra]`. `false` as above.
+fn sata_numbers(runner: &dyn Runner, path: &str, raw: &mut RawDrive, h: &mut DriveHealth) -> bool {
+    let Some(rows) = call(runner, &["call", BUS, path, ATA, "SmartGetAttributes", "a{sv}", "0"]) else { return false };
+    let Some(rows) = rows.as_array() else { return false };
     let find = |id: u64| rows.iter().filter_map(Value::as_array).find(|r| r.first().and_then(Value::as_u64) == Some(id));
     // Wear is read only from an attribute that is known by id AND name to be a wear
     // gauge counting down from 100; a value of 0 then means fully worn. Anything
@@ -170,6 +172,7 @@ fn sata_numbers(runner: &dyn Runner, path: &str, raw: &mut RawDrive, h: &mut Dri
         }
     });
     h.power_cycles = find(12).and_then(|r| non_neg(r.get(6)));
+    true
 }
 
 /// The self-test state held by one drive interface (`None` when the drive cannot run one).
@@ -258,7 +261,7 @@ pub fn read_drives_at(runner: &dyn Runner, salt: &str, now_s: u64) -> Option<Vec
             h.updated_s = non_neg(prop(ifaces, NVME, "SmartUpdated")).filter(|t| *t > 0);
             raw.reading_age_days = h.updated_s.map(|t| now_s.saturating_sub(t) / 86_400);
             if safe && raw.has_health {
-                nvme_numbers(runner, path, &mut raw, &mut h);
+                h.partial = !nvme_numbers(runner, path, &mut raw, &mut h) || raw.critical_warnings.is_none();
             }
         } else if ifaces.get(ATA).is_some() {
             raw.kind = DriveKind::Sata;
@@ -276,7 +279,7 @@ pub fn read_drives_at(runner: &dyn Runner, salt: &str, now_s: u64) -> Option<Vec
             h.updated_s = non_neg(prop(ifaces, ATA, "SmartUpdated")).filter(|t| *t > 0);
             raw.reading_age_days = h.updated_s.map(|t| now_s.saturating_sub(t) / 86_400);
             if safe && raw.has_health {
-                sata_numbers(runner, path, &mut raw, &mut h);
+                h.partial = !sata_numbers(runner, path, &mut raw, &mut h);
             }
         }
         h.kind = raw.kind.name().into();
@@ -465,6 +468,14 @@ mod tests {
             assert!(!joined.contains("SmartUpdate") && !joined.contains("Selftest") && !joined.contains("pkexec"), "{joined}");
             assert!(joined.contains("GetManagedObjects") || joined.contains("SmartGetAttributes"), "{joined}");
         }
+    }
+
+    #[test]
+    fn a_drive_that_gave_only_a_part_of_its_numbers_is_marked() {
+        let all = read("managed.json", "nvme-attrs-980pro.json", "nvme-attrs-980.json", "sata-attrs-860evo.json");
+        assert_eq!(all.iter().map(|d| d.partial).collect::<Vec<_>>(), [false; 3]);
+        let none = read_drives_at(&fake(&fx("managed.json"), b"", b"", b""), SALT, NOW).unwrap();
+        assert_eq!(none.iter().map(|d| d.partial).collect::<Vec<_>>(), [true; 3]);
     }
 
     #[test]

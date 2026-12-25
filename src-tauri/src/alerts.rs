@@ -6,7 +6,7 @@ use crate::config::{AlertConfig, Threshold};
 use crate::heat::{self, Known, Why};
 use crate::heatwatch::Track;
 use crate::sample::Sample;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize)]
 pub enum Kind {
@@ -24,7 +24,7 @@ pub enum Kind {
     LaptopBattery,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Hash, Debug, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Hash, Debug, Serialize, Deserialize)]
 pub enum Level {
     Notice,
     Alarm,
@@ -128,6 +128,17 @@ fn margin(kind: Kind) -> f64 {
     }
 }
 
+/// Whether a drive or the memory has room again by this reading: clearly below its "worth a look". None in between, and for
+/// everything else.
+pub fn has_room(kind: Kind, value: f64, cfg: &AlertConfig) -> Option<bool> {
+    let full = match kind {
+        Kind::DiskFull => cfg.disk.notice,
+        Kind::MemoryFull => cfg.memory.notice,
+        _ => return None,
+    };
+    if value < full - margin(kind) { Some(true) } else { (value >= full).then_some(false) }
+}
+
 /// How a full-drive alert names the drive: "/" is the main drive, any other
 /// mount is shown by its last folder name ("/mnt/games" -> "Drive 'games'").
 pub fn disk_name(mount: &str) -> String {
@@ -166,7 +177,7 @@ fn describe(kind: Kind, level: Level, subject: &str, value: f64) -> (String, Str
 }
 
 /// A reading not seen for longer than this restarts its hold timers: half a minute, and the five seconds between two readings.
-const SAMPLING_GAP_MS: i64 = 35_000;
+pub const SAMPLING_GAP_MS: i64 = 35_000;
 /// Heat and memory go up and down all evening. The same level of the same part is told again only after this much
 /// time in a row below it (a short pause counts as neither warm nor cool; after one of more than 45 minutes a first
 /// reading below it is enough) ...
@@ -179,13 +190,65 @@ const AGAIN_MS: i64 = 45 * 60_000;
 const SAME_HEAT_MS: i64 = 4 * 3_600_000;
 const HOTTER_C: f64 = 3.0;
 
-fn is_heat(kind: Kind) -> bool {
+pub fn is_heat(kind: Kind) -> bool {
     matches!(kind, Kind::CpuHot | Kind::GpuHot | Kind::DriveHot)
 }
 
 /// Whether a kind follows the two rules above; a full drive is told again as soon as it was cleared and fills up.
 fn wavers(kind: Kind) -> bool {
     matches!(kind, Kind::CpuHot | Kind::GpuHot | Kind::DriveHot | Kind::MemoryFull)
+}
+
+/// What is remembered of a part's heat when Lunaris is closed or the part is gone for a while: as much of its `Entry` as
+/// the rules above need. Times in milliseconds since 1970.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Kept {
+    fired: [bool; 2],
+    cool: [Option<i64>; 2],
+    sent: [Option<i64>; 2],
+    most: f64,
+    told_spot: bool,
+    spot: Option<i64>,
+    own: Option<i64>,
+    /// When this was noted: nothing is known of the time since.
+    pub seen: i64,
+}
+
+impl Kept {
+    /// The same but for what changes with every reading.
+    pub fn says_the_same(&self, o: &Kept) -> bool {
+        (self.fired, self.sent, self.told_spot, self.spot, self.own) == (o.fired, o.sent, o.told_spot, o.spot, o.own)
+    }
+
+    /// Heat that was told and has not cooled down yet.
+    pub fn goes_on(&self) -> bool {
+        self.fired[0] || self.fired[1]
+    }
+
+    /// The PC was started again: "not good" is news once more (it may have switched itself off from the heat).
+    pub fn pc_started(&mut self) {
+        (self.fired[1], self.sent[1]) = (false, None);
+    }
+
+    /// Whether a rule can still ask for it.
+    pub fn matters(&self, now_ms: i64) -> bool {
+        self.sent.into_iter().chain([self.spot, self.own, Some(self.seen)]).flatten().any(|t| (0..SAME_HEAT_MS).contains(&now_ms.saturating_sub(t)))
+    }
+
+    /// The clock was set back by this much.
+    pub fn shift(&mut self, by_ms: i64) {
+        self.sent.iter_mut().chain([&mut self.spot, &mut self.own]).flatten().for_each(|t| *t = t.saturating_add(by_ms));
+        self.seen = self.seen.saturating_add(by_ms);
+    }
+}
+
+/// What the engine asks before it announces something, because it does not know it itself.
+pub struct Past<'a> {
+    /// Whether an alert that is due has to wait all the same (see `told`; asked last, so what is not held is announced).
+    pub held: &'a dyn Fn(&Metric, Level) -> bool,
+    /// What was kept of this part's heat, for a part that is new to the engine.
+    pub kept: &'a dyn Fn(&Metric) -> Option<Kept>,
 }
 
 struct Entry {
@@ -216,6 +279,36 @@ struct Entry {
     last_seen: i64,
     /// How long the part has had no reading while others were taken.
     gone: i64,
+    /// As it was before each level was last announced, until it is known whether that appeared (`Engine::settled`).
+    before: [Option<Kept>; 2],
+}
+
+impl Entry {
+    fn new(kind: Kind, subject: String, value: f64, now_ms: i64) -> Entry {
+        Entry { kind, subject, value, notice_since: None, alarm_since: None, fired: [false; 2], cool: [None; 2], sent: [None; 2], most: f64::MIN, half_minute: None, hotter_since: None, told_spot: false, spot: None, own: None, reached: None, track: Track::default(), last_seen: now_ms, gone: 0, before: [None; 2] }
+    }
+
+    fn kept(&self, now_ms: i64) -> Kept {
+        Kept { fired: self.fired, cool: self.cool, sent: self.sent, most: self.most.max(-1000.0), told_spot: self.told_spot, spot: self.spot, own: self.own, seen: now_ms }
+    }
+
+    fn take_back(&mut self, k: &Kept) {
+        (self.fired, self.sent, self.most, self.told_spot, self.spot, self.own) = (k.fired, k.sent, k.most, k.told_spot, k.spot, k.own);
+    }
+
+    /// Goes on from what was kept. Nobody looked meanwhile, so it may have been cool all that time, and it counts as if:
+    /// the pause then holds nothing back that would have been told without it. (With less than ten such minutes and
+    /// a hot reading now it is the same heat.)
+    fn go_on(&mut self, k: &Kept, now_ms: i64) {
+        let past = |t: Option<i64>| t.filter(|t| (0..=now_ms).contains(t));
+        let away = past(Some(k.seen)).map_or(COOL_MS, |t| now_ms - t);
+        self.take_back(&Kept { sent: k.sent.map(past), spot: past(k.spot), own: past(k.own), ..*k });
+        for i in 0..2 {
+            let cool = k.cool[i].unwrap_or(0).max(0).saturating_add(away);
+            self.cool[i] = Some(cool);
+            self.fired[i] &= cool < COOL_MS;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -236,6 +329,11 @@ impl Engine {
     /// While `muted` nothing is announced and nothing counts as announced: what is still true when the mute ends is
     /// told then, once.
     pub fn step_with(&mut self, now_ms: i64, m: &[Metric], cfg: &AlertConfig, muted: bool) -> Vec<AlertEvent> {
+        self.step_after(now_ms, m, cfg, muted, &Past { held: &|_, _| false, kept: &|_| None })
+    }
+
+    /// The same with what is known from before. What it announces counts as told until `settled` says otherwise.
+    pub fn step_after(&mut self, now_ms: i64, m: &[Metric], cfg: &AlertConfig, muted: bool, past: &Past) -> Vec<AlertEvent> {
         let since_last = now_ms.saturating_sub(self.last_step.replace(now_ms).unwrap_or(now_ms)).max(0);
         let awake = if since_last > SAMPLING_GAP_MS { 0 } else { since_last };
         // Forget disabled kinds and subjects that are no longer reported, silently. Heat that was just announced is
@@ -270,7 +368,11 @@ impl Engine {
             let idx = match self.entries.iter().position(|e| e.kind == x.kind && e.subject == x.subject) {
                 Some(i) => i,
                 None => {
-                    self.entries.push(Entry { kind: x.kind, subject: x.subject.clone(), value: x.value, notice_since: None, alarm_since: None, fired: [false; 2], cool: [None; 2], sent: [None; 2], most: f64::MIN, half_minute: None, hotter_since: None, told_spot: false, spot: None, own: None, reached: None, track: Track::default(), last_seen: now_ms, gone: 0 });
+                    let mut e = Entry::new(x.kind, x.subject.clone(), x.value, now_ms);
+                    if let Some(k) = is_heat(x.kind).then(|| (past.kept)(x)).flatten() {
+                        e.go_on(&k, now_ms);
+                    }
+                    self.entries.push(e);
                     self.entries.len() - 1
                 }
             };
@@ -353,7 +455,8 @@ impl Engine {
                 _ => false,
             };
             let due = |l: Level| !e.fired[l as usize] && !within(e.sent[l as usize], again_ms) && !(known && l == Level::Notice);
-            if let Some(level) = e.reached.filter(|&l| !muted && due(l)) {
+            if let Some(level) = e.reached.filter(|&l| !muted && due(l) && !(past.held)(x, l)) {
+                e.before[level as usize] = Some(e.kept(now_ms));
                 // "Not good" says "worth a look" as well.
                 for i in 0..=level as usize {
                     (e.fired[i], e.sent[i]) = (true, Some(now_ms));
@@ -372,6 +475,37 @@ impl Engine {
             }
         }
         events
+    }
+
+    /// Whether an alert that was announced has appeared. One that has not counts as never told: it is due again.
+    pub fn settled(&mut self, kind: Kind, subject: &str, level: Level, appeared: bool) {
+        let Some(e) = self.entries.iter_mut().find(|e| e.kind == kind && e.subject == subject) else { return };
+        let Some(b) = e.before[level as usize].take().filter(|_| !appeared) else { return };
+        // When something worse went out meanwhile, that stands; should it fail too, this one was not told either.
+        if e.sent[level as usize] == Some(b.seen) {
+            e.take_back(&b);
+        } else if let Some(worse) = e.before[Level::Alarm as usize].as_mut().filter(|w| w.sent[0] == Some(b.seen)) {
+            *worse = Kept { cool: worse.cool, seen: worse.seen, ..b };
+        }
+    }
+
+    /// What has to be remembered of the heat of each part, by kind and name. What may not have appeared yet is not in it.
+    pub fn kept(&self, now_ms: i64) -> Vec<(Kind, String, Kept)> {
+        let on_its_way = |e: &Entry| e.before[0].or(e.before[1]).map(|b| Kept { cool: e.cool, seen: now_ms, ..b });
+        let all = self.entries.iter().filter(|e| is_heat(e.kind)).map(|e| (e.kind, e.subject.clone(), on_its_way(e).unwrap_or_else(|| e.kept(now_ms))));
+        all.filter(|(_, _, k)| k.goes_on() || k.sent.iter().chain([&k.spot, &k.own]).flatten().any(|t| now_ms - t < SAME_HEAT_MS)).collect()
+    }
+
+    /// The clock was set back by this much: what happened stays as long ago as it was.
+    pub fn shift(&mut self, by_ms: i64) {
+        self.last_step.iter_mut().for_each(|t| *t += by_ms);
+        for e in &mut self.entries {
+            [&mut e.notice_since, &mut e.alarm_since, &mut e.hotter_since, &mut e.spot, &mut e.own].into_iter().chain(&mut e.sent).flatten().for_each(|t| *t += by_ms);
+            e.half_minute.iter_mut().for_each(|h| h.0 += by_ms);
+            e.before.iter_mut().flatten().for_each(|b| b.shift(by_ms));
+            e.last_seen += by_ms;
+            e.track = Track::default();
+        }
     }
 
     /// Alerts whose condition currently holds, worst first.

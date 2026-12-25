@@ -136,10 +136,47 @@ test("a switch's hidden checkbox and a bare switch's hidden label are placed ins
   assert.match(readFileSync(new URL('../js/pages/startup.js', import.meta.url), 'utf8'), /h\('label', 'switch switch-bare'\)/);
 });
 
-test('only the page area scrolls in the wide layout: the shell is exactly the window high', () => {
-  assert.equal(computed(SHELL, 2, 'height', null), '100vh');
-  assert.equal(computed(SHELL, 1, 'height', null), '100%');
-  assert.equal(computed(SHELL, 0, 'height', null), '100%');
+test('only the page area scrolls, in every window: the shell is exactly the window high', () => {
+  for (const media of MEDIA) {
+    const at = media ?? 'any window';
+    assert.equal(computed(SHELL, 2, 'height', media), '100vh', at);
+    assert.equal(computed(SHELL, 1, 'height', media), '100%', at);
+    assert.equal(computed(SHELL, 0, 'height', media), '100%', at);
+    // The menu is beside the page and never above it, and the page is what scrolls.
+    assert.equal(computed(SHELL, 2, 'flex-direction', media) ?? 'row', 'row', at);
+    assert.equal(computed(SHELL, 3, 'overflow', media), 'auto', at);
+  }
+});
+
+test('below 800 pixels the menu is a strip of icons; its names stay in the links for a screen reader', () => {
+  const STRIP = '@media (max-width: 799.98px)';
+  const nav = [...SHELL.slice(0, 3), el('nav', ['sidebar'])];
+  const link = [...nav, el('div', ['nav-groups']), el('div', ['nav-group']), el('a')];
+  assert.equal(computed(nav, 3, 'width', STRIP), '56px');
+  // "display: none" would take the name away from a screen reader as well.
+  const name = [...link, el('span', ['nav-text'])];
+  assert.equal(computed(name, 7, 'position', STRIP), 'absolute');
+  assert.notEqual(computed(name, 7, 'display', STRIP), 'none');
+  assert.equal(computed(link, 6, 'position', STRIP), 'relative', 'the hidden name stays inside its link and makes nothing scroll');
+  assert.equal(computed([...nav, el('div', ['side-uptime'])], 4, 'display', STRIP), 'none');
+  // A window with less height scrolls the icons.
+  assert.equal(computed([...nav, el('div', ['nav-groups'])], 4, 'overflow-y', STRIP), 'auto');
+});
+
+test('the Overview: no fan tile gets narrower than its number, and the headline is never cut, in every window', () => {
+  for (const media of MEDIA) {
+    const at = media ?? 'any window';
+    const ov = [...SHELL, el('div', ['ov', 'is-long'])];
+    for (const steps of [[], ['fit-1', 'fit-2', 'fit-3', 'fit-4'], ['fit-1', 'fit-2', 'fit-3', 'fit-4', 'fit-5']]) {
+      const grid = [...ov, el('div', ['ov-right', ...steps]), el('section', ['panel', 'ov-fans']), el('div', ['ov-fan-grid'])];
+      assert.match(computed(grid, grid.length - 1, 'grid-template-columns', media), /minmax\((max\()?var\(--fan\)/, `${at}, ${steps.length} steps`);
+    }
+    const sub = [...ov, el('header', ['ov-head']), el('p', ['ov-sub'])];
+    assert.notEqual(computed(sub, sub.length - 1, 'white-space', media), 'nowrap', at);
+  }
+  // Too many readings for one screen: the page may grow, and nothing in the column is cut.
+  const ONE = '@media (min-width: 1100px) and (min-height: 700px)';
+  assert.equal(computed([...SHELL, el('div', ['ov', 'is-long'])], SHELL.length, 'height', ONE), 'auto');
 });
 
 // ---- very wide windows ----
@@ -160,6 +197,15 @@ test('Busy now: the second list appears at the width where the stylesheet puts t
   const busy = readFileSync(new URL('../js/pages/busy.js', import.meta.url), 'utf8');
   const q = busy.match(/matchMedia\('([^']+)'\)/)?.[1];
   assert.equal(`@media ${q}`, VERY_WIDE);
+});
+
+test('Busy now: a narrow window draws the rows as a grid, and a screen reader still finds a table', () => {
+  const tr = [...SHELL, el('table', ['busy-table']), el('tbody', ['busy-row']), el('tr')];
+  assert.match(css, /\.busy-table tr:not\(\[hidden\]\) \{ display: grid;/);
+  assert.equal(computed(tr, tr.length - 1, 'display', null), null, 'a real table row in a larger window');
+  // An element drawn as a grid loses the meaning of a table row, so the page says the roles itself.
+  const busy = readFileSync(new URL('../js/pages/busy.js', import.meta.url), 'utf8');
+  for (const r of ['table', 'rowgroup', 'row', 'columnheader', 'cell']) assert.match(busy, new RegExp(`role\\('${r}', `), r);
 });
 
 test('Busy now: a program name is one piece; its small labels go under it when there is no room beside it', () => {

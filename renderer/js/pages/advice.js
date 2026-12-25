@@ -9,7 +9,8 @@ import { keepRows, setText } from '../lib/keeprows.js';
 import { copyField } from '../lib/copyfield.js';
 import { confirm } from '../lib/dialog.js';
 import { restButtons } from '../lib/fanview.js';
-import { openFix, closeFix, FIX_BUTTON } from './advice-fix.js';
+import { nextAfter } from '../lib/focus.js';
+import { openFix, closeFix, fixWords } from './advice-fix.js';
 
 let S = null;
 
@@ -62,14 +63,16 @@ function fillCard(card, c, me) {
     at.actions = key;
     if (held != null) ([...at.row.children].find((b) => b.textContent === held) ?? at.row.firstChild).focus();
   }
-  at.row.querySelector('.adv-go').href = addressFor(c.page, c.page_arg);
+  const go = at.row.querySelector('.adv-go');
+  if (go) go.href = addressFor(c.page, c.page_arg);
   if (c.extra) at.row.querySelector('.adv-go-extra').href = addressFor(c.extra.page, c.extra.page_arg);
 }
 
 function actionButtons(c, me) {
-  const out = [h('a', 'btn adv-open adv-go', c.button)];
+  // The guide of a fan's card opens the same page as its first step.
+  const out = c.help && c.kind === 'fan_stopped' ? [] : [h('a', 'btn adv-open adv-go', c.button)];
   if (c.help) {
-    const fix = h('button', 'btn adv-open adv-fix', FIX_BUTTON);
+    const fix = h('button', 'btn adv-open adv-fix', fixWords(c.kind));
     fix.type = 'button';
     fix.title = 'A guided fix: what Lunaris saw and the steps, each one a click. Nothing runs by itself.';
     fix.addEventListener('click', () => openFix(c.kind));
@@ -78,23 +81,27 @@ function actionButtons(c, me) {
   if (c.extra) out.push(h('a', 'btn adv-open adv-go-extra', c.extra.button));
   const days = c.hide_days === 1 ? 'a day' : `${c.hide_days} days`;
   const notNow = c.can_hide_for_good ? `Hides this suggestion for ${days}.` : `Hides this for ${days}. It comes back at once if it gets worse.`;
+  // A fan that is meant to rest, or was unplugged, can be left alone for good: the others stay watched.
+  const buttons = restButtons(c).map((f) => [f.label, true, f.tip, f]);
   // A waiting drive conversion is not a suggestion that can be hidden: it is the owner's own unfinished job.
-  const buttons = c.no_hide ? [] : [['Not now', false, notNow]];
+  if (!c.no_hide) buttons.push(['Not now', false, notNow]);
   // Suggestions about something that can hurt can only be hidden for a day.
   if (c.can_hide_for_good) buttons.push(["Don't suggest this", true, 'Hides this kind of suggestion until you bring it back in Settings.']);
-  // Except a fan that is meant to stand still: the others stay watched.
-  for (const f of restButtons(c)) buttons.push([f.label, true, f.tip, f]);
   for (const [label, forGood, tip, fan = null] of buttons) {
     const b = h('button', 'btn adv-hide', label);
     b.type = 'button';
     b.title = tip;
     b.addEventListener('click', async () => {
-      if (fan && !await confirm({ title: fan.title, bodyHtml: fan.question, actionLabel: 'It may stand still' })) return;
+      if (fan && !await confirm({ title: fan.title, bodyHtml: fan.question, actionLabel: 'It may rest' })) return;
       b.disabled = true;
+      const card = b.closest('.adv-card');
+      const at = [...me.grid.children].indexOf(card);
       try {
-        await call('advice_hide', { kind: c.kind, forGood, fan: fan?.id ?? null });
+        await call('advice_hide', { kind: c.kind, forGood, fan: fan?.id ?? null, about: c.about ?? null });
         await load(me);
         b.disabled = false; // the card may still be there: its buttons are only built again when they are other ones
+        // The card went: the keyboard goes to the next one, else to the page's heading.
+        if (!card.isConnected) nextAfter(me.grid, at, me.grid.closest('#page')?.querySelector('h1'));
       } catch (e) {
         b.disabled = false;
         me.error.textContent = String(e);

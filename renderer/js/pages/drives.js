@@ -2,14 +2,17 @@
 // the numbers behind it, what is on it, and the batteries of the connected devices.
 // Everything that comes from the backend (model names, reasons, labels) is
 // inserted with textContent only.
+import { showFailed } from '../lib/readfail.js';
 import { call } from '../api.js';
-import { bytes, duration, temp } from '../lib/format.js';
+import { bytes, duration, temp, timeOfDay } from '../lib/format.js';
 import { SELFTEST_CONFIRM, SELFTEST_KINDS, addTempPoint, ago, checkQuestion, checkedNote, checksElsewhere, checksOn, diskSetKey, driveTemp, driveTempStamp, fileErrors, filesCheck, numbers, oldReadingNote, partitionsOf, readingText, selftestNotice, selftestView, stopQuestion, wearView } from '../lib/drives-model.js';
 import { NO_DEVICES, batteriesTitle, batteryState, isLow, plainLevel, sortBatteries } from '../lib/batterymodel.js';
 import { drawUnlisted, unlistedBox } from '../lib/batteryrows.js';
 import { copyField } from '../lib/copyfield.js';
 import { confirm } from '../lib/dialog.js';
 import { patch } from '../lib/patch.js';
+import { setText } from '../lib/keeprows.js';
+import { focusLost, toHeading } from '../lib/focus.js';
 import { lineChart } from '../lib/spark.js';
 import { everyWhileShown } from '../lib/visibility.js';
 
@@ -43,10 +46,11 @@ function h(tag, cls, text) {
 function button(label, onclick, { disabled = false, why = '' } = {}) {
   const b = h('button', 'btn', label);
   b.type = 'button';
-  b.disabled = disabled;
+  // Not `disabled`: a switched-off button drops the keyboard, and these wait for the password window.
+  b.setAttribute('aria-disabled', String(disabled));
   if (why) b.title = why;
   b.dataset.key = label;
-  b.onclick = onclick;
+  b.onclick = () => { if (b.getAttribute('aria-disabled') !== 'true') onclick(); };
   return b;
 }
 
@@ -143,7 +147,7 @@ function commandLine(line) {
 
 async function checked(d, parts, b) {
   const mine = S;
-  b.disabled = true;
+  b.setAttribute('aria-disabled', 'true');
   mine.checkNotes.delete(d.id);
   try {
     const note = checkedNote(await call('drive_checked', { parts }));
@@ -151,7 +155,10 @@ async function checked(d, parts, b) {
   } catch (err) {
     mine.checkNotes.set(d.id, String(err));
   }
-  if (S === mine) await readHealth();
+  if (S !== mine) return;
+  await readHealth();
+  // The button goes with the count it was about: the keyboard goes to the drive's name.
+  if (S === mine && focusLost()) toHeading([...mine.cards.children].find((c) => c.dataset.key === d.id)?.querySelector('h3'));
 }
 
 // ---- The check of the files on a Btrfs drive: started and stopped here after a question, read from the system's log ----
@@ -343,6 +350,7 @@ async function readStatus() {
 
 function batteryRow(b) {
   const r = h('div', 'dr-batt');
+  r.dataset.key = b.label;
   const low = isLow(b);
   // A device that gives only a word gets no bar: an empty one would read as 0%.
   const bar = h('div', b.percent == null ? null : 'bar');
@@ -376,13 +384,14 @@ function noteTemps(drives, sample) {
 function renderBatteries(el, sample) {
   if (!sample) return;
   const list = sortBatteries((sample.batteries ?? []).filter((b) => b.label));
-  S.battHead.textContent = batteriesTitle(list);
+  setText(S.battHead, batteriesTitle(list));
+  // A row keeps its element while its level changes, so selected text in it stays.
   if (!list.length) {
-    el.replaceChildren(h('p', 'muted dr-nobatt', NO_DEVICES));
+    patch(el, [h('p', 'muted dr-nobatt', NO_DEVICES)]);
   } else {
     const box = h('div', 'dr-batts');
     for (const b of list) box.append(batteryRow(b));
-    el.replaceChildren(box);
+    patch(el, [box]);
   }
   // A device came or went: it may have moved to or from the rows of those that do not say.
   const names = JSON.stringify(list.map((b) => b.label));
@@ -418,20 +427,20 @@ function render() {
   const { cards, status, batts, report, sample } = S;
   const state = report?.state;
   if (report == null || state === 'reading') {
-    status.textContent = readingText(S.tries, RETRIES);
+    setText(status, readingText(S.tries, RETRIES));
     cards.replaceChildren();
   } else if (state === 'unavailable') {
-    status.textContent = 'Unknown: the system’s disk service did not answer. Lunaris will try again.';
+    setText(status, 'Unknown: the system’s disk service did not answer. Lunaris will try again.');
     patch(cards, [...report.drives.map((d) => card(d, sample)), unknownCard(report.drives.length > 0), ...elsewhere(report.drives)]);
   } else if (!report.drives.length) {
-    status.textContent = 'No drives were reported by the system.';
+    setText(status, 'No drives were reported by the system.');
     patch(cards, elsewhere([]));
   } else {
     const n = report.drives.length;
-    const when = new Date(S.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    status.textContent = state === 'stale'
+    const when = timeOfDay(S.at / 1000);
+    setText(status, state === 'stale'
       ? `${n} drive${n === 1 ? '' : 's'}. The latest try did not finish, so this is the reading from ${duration(report.age_s ?? 0)} ago.`
-      : `${n} drive${n === 1 ? '' : 's'}, the one needing most attention first. Checked ${when}.`;
+      : `${n} drive${n === 1 ? '' : 's'}, the one needing most attention first. Checked ${when}.`);
     patch(cards, [...report.drives.map((d) => card(d, sample)), ...elsewhere(report.drives)]);
   }
   renderBatteries(batts, sample);
@@ -481,6 +490,7 @@ async function readLive() {
     noteTemps(S.report?.drives, s);
   } catch (err) {
     console.error(err);
+    if (S === mine && !mine.sample) showFailed(mine.batts, readLive);
   }
   // Every ten seconds: who holds the password gate, and the progress of a running test (nothing is read
   // in the backend unless a test is known to be running).

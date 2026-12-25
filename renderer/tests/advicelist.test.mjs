@@ -42,5 +42,7 @@ test('a card whose numbers change is still the same card with the same buttons',
   assert.notEqual(cardKey(card('look_alert', { page: 'history', page_arg: 'metric=cpu_temp' })), cardKey(card('look_alert', { page: 'drives' })));
   assert.equal(cardKey(a), cardKey(c({ help: false })));
   assert.notEqual(actionsKey(a), actionsKey(c({ help: false })));
+  // "Not now" says which fans the card showed: with another one it is another button.
+  assert.notEqual(actionsKey(c({ about: ['board/fan1'] })), actionsKey(c({ about: ['board/fan1', 'board/fan2'] })));
   assert.notEqual(actionsKey(c({ fans: [{ id: '1', name: 'Fan 1', again: 'x' }] })), actionsKey(c({ fans: [{ id: '2', name: 'Fan 2', again: 'x' }] })));
 });

@@ -1,8 +1,9 @@
 // "Check everything" on Problems, From the logs: the band (button and result line), the four piles and the diagnosis card.
 // Everything from the backend, and every log line, goes into the page with textContent only. The check runs when the
 // tab opens, when the period changes and when the button is pressed: never on a timer, never on a refresh tick.
+import { keepSpot } from '../lib/focus.js';
 import { call } from '../api.js';
-import { count } from '../lib/format.js';
+import { count, dateAndTime } from '../lib/format.js';
 import { stepButton } from '../lib/fixmodel.js';
 import { runStep, closeFix } from './advice-fix.js';
 import { PILES, pileTitle, markFor, startsOpen, resultLine, byPile, quietLine, pileRows, programRows, showsCount, rowTitle } from '../lib/diagnosemodel.js';
@@ -24,7 +25,7 @@ function button(label, cls, onClick) {
   return b;
 }
 
-const when = (us) => new Date(us / 1000).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const when = (us) => dateAndTime(us / 1e6);
 
 /** The mark of a verdict: a shape drawn by the style sheet, with its word always beside it. */
 function mark(pile, withWord = true) {
@@ -127,7 +128,10 @@ function render(view) {
   const quiet = quietLine(view);
   me.line.textContent = quiet || resultLine(view, when);
   const groups = byPile(view.findings);
+  // Built anew (also when Claude's part has loaded): the line with the keyboard keeps it.
+  const back = keepSpot(me.piles);
   me.piles.replaceChildren(...PILES.filter((p) => groups[p].length).map((p) => pile(p, groups[p])));
+  back();
 }
 
 function pile(p, findings) {

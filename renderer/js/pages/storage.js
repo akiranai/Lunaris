@@ -1,14 +1,18 @@
 // Storage: drive bar, folder list + block map, details card, "Move to trash…",
 // and the whole-drive scan button. Text that comes from the backend (names,
 // paths, messages) is only ever inserted with textContent.
+import { showFailed } from '../lib/readfail.js';
 import { call } from '../api.js';
-import { bytes, count, percent } from '../lib/format.js';
+import { bytes, count, longDate, percent } from '../lib/format.js';
 import { freeBytes, keptBackNote, usedPct } from '../lib/space.js';
 import { confirm } from '../lib/dialog.js';
 import { layout } from '../lib/treemap.js';
 import { keptWords } from '../lib/bigmodel.js';
 import { visibility } from '../lib/visibility.js';
 import { troubleBanner } from '../lib/trouble.js';
+import { patch } from '../lib/patch.js';
+import { keepRows, setText } from '../lib/keeprows.js';
+import { focusLost, toHeading } from '../lib/focus.js';
 import { mountBig } from './storage-big.js';
 import { mountDupes } from './storage-dupes.js';
 import { pageArg } from '../lib/pagearg.js';
@@ -115,6 +119,7 @@ export async function mount(el) {
   showTab(me, want === 'big' || want === 'dupes' ? want : 'folders');
   rescan.addEventListener('click', () => startHome());
   whole.addEventListener('click', () => {
+    if (whole.getAttribute('aria-disabled') === 'true') return;
     if (me.drives.length > 1) toggleMenu(me);
     else startWhole(me.drives[0]?.mount);
   });
@@ -201,7 +206,10 @@ async function refreshDrives(me) {
       if (me.mountSig !== null && sig !== me.mountSig) refreshMounts(me);
       me.mountSig = sig;
     }
-  } catch { /* the bar just stays as it was */ }
+  } catch {
+    // The bar stays as it was; with nothing in it yet, say why.
+    if (S === me && !me.drivesEl.querySelector('.st-drive')) showFailed(me.drivesEl, () => { clearTimeout(me.drivesTimer); return refreshDrives(me); });
+  }
   // After a mount or unmount the strip is looked at a few times quickly (the new mount shows up within a second or two).
   const wait = me.fastDrives > 0 ? 1000 : DRIVES_MS;
   if (me.fastDrives > 0) me.fastDrives -= 1;
@@ -212,6 +220,7 @@ function drawDrives(me) {
   const nodes = [];
   for (const d of me.drives) {
     const c = h('div', 'st-drive glow');
+    c.dataset.key = d.mount;
     const used = Math.min(100, usedPct(d) ?? 0);
     const top = h('div', 'kv');
     top.append(h('b', null, d.mount), h('span', 'muted', d.fs));
@@ -227,12 +236,14 @@ function drawDrives(me) {
   }
   for (const u of me.unmounted) {
     const c = h('div', 'st-drive off');
+    c.dataset.key = u.device;
     const top = h('div', 'kv');
     top.append(h('b', null, u.model || u.device), h('span', null, 'not mounted'));
     c.append(top, h('div', 'bar'), h('div', 'kv muted', bytes(u.size_bytes)));
     nodes.push(c);
   }
-  me.drivesEl.replaceChildren(...nodes);
+  // The pointer's light (lib/glow.js) sets its own values on a card; they stay, since patch only takes over what is built here.
+  patch(me.drivesEl, nodes);
   const win = windowsFormat(me.drives);
   me.winNote.hidden = !win;
   if (me.winNote.firstChild.textContent !== win) me.winNote.firstChild.textContent = win;
@@ -245,14 +256,19 @@ async function refreshMounts(me) {
     const l = await call('mount_list');
     if (S !== me) return;
     me.mountList = l;
-  } catch { if (S !== me) return; me.mountList = null; }
+  } catch {
+    if (S !== me) return;
+    // The list that is shown stays; with none, the card says it could not be read instead of going away.
+    if (!me.mountList) { me.mountsEl.hidden = false; showFailed(me.mountsEl, () => refreshMounts(me)); }
+    return;
+  }
   drawMounts(me);
 }
 
 function drawMounts(me) {
   const rows = visibleRows(me.mountList);
   me.mountsEl.hidden = !rows.length;
-  if (!rows.length) { me.mountsEl.replaceChildren(); return; }
+  if (!rows.length) { patch(me.mountsEl, []); return; }
   const busy = me.mountBusy ? WAITING : (me.mountList?.busy || '');
   const head = h('h2', null, 'Mount or unmount a drive');
   const hint = h('p', 'muted st-mount-hint', 'Mounting makes a drive\u2019s files available. The system may ask for your password. Nothing on the drive is changed.');
@@ -260,6 +276,7 @@ function drawMounts(me) {
   for (const row of rows) {
     const v = rowView(row, busy);
     const line = h('div', 'st-mount-row');
+    line.dataset.key = row.id;
     const text = h('div', 'st-mount-text');
     text.append(h('b', null, v.title), h('span', 'muted', v.sub));
     if (v.folder) text.append(h('span', 'muted st-mount-folder', v.folder));
@@ -267,26 +284,32 @@ function drawMounts(me) {
     const acts = h('div', 'st-mount-acts');
     if (v.canOpen) {
       const open = button('Open in file manager');
-      open.addEventListener('click', async () => {
+      open.dataset.key = 'open';
+      open.onclick = async () => {
         try { await call('open_in_file_manager', { path: v.folder }); } catch (e) { setMountMsg(me, String(e), true); }
-      });
+      };
       acts.append(open);
     }
     if (v.action) {
+      // Mount and Unmount are one button, so the keyboard stays on it. While one is under way it waits, but keeps the keyboard.
       const b = button(v.action.label);
-      b.disabled = v.disabled;
+      b.dataset.key = 'action';
+      b.setAttribute('aria-disabled', String(!!v.disabled));
       if (v.disabledWhy) b.title = v.disabledWhy;
-      b.addEventListener('click', () => changeMount(me, row, v.action.id));
+      b.onclick = () => { if (b.getAttribute('aria-disabled') !== 'true') changeMount(me, row, v.action.id); };
       acts.append(b);
     }
     line.append(text, acts);
     list.append(line);
   }
   const msg = h('p', 'st-mount-msg');
+  msg.dataset.key = 'msg';
   msg.setAttribute('role', 'status');
   msg.textContent = busy || me.mountMsg;
   const notice = me.mountList?.notice ? h('p', 'muted st-mount-hint', me.mountList.notice) : null;
-  me.mountsEl.replaceChildren(...[head, hint, notice, list, msg].filter(Boolean));
+  hint.dataset.key = 'hint';
+  if (notice) notice.dataset.key = 'notice';
+  patch(me.mountsEl, [head, hint, notice, list, msg].filter(Boolean));
 }
 
 function setMountMsg(me, text, warn = false) {
@@ -361,7 +384,7 @@ function toggleMenu(me) {
     b.setAttribute('role', 'menuitem');
     b.append(h('span', 'st-mi-name', driveName(d)), h('span', 'st-mi-size num muted', bytes(d.total_bytes)));
     b.title = d.mount;
-    b.addEventListener('click', () => { closeMenu(me); startWhole(d.mount); });
+    b.addEventListener('click', () => { closeMenu(me); me.whole.focus(); startWhole(d.mount); });
     return b;
   });
   me.menu.replaceChildren(...items);
@@ -402,15 +425,18 @@ const busyScan = (me) => me.launching || !!me.st?.scanning || !!me.st?.waiting_f
 function updateControls(me) {
   const st = me.st || {};
   const busy = busyScan(me);
-  me.rescan.disabled = busy;
-  me.whole.disabled = busy || !me.drives.length;
+  // Not `disabled`: a switched-off button drops the keyboard. Both look switched off and do nothing while a scan runs.
+  me.rescan.setAttribute('aria-disabled', String(busy));
+  me.whole.setAttribute('aria-disabled', String(busy || !me.drives.length));
   me.whole.setAttribute('aria-haspopup', me.drives.length > 1 ? 'menu' : 'false');
-  if (me.whole.disabled) closeMenu(me);
+  if (me.whole.getAttribute('aria-disabled') === 'true') closeMenu(me);
   const waiting = !!st.waiting_for_password;
+  const stopHeld = document.activeElement === me.stop;
   me.stop.hidden = !(st.scanning || waiting);
   me.stop.disabled = waiting;
   me.stopHint.textContent = waiting ? 'Answer or close the password window first' : '';
   me.stopHint.hidden = !waiting;
+  if (stopHeld && me.stop.hidden) me.rescan.focus(); // the scan is over and Stop is gone
   drawCard(me);
 }
 
@@ -456,15 +482,21 @@ async function poll(me, now = false) {
 
 async function refreshListing(me, force) {
   let lst = null;
+  let failed = false;
   try {
     lst = await call('storage_list', { path: me.path, max: MAX_ROWS });
-  } catch { lst = null; }
+  } catch { failed = true; }
   if (S !== me) return;
+  if (failed) {
+    if (!me.listing) { keepRows(me.list, []); keepRows(me.map, []); showFailed(me.list, () => { me.sig = ''; return poll(me, true); }); }
+    return;
+  }
+  me.list.querySelector('.read-failed')?.remove();
   if (!lst) {
     me.listing = null;
     me.sig = '';
-    me.list.replaceChildren(h('p', 'muted', me.st?.scanning ? 'This folder has not been scanned yet…' : 'This folder is not in the scan.'));
-    me.map.replaceChildren();
+    note(me, me.st?.scanning ? 'This folder has not been scanned yet…' : 'This folder is not in the scan.');
+    keepRows(me.map, []);
     return;
   }
   const sig = `${lst.path}|${lst.total}|${lst.scanning}|${lst.entries.map((e) => `${e.path}:${e.size}:${e.files}`).join(',')}`;
@@ -476,6 +508,15 @@ async function refreshListing(me, force) {
   drawList(me);
   drawMap(me);
   drawCard(me);
+  if (me.toList) {
+    me.toList = false;
+    if (focusLost() || me.crumb.contains(document.activeElement)) toHeading(me.list.querySelector('button') ?? me.crumb.querySelector('b'));
+  }
+}
+
+/** The list says one thing instead of rows. */
+function note(me, text) {
+  keepRows(me.list, [['note', () => h('p', 'muted', text), (p) => setText(p, text)]]);
 }
 
 // The folder we are inside, as an entry of its parent (for its own details card).
@@ -496,7 +537,7 @@ function drawStatus(me) {
   else if (st.scanning) t = `Still scanning… ${count(st.files)} files`;
   else if (st.stopped) t = 'Scan stopped — sizes are incomplete';
   else if (st.root && st.files) t = `Scanned ${count(st.files)} files, ${bytes(st.bytes)}`;
-  me.status.textContent = t;
+  setText(me.status, t);
   me.status.classList.toggle('scanning', !!(st.scanning || st.waiting_for_password));
   const note = st.notice || '';
   if (note) me.msg.textContent = note;
@@ -520,13 +561,16 @@ function drawCrumb(me) {
     if (i) nodes.push(h('span', 'sep', '›'));
     if (i === parts.length - 1) { const b = h('b', null, pt.label); b.setAttribute('aria-current', 'page'); nodes.push(b); return; }
     const b = button(pt.label, 'st-link');
-    b.addEventListener('click', () => go(me, pt.path));
+    b.dataset.key = pt.path;
+    b.onclick = () => go(me, pt.path);
     nodes.push(b);
   });
-  me.crumb.replaceChildren(...nodes);
+  patch(me.crumb, nodes);
 }
 
 function go(me, path) {
+  // Opened with the keyboard: it goes on at the first row of the folder, once that is drawn.
+  me.toList = [me.list, me.map, me.crumb, me.card].some((n) => n.contains(document.activeElement));
   me.path = path;
   me.sel = null;
   me.hover = null;
@@ -557,56 +601,72 @@ function chips(e) {
   return out;
 }
 
+// A row or a block keeps its element while its numbers and its place change, so the keyboard stays on it.
+const rowKey = (e) => (isBucket(e) ? 'bucket' : e.path);
+const HANDLERS = ['onmouseenter', 'onmouseleave', 'onfocus', 'onblur', 'onclick', 'ondblclick', 'onkeydown'];
+
+/** Brings a row or a block that is there up to date from a freshly built one. */
+function take(el, fresh) {
+  el.className = fresh.className;
+  el.dataset.key = fresh.dataset.key;
+  el.style.cssText = fresh.style.cssText;
+  const label = fresh.getAttribute('aria-label');
+  if (label != null) el.setAttribute('aria-label', label);
+  for (const k of HANDLERS) el[k] = fresh[k];
+  patch(el, [...fresh.childNodes]);
+}
+
 function drawList(me) {
   const lst = me.listing;
   const total = Math.max(1, lst.total);
   const max = Math.max(1, ...lst.entries.map((e) => e.size));
-  const rows = [];
-  lst.entries.forEach((e, i) => {
-    const key = keyOf(e, i);
-    const canOpen = !isBucket(e) && e.kind === 'Dir' && !e.snapshot_stub;
-    const row = h('button', `st-row ${rank(i)}${isBucket(e) ? ' bucket' : ''}`);
-    row.type = 'button';
-    row.dataset.key = key;
-    const name = h('span', 'st-name');
-    name.append(h('span', 'st-ico', e.kind === 'Dir' ? '▸' : isBucket(e) ? '…' : '·'), h('span', 'st-nm', entryName(e)));
-    for (const c of chips(e)) name.append(h('span', 'st-chip', e.protected ? `🔒 ${c}` : c));
-    const bar = h('span', 'st-bar');
-    const fill = h('i');
-    fill.style.width = `${Math.max(2, (e.size / max) * 100)}%`;
-    bar.append(fill);
-    row.append(name, bar, h('span', 'st-size num', entrySize(e)), h('span', 'st-share num', e.snapshot_stub ? '' : percent((e.size / total) * 100)));
-    wire(me, row, e, key, canOpen);
-    rows.push(row);
+  const rows = lst.entries.map((e, i) => {
+    const make = () => listRow(me, e, i, total, max);
+    return [rowKey(e), make, (el) => take(el, make())];
   });
-  if (!rows.length) rows.push(h('p', 'muted', me.st?.scanning ? 'Nothing here yet…' : 'This folder is empty.'));
-  me.list.replaceChildren(...rows);
+  if (rows.length) keepRows(me.list, rows);
+  else note(me, me.st?.scanning ? 'Nothing here yet…' : 'This folder is empty.');
   applyHighlight(me);
 }
 
+function listRow(me, e, i, total, max) {
+  const key = keyOf(e, i);
+  const canOpen = !isBucket(e) && e.kind === 'Dir' && !e.snapshot_stub;
+  const row = h('button', `st-row ${rank(i)}${isBucket(e) ? ' bucket' : ''}`);
+  row.type = 'button';
+  row.dataset.key = key;
+  const name = h('span', 'st-name');
+  name.append(h('span', 'st-ico', e.kind === 'Dir' ? '▸' : isBucket(e) ? '…' : '·'), h('span', 'st-nm', entryName(e)));
+  for (const c of chips(e)) name.append(h('span', 'st-chip', e.protected ? `🔒 ${c}` : c));
+  const bar = h('span', 'st-bar');
+  const fill = h('i');
+  fill.style.width = `${Math.max(2, (e.size / max) * 100)}%`;
+  bar.append(fill);
+  row.append(name, bar, h('span', 'st-size num', entrySize(e)), h('span', 'st-share num', e.snapshot_stub ? '' : percent((e.size / total) * 100)));
+  wire(me, row, e, key, canOpen);
+  return row;
+}
+
 function wire(me, node, e, key, canOpen) {
-  node.addEventListener('mouseenter', () => hover(me, key));
-  node.addEventListener('mouseleave', () => hover(me, null));
-  node.addEventListener('focus', () => hover(me, key));
-  node.addEventListener('blur', () => hover(me, null));
+  node.onmouseenter = () => hover(me, key);
+  node.onmouseleave = () => hover(me, null);
+  node.onfocus = () => hover(me, key);
+  node.onblur = () => hover(me, null);
   if (isBucket(e) || e.snapshot_stub) return;
   // One click selects (the card then names it and its buttons act on it);
   // a double click or Enter goes inside a folder.
-  node.addEventListener('click', () => {
-    const had = document.activeElement === node;
+  node.onclick = () => {
     me.sel = e.path;
     me.sig += '*';
     drawList(me);
     drawMap(me);
     drawCard(me);
-    // The redraw replaced the nodes; keep keyboard focus on the same spot.
-    if (had) [...me.list.children, ...me.map.children].find((n) => n.dataset?.key === key && n.tagName === node.tagName && n.className.split(' ')[0] === node.className.split(' ')[0])?.focus();
-  });
+  };
   if (!canOpen) return;
-  node.addEventListener('dblclick', () => go(me, e.path));
-  node.addEventListener('keydown', (ev) => {
+  node.ondblclick = () => go(me, e.path);
+  node.onkeydown = (ev) => {
     if (ev.key === 'Enter') { ev.preventDefault(); go(me, e.path); }
-  });
+  };
 }
 
 function hover(me, key) {
@@ -629,7 +689,7 @@ function drawMap(me) {
   const H = me.map.clientHeight || 380;
   const items = lst.entries.map((e, i) => ({ id: i, size: e.size }));
   const rects = layout(items, W, H);
-  const nodes = rects.map((r) => {
+  const block = (r) => {
     const e = lst.entries[r.id];
     const key = keyOf(e, r.id);
     const canOpen = !isBucket(e) && e.kind === 'Dir' && !e.snapshot_stub;
@@ -646,8 +706,8 @@ function drawMap(me) {
     }
     wire(me, b, e, key, canOpen);
     return b;
-  });
-  me.map.replaceChildren(...nodes);
+  };
+  keepRows(me.map, rects.map((r) => [rowKey(lst.entries[r.id]), () => block(r), (el) => take(el, block(r))]));
   applyHighlight(me);
 }
 
@@ -659,7 +719,7 @@ function ago(s) {
   if (d <= 0) return 'today';
   if (d === 1) return 'yesterday';
   if (d < 60) return `${d} days ago`;
-  return new Date(s * 1000).toLocaleDateString();
+  return longDate(s);
 }
 
 function focusEntry(me) {
@@ -682,7 +742,7 @@ function focusEntry(me) {
 function drawCard(me) {
   if (!me.card) return;
   const { e, pinned, here } = focusEntry(me);
-  if (!e) { me.card.replaceChildren(h('span', 'muted', 'Nothing selected.')); return; }
+  if (!e) { patch(me.card, [h('span', 'muted', 'Nothing selected.')]); return; }
   const total = Math.max(1, me.listing?.total || 1);
   const head = h('h4', null, entryName(e));
   const lines = h('div', 'st-facts');
@@ -698,10 +758,11 @@ function drawCard(me) {
   const acts = h('div', 'st-card-actions');
   if (pinned && !isBucket(e) && !e.snapshot_stub && e.path) {
     const open = button('Open in file manager');
-    open.addEventListener('click', async () => {
+    open.dataset.key = 'open';
+    open.onclick = async () => {
       me.msg.textContent = '';
       try { await call('open_in_file_manager', { path: e.path }); } catch (err) { me.msg.textContent = String(err); }
-    });
+    };
     acts.append(open);
     const canTrash = !kept && !e.view_only;
     if (canTrash) {
@@ -709,11 +770,12 @@ function drawCard(me) {
       t.disabled = !!me.st?.scanning || me.trashing;
       if (me.st?.scanning) acts.append(t, h('span', 'st-hint muted', 'Wait for the scan to finish'));
       else acts.append(t);
-      t.addEventListener('click', () => trash(me, e));
+      t.dataset.key = 'trash';
+      t.onclick = () => trash(me, e);
     }
   }
   me.card.classList.toggle('preview', !pinned);
-  me.card.replaceChildren(head, lines, notes, acts);
+  patch(me.card, [head, lines, notes, acts]);
 }
 
 async function trash(me, e) {
@@ -740,5 +802,7 @@ async function trash(me, e) {
   if (S !== me) return;
   me.trashing = false;
   me.sig = '';
-  poll(me, true);
+  await poll(me, true);
+  // The row and its button are gone: the keyboard goes on in the list.
+  if (S === me && focusLost()) toHeading(me.list.querySelector('button') ?? me.crumb.querySelector('b'));
 }

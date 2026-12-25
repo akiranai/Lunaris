@@ -1,7 +1,7 @@
 //! One pure function per rule of the spec's table (6.3). Each looks at one part
 //! of `Facts`, says nothing when that part is absent (`None`), and never acts.
 
-use super::fanwatch::{HOT_C, WARM_FOR_S};
+use super::fanwatch::{StoppedFan, HOT_C, PROCESSOR, WARM_FOR_S};
 use super::{Card, CardFan, Facts};
 use crate::apps::LastUsed;
 use crate::health::Verdict;
@@ -25,7 +25,7 @@ pub const SNAP_BYTES_OVER: u64 = 50_000_000_000;
 const DAY: i64 = 86_400;
 
 fn card(kind: &'static str, text: String, why: &str, page: &'static str, page_arg: Option<&str>, button: &'static str) -> Card {
-    Card { kind, text, why: why.to_string(), page, page_arg: page_arg.map(str::to_string), button, copy: None, extra: None, can_hide_for_good: !super::hide::safety(kind), hide_days: (super::hide::not_now_s(kind, 1) / super::hide::DAY_S) as u32, severity: 1, covers: Vec::new(), help: false, fans: Vec::new() }
+    Card { kind, text, why: why.to_string(), page, page_arg: page_arg.map(str::to_string), button, copy: None, extra: None, can_hide_for_good: !super::hide::safety(kind), hide_days: (super::hide::not_now_s(kind, 1) / super::hide::DAY_S) as u32, severity: 1, covers: Vec::new(), about: Vec::new(), help: false, fans: Vec::new() }
 }
 
 fn hours(h: f32) -> String {
@@ -326,32 +326,103 @@ fn fan_names(labels: &[String]) -> String {
     }
 }
 
-/// A fan that was turning earlier this session now reads 0 in the heat. The tracker decides which fan that is said
-/// of: one named for the processor when that is hot, any other when the processor is very hot, at a heat it was seen
-/// turning at, or after a quarter of an hour in the warmth. Of several fans only what is true of each is said.
+/// "Fan 2", "Fan 2 and Fan 3", "Fan 2, Fan 3 and 2 more".
+fn plain_names(fans: &[&StoppedFan]) -> String {
+    match fans {
+        [] => String::new(),
+        [one] => one.label.clone(),
+        [a, b] => format!("{} and {}", a.label, b.label),
+        [a, b, rest @ ..] => format!("{}, {} and {} more", a.label, b.label, rest.len()),
+    }
+}
+
+/// "24 December 2026", for a local day (days since 1970).
+fn date_of(day: i64) -> String {
+    let (y, m, d) = crate::letter::months::civil_from_days(day);
+    format!("{d} {} {y}", crate::letter::store::month_name(m))
+}
+
+/// A fan stands still that was turning. The tracker decides which one that is said of, in two ways.
+/// In the heat: one named for the processor when that is hot, any other when the processor is very hot, at a heat it
+/// was seen turning at, or after a quarter of an hour in the warmth. Of several fans only what is true of each is said.
+/// Whatever the heat: one that turned every day before.
 pub fn fan_stopped(f: &Facts) -> Option<Card> {
     let stopped = &f.fans?.stopped;
     let first = stopped.first()?;
+    let (hot, cool): (Vec<&StoppedFan>, Vec<&StoppedFan>) = stopped.iter().partition(|s| s.hot);
+    let (text, why) = if stopped.iter().all(|s| s.always) {
+        always_turned(&stopped.iter().collect::<Vec<_>>())
+    } else {
+        let (text, why) = stopped_in_heat(&hot);
+        let more = if cool.len() == 1 { "is not turning either" } else { "are not turning either" };
+        (if cool.is_empty() { text } else { format!("{text} {} {more}.", plain_names(&cool)) }, why)
+    };
+    let fans = stopped.iter().filter(|s| may_rest(s)).map(|s| CardFan { id: s.id.clone(), name: s.label.clone(), button: if stopped.len() == 1 { "It may rest".into() } else { format!("\"{}\" may rest", s.label) }, again: format!("{} stays at {:.0} °C or more for a minute", s.again.0, s.again.1.ceil()) }).collect();
+    // Put away for a day, the card comes back at once when it gets to the next of these.
+    let severity = if stopped.iter().any(|s| s.at_top) { 3 } else if first.hot { 2 } else if first.named { 1 } else { 0 };
+    let about = stopped.iter().map(|s| s.id.clone()).collect();
+    Some(Card { fans, about, severity, ..card("fan_stopped", text, &why, "overview", None, "Open the Overview") })
+}
+
+/// In the heat only a fan that may be one that rests: not the processor's, and none in a heat in which it would be told
+/// anyway. While it is cool any of them may have been unplugged, or may rest from now on.
+fn may_rest(s: &StoppedFan) -> bool {
+    !s.hot || !s.named && !s.at_top
+}
+
+fn always_turned(stopped: &[&StoppedFan]) -> (String, String) {
+    let first = stopped[0];
+    let (are, have, they) = if stopped.len() == 1 { ("is", "has", "It") } else { ("are", "have", "They") };
+    let before = match first.last_day {
+        None if stopped.iter().all(|s| s.last_day.is_none()) => format!("{they} {have} turned every day until now."),
+        Some(d) if stopped.iter().all(|s| s.last_day == Some(d)) => format!("{they} turned every day until {}.", date_of(d)),
+        _ => format!("{they} turned every day before."),
+    };
+    let mut part = first.part.chars();
+    let heat = match part.next() {
+        None => String::new(),
+        Some(_) if first.temp_c <= HOT_C => " Nothing is too hot yet.".to_string(),
+        Some(c) => format!(" {}{} is at {:.0} °C.", c.to_uppercase(), part.as_str(), first.temp_c),
+    };
+    let own = if !stopped.iter().any(|s| s.named) { "" } else if stopped.len() == 1 { "It probably cools the processor, so look at it soon. " } else { "One of them probably cools the processor, so look at it soon. " };
+    // Only of a button that is there: a fan that is told in any case has none.
+    let resting: Vec<String> = stopped.iter().filter(|s| may_rest(s)).map(|s| s.label.clone()).collect();
+    let rest = match (resting.len(), stopped.len()) {
+        (0, _) => "A fan that has stopped can let a part overheat.".to_string(),
+        (1, 1) => "If you unplugged it, or it is meant to rest now, press \"It may rest\". If not, it may have come loose, be blocked or be worn out.".to_string(),
+        (n, all) if n == all => "If you unplugged them, or they are meant to rest now, press \"may rest\" for each. If not, they may have come loose, be blocked or be worn out.".to_string(),
+        _ => format!("{} A fan that has come loose, is blocked or is worn out can let a part overheat.", some_may_rest(&resting)),
+    };
+    (format!("{} {are} not turning. {before}{heat}", plain_names(stopped)), format!("{own}{rest}"))
+}
+
+/// Of a card on which not every fan has the button: what it is for, with the names of those that have it.
+pub fn some_may_rest(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => format!("If you unplugged {one}, or it is meant to rest now, press \"may rest\" for it."),
+        [first @ .., last] => format!("If you unplugged {} or {last}, or one of them is meant to rest now, press \"may rest\" for it.", first.join(", ")),
+    }
+}
+
+fn stopped_in_heat(stopped: &[&StoppedFan]) -> (String, String) {
+    let first = stopped[0];
     let labels: Vec<String> = stopped.iter().map(|s| s.label.clone()).collect();
     let (part, temp, names) = (&first.part, first.temp_c, fan_names(&labels));
     let one = stopped.len() == 1;
     let (reads, has, was, it) = if one { ("reads", "has", "it was", "it is") } else { ("read", "have", "they were", "they are") };
     let check = format!("{} can let a part overheat. Check that {it} plugged in and turning.", if one { "A fan that has stopped" } else { "Fans that have stopped" });
-    let (text, why) = if stopped.iter().all(|s| s.long_rest && s.part == *part) {
+    if stopped.iter().all(|s| s.long_rest && s.part == *part) {
         let text = format!("{names} {has} stood still for {} minutes or more in all, with {part} above {HOT_C:.0} °C. Earlier {was} turning.", WARM_FOR_S / 60);
         let rest = if one { "If this one should be turning, check that it is plugged in. Lunaris does not know which part it cools." } else { "If these should be turning, check that they are plugged in. Lunaris does not know which parts they cool." };
         (text, if stopped.iter().any(|s| s.named) { check } else { format!("Some fans rest on purpose until it gets warmer. {rest}") })
-    } else if first.named && one && part == "the processor" {
+    } else if first.named && one && part == PROCESSOR {
         (format!("{names} reads 0 while {part}, which it probably sits next to, is at {temp:.0} °C."), format!("{check} The pairing is a guess from the fan's name."))
     } else if stopped.iter().any(|s| s.named || s.very_hot || s.long_rest) {
         (format!("{names} {reads} 0 while {part} is at {temp:.0} °C. Earlier {was} turning."), format!("{check} Lunaris does not know which {} cool{}.", if one { "part this fan" } else { "parts these fans" }, if one { "s" } else { "" }))
     } else {
         (format!("{names} {reads} 0 while {part} is at {temp:.0} °C. Earlier {was} turning at that heat."), format!("{check} Some fans stand still on purpose."))
-    };
-    // Only a fan that may be one that rests: not the processor's, and none in a heat in which it would be told anyway.
-    let fans = stopped.iter().filter(|s| !s.named && !s.at_top).map(|s| CardFan { id: s.id.clone(), name: s.label.clone(), again: format!("{} stays at {:.0} °C or more for a minute", s.again.0, s.again.1.ceil()) }).collect();
-    let severity = if stopped.iter().any(|s| s.at_top) { 2 } else { 1 };
-    Some(Card { fans, severity, ..card("fan_stopped", text, &why, "overview", None, "Open the Overview") })
+    }
 }
 
 /// A fan has run near full speed for ten minutes while every part is cool.

@@ -6,7 +6,7 @@ import { restButtons } from './fanview.js';
 export const cardKey = (c) => JSON.stringify([c.kind, c.page, c.page_arg ?? null]);
 
 /** Everything a card's buttons are made from; while this stays, they stay. */
-export const actionsKey = (c) => JSON.stringify([c.button, !!c.help, c.extra?.button ?? null, c.hide_days, !!c.can_hide_for_good, !!c.no_hide, restButtons(c)]);
+export const actionsKey = (c) => JSON.stringify([c.button, !!c.help, c.extra?.button ?? null, c.hide_days, !!c.can_hide_for_good, !!c.no_hide, restButtons(c), c.about ?? []]);
 
 /** The suggestions, with a waiting drive conversion (the owner's own unfinished job) as the first. */
 export function withConversion(cards, conv) {

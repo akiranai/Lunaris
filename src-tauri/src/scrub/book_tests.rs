@@ -145,6 +145,33 @@ fn a_place_that_was_repaired_or_was_gone_and_is_damaged_again_is_news() {
 }
 
 #[test]
+fn a_place_that_is_told_only_after_a_whole_check_found_it_clean_is_not_known_later() {
+    let whole = |k: &mut Kept, n: u64, f: &Found| {
+        k.met(&id(n), false, f, true);
+        k.record(check(n as i64, End::Finished, 0).with(f), f);
+    };
+    // A game was open all the time: nothing could be told.
+    let mut k = Kept { seen: 1, ..Default::default() };
+    whole(&mut k, 300, &found(&A[..2]));
+    whole(&mut k, 400, &found(&A[1..2]));
+    k.looked(None, false);
+    assert_eq!(k.news(None).places, 2, "both are still told");
+    k.looked(None, true);
+    assert_eq!(k.told, [at(A[1])], "the one that was clean since is damaged no more");
+    whole(&mut k, 500, &found(&A[..2]));
+    assert_eq!(k.news(None).places, 1);
+    // Damaged once more before the first was told: one notice, and then it is known.
+    let mut k = Kept { seen: 1, ..Default::default() };
+    for (n, f) in [(300, found(&A[..1])), (400, found(&[])), (500, found(&A[..1]))] {
+        whole(&mut k, n, &f);
+    }
+    assert_eq!(k.news(None).places, 1);
+    k.looked(None, true);
+    whole(&mut k, 600, &found(&A[..1]));
+    assert_eq!(k.news(None).places, 0);
+}
+
+#[test]
 fn a_kernel_that_does_not_count_during_a_check_still_gives_news() {
     let mut k = Kept { seen: 1, ..Default::default() };
     let f = Found { counted: 0, ..found(&A) };

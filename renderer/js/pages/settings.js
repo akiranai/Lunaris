@@ -1,4 +1,8 @@
+import { showFailed } from '../lib/readfail.js';
 import { call } from '../api.js';
+import { longDate } from '../lib/format.js';
+import { keepRows } from '../lib/keeprows.js';
+import { focusLost, keepSpot, nextAfter, toHeading } from '../lib/focus.js';
 import { miniRuleCheck } from '../lib/minirule.js';
 import { pageArg } from '../lib/pagearg.js';
 import { confirm } from '../lib/dialog.js';
@@ -8,7 +12,7 @@ import { QUIT_SENTENCE, startNote, closeSwitch } from '../lib/quitmodel.js';
 import { SETTINGS_SECTIONS } from '../lib/settings-sections.js';
 import { SKY_STYLES, skyStyle } from '../lib/sky-model.js';
 import { SETTINGS_ON, shortNames } from '../lib/askmodel.js';
-import { backToAutomatic, chosen, heatRows, readHeat } from '../lib/heatlevels.js';
+import { backToAutomatic, chosen, heatRows, inUse, readHeat, WRONG_ORDER, typedPair } from '../lib/heatlevels.js';
 import { QUIET_SENTENCE, quietNote, readTime } from '../lib/quietmodel.js';
 
 // Every value from the backend (folder names, log text) is inserted with textContent only.
@@ -64,6 +68,9 @@ function savedTick() {
   saveTimer = setTimeout(() => t.classList.remove('show'), 1600);
 }
 
+// Levels typed in the wrong order: not saved, and kept in their fields until they are right.
+const typedLevels = new Map();
+
 let lastError = '';
 function showError(msg) {
   lastError = msg ?? '';
@@ -94,6 +101,7 @@ function heatLine(a) {
     line.replaceChildren(h('span', null, row?.text ?? ''));
     if (row && !row.automatic) {
       const back = button('Back to automatic', 'btn set-small', async () => {
+        typedLevels.delete(a.key);
         await edit((c) => { c.alerts[a.key] = backToAutomatic(c.alerts[a.key], row); });
         await readHeat(call);
         render();
@@ -126,21 +134,35 @@ function alertsPanel() {
       const i = h('input', 'log-input num');
       i.type = 'number';
       i.step = 'any';
-      i.value = (row ?? t)[prop];
+      i.value = typedLevels.get(a.key)?.[prop] ?? (row ?? t)[prop];
       i.setAttribute('aria-label', `${a.name}: ${prop === 'notice' ? 'worth a look at' : 'not good at'}`);
       i.addEventListener('change', () => {
         const v = Number(i.value);
         if (i.value.trim() === '' || !Number.isFinite(v)) { showError('Please type a number.'); render(); return; }
-        if (!a.heat) { edit((c) => { c.alerts[a.key][prop] = v; }); return; }
-        edit((c) => { c.alerts[a.key] = chosen(c.alerts[a.key], prop, v); }).then(() => readHeat(call)).then(() => say?.());
+        const { typed, wrong } = typedPair(inUse(cfg.alerts[a.key], heatRows()?.[a.key]), typedLevels.get(a.key), prop, v);
+        order.hidden = !wrong;
+        if (wrong) {
+          typedLevels.set(a.key, typed);
+          root.querySelector('#saved-tick')?.classList.remove('show');
+          return;
+        }
+        typedLevels.delete(a.key);
+        edit((c) => {
+          for (const [p2, value] of Object.entries(typed)) {
+            if (a.heat) c.alerts[a.key] = chosen(c.alerts[a.key], p2, value); else c.alerts[a.key][p2] = value;
+          }
+        }).then(() => a.heat && readHeat(call).then(() => say?.()));
       });
       wrap.append(i, h('span', 'muted unit', a.unit));
       return wrap;
     };
+    const order = h('p', 'set-note order-line', WRONG_ORDER);
+    order.setAttribute('role', 'alert');
+    order.hidden = !typedLevels.has(a.key);
     const test = a.test ? button('Test', 'btn set-small', () => call('test_alert', { kind: a.test }).catch((e) => showError(String(e)))) : h('span');
     if (a.test) test.title = `Plays the ${a.name.toLowerCase()} alert sound and shows a sample message.`;
     const say = a.heat && row ? heatLine(a) : null;
-    grid.append(name, on, field('notice'), field('alarm'), test);
+    grid.append(name, on, field('notice'), field('alarm'), test, order);
     if (say) grid.append(say());
   }
   // The drive-health alert has no number to set: it speaks when a drive's verdict gets worse.
@@ -533,25 +555,28 @@ function hiddenPanel() {
   p.append(h('h3', null, 'Hidden suggestions'));
   const holder = h('div');
   p.append(holder);
+  const ul = h('ul', 'hid-list');
   async function draw() {
-    let rows = [];
-    try { rows = await call('advice_hidden'); } catch { rows = []; }
+    let rows;
+    try { rows = await call('advice_hidden'); } catch { showFailed(holder, draw); return; }
     if (!Array.isArray(rows) || rows.length === 0) {
       holder.replaceChildren(h('p', 'muted set-note', 'Nothing is hidden.'));
       return;
     }
-    const ul = h('ul', 'hid-list');
-    for (const r of rows) {
+    const row = (r) => {
       const li = h('li', 'hid-row');
-      const until = r.until > 1e15 ? 'hidden for good' : `hidden until ${new Date(r.until * 1000).toLocaleDateString()}`;
+      const until = r.until > 1e15 ? 'hidden for good' : `hidden until ${longDate(r.until)}`;
       li.append(h('span', 'hid-name', r.label), h('span', 'muted unit', until));
       li.append(button('Show again', 'btn set-small', async () => {
+        const at = [...ul.children].indexOf(li);
         try { await call('advice_show_again', { kind: r.kind }); showError(''); } catch (e) { showError(String(e)); }
-        draw();
+        await draw();
+        if (!li.isConnected) nextAfter(ul, at, p.querySelector('h3'));
       }));
-      ul.append(li);
-    }
-    holder.replaceChildren(ul);
+      return li;
+    };
+    keepRows(ul, rows.map((r) => [r.kind, () => row(r)]));
+    if (ul.parentElement !== holder) holder.replaceChildren(ul);
   }
   draw();
   return p;
@@ -600,7 +625,13 @@ function render() {
   const cols = h('div', 'set-cols');
   cols.append(alertsPanel(), soundPanel(), quietPanel(), motionPanel(), startPanel(), quitPanel(), miniPanel(), ...(info.headset_tool ? [headsetPanel()] : []), protectedPanel(), ignoredPanel(), hiddenPanel(), aboutPanel());
   wrap.append(err, cols);
+  // The whole page is built anew: the keyboard goes back to the same control. Where a removed row had the last
+  // button of its kind, it goes to the heading of that list.
+  const section = document.activeElement?.closest?.('[data-section]')?.dataset.section;
+  const back = keepSpot(root);
   root.replaceChildren(wrap);
+  back();
+  if (section && focusLost()) toHeading(root.querySelector(`[data-section="${section}"] h3`));
 }
 
 export async function mount(el) {
@@ -620,6 +651,7 @@ export async function mount(el) {
 }
 
 export function unmount() {
+  typedLevels.clear();
   clearTimeout(saveTimer);
   root = null;
   cfg = null;

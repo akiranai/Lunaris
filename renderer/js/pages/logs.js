@@ -1,9 +1,10 @@
 import { call } from '../api.js';
-import { count } from '../lib/format.js';
+import { count, dateAndTime } from '../lib/format.js';
 import { crashesEmpty, errorsEmpty, onlyNote, rawEmpty, serviceLine, servicesEmpty, servicesNote } from '../lib/logsmodel.js';
 import { leftOutNote, sinceNote } from '../lib/diagnosemodel.js';
 import { mountCheck, refreshCheck, closeCheck, unmountCheck } from './logs-check.js';
 import { closeAgain, mountAgain } from './service-again.js';
+import { focusLost, toHeading } from '../lib/focus.js';
 
 // Log text is untrusted: everything below is inserted with textContent only.
 
@@ -37,7 +38,7 @@ function button(label, cls, onClick) {
   return b;
 }
 
-const when = (us) => new Date(us / 1000).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const when = (us) => dateAndTime(us / 1e6, { seconds: true });
 const program = (exe) => (exe ? exe.split('/').pop() : '') || 'A program';
 const levelName = (p) => (p <= 3 ? 'error' : p === 4 ? 'warning' : 'info');
 
@@ -301,7 +302,8 @@ async function openSide(u, { cursor, group, trigger }) {
       try {
         await call('logs_ignore', { key: group.key });
         closeSide(u);
-        load(u);
+        await load(u);
+        if (!u.gone && focusLost()) toHeading(u.body.querySelector('button') ?? u.body.querySelector('h4'));
       } catch (e) {
         note.textContent = `Could not hide it: ${e}`;
       }

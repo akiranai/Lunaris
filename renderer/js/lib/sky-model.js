@@ -645,13 +645,14 @@ export function skyFrameKey(styleId, tint, gen, settledMood = null) {
 
 /**
  * Where the moving sky should be: 'off' (nothing runs: a style that does not move, Reduce motion,
- * or the window hidden), 'hold' (everything paused where it is: another window has the focus and
- * "Keep the sky moving when Lunaris is in the background" is off) or 'run'. By default the sky
+ * or the window hidden), 'hold' (everything paused where it is: the window is open but on no screen,
+ * or another window has the focus and "Keep the sky moving when Lunaris is in the background" is
+ * off) or 'run'. By default the sky
  * keeps moving while the window shows, focused or not.
  */
-export function skyMotion(style, { reduced = false, hidden = false, focused = true, background = true } = {}) {
+export function skyMotion(style, { reduced = false, hidden = false, away = false, focused = true, background = true } = {}) {
   if (!style.animated || reduced || hidden) return 'off';
-  return focused || background ? 'run' : 'hold';
+  return !away && (focused || background) ? 'run' : 'hold';
 }
 
 /**

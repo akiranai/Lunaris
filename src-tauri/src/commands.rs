@@ -136,6 +136,12 @@ pub fn is_window_visible(views: State<'_, Arc<crate::mini::ViewState>>) -> bool 
     views.get().main
 }
 
+/// Whether it is open where nobody can see it (see `onscreen`): the page's timers rest then as well.
+#[tauri::command]
+pub fn is_window_away(views: State<'_, Arc<crate::mini::ViewState>>) -> bool {
+    views.get().away
+}
+
 /// Opens the small mini-mode window when it is closed, closes it when it is open.
 #[tauri::command]
 pub async fn toggle_mini(app: tauri::AppHandle) -> Result<(), String> {
@@ -186,8 +192,8 @@ pub async fn advice_list(app: tauri::AppHandle) -> Result<Vec<crate::advice::Car
 /// "Not now" (a day for the kinds about safety, otherwise 30 days) or, with `for_good`, "Don't suggest this" (refused for the safety kinds).
 /// `for_good` with a `fan`: that one fan may stand still.
 #[tauri::command]
-pub async fn advice_hide(kind: String, for_good: bool, fan: Option<String>, app: tauri::AppHandle) -> Result<(), String> {
-    blocking(move || crate::advice::hide_now(&app, &kind, for_good, fan.as_deref())).await?
+pub async fn advice_hide(kind: String, for_good: bool, fan: Option<String>, about: Option<Vec<String>>, app: tauri::AppHandle) -> Result<(), String> {
+    blocking(move || crate::advice::hide_now(&app, &kind, for_good, fan.as_deref(), about.unwrap_or_default())).await?
 }
 
 #[tauri::command]
@@ -265,14 +271,15 @@ fn my_uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
-/// Reading every process is real work; nobody sees the answer while the window is hidden.
-pub fn skip_listing(window_visible: bool) -> bool {
-    !window_visible
+/// Reading every process is real work; nobody sees the answer while the window is hidden. One that is only out of sight
+/// does not ask, and what it asked just before is answered: an empty list would stand there when it is back.
+pub fn skip_listing(shown: crate::mini::Shown) -> bool {
+    !shown.open()
 }
 
 #[tauri::command]
-pub async fn top_programs(by: crate::procs::By, state: State<'_, Arc<ProcState>>, sampler: State<'_, Arc<Sampler>>) -> Result<Vec<crate::procs::ProgramUse>, String> {
-    if skip_listing(sampler.is_visible()) {
+pub async fn top_programs(by: crate::procs::By, state: State<'_, Arc<ProcState>>, views: State<'_, Arc<crate::mini::ViewState>>) -> Result<Vec<crate::procs::ProgramUse>, String> {
+    if skip_listing(views.get()) {
         return Ok(Vec::new());
     }
     let state = state.inner().clone();
@@ -355,8 +362,8 @@ pub struct MemoryDetail {
 /// The "Memory in detail" dialog's data. Reads the owner's processes (at most 2000), so it runs off
 /// the command thread and only for a shown window.
 #[tauri::command]
-pub async fn memory_detail(sampler: State<'_, Arc<Sampler>>) -> Result<Option<MemoryDetail>, String> {
-    if skip_listing(sampler.is_visible()) {
+pub async fn memory_detail(sampler: State<'_, Arc<Sampler>>, views: State<'_, Arc<crate::mini::ViewState>>) -> Result<Option<MemoryDetail>, String> {
+    if skip_listing(views.get()) {
         return Ok(None);
     }
     let latest = sampler.latest();
@@ -394,8 +401,8 @@ pub async fn end_program(id: String, force: bool, state: State<'_, Arc<ProcState
 /// "Busy now": every program with its graphics memory, disk traffic and window mark. Read-only; ending one
 /// goes through `end_program` with the row's token, as for the Overview panel.
 #[tauri::command]
-pub async fn busy_list(busy: State<'_, Arc<crate::busy::Busy>>, state: State<'_, Arc<ProcState>>, sampler: State<'_, Arc<Sampler>>) -> Result<Vec<crate::procs::ProgramUse>, String> {
-    if skip_listing(sampler.is_visible()) {
+pub async fn busy_list(busy: State<'_, Arc<crate::busy::Busy>>, state: State<'_, Arc<ProcState>>, views: State<'_, Arc<crate::mini::ViewState>>) -> Result<Vec<crate::procs::ProgramUse>, String> {
+    if skip_listing(views.get()) {
         return Ok(Vec::new());
     }
     let (busy, state) = (busy.inner().clone(), state.inner().clone());
@@ -864,8 +871,11 @@ mod settings_tests {
 
     #[test]
     fn the_program_list_is_not_read_while_the_window_is_hidden() {
-        assert!(skip_listing(false));
-        assert!(!skip_listing(true));
+        use crate::mini::Shown;
+        assert!(skip_listing(Shown::default()));
+        for s in [Shown { main: true, ..Default::default() }, Shown { mini: true, ..Default::default() }, Shown { main: true, away: true, ..Default::default() }] {
+            assert!(!skip_listing(s), "{s:?}");
+        }
     }
 
     #[test]

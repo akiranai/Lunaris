@@ -158,6 +158,34 @@ fn model_of(root: &Path, disk: &str) -> Option<String> {
     read_trim(&root.join("sys/block").join(disk).join("device/model")).filter(|m| !m.is_empty())
 }
 
+/// What a file system is known by for good: the id it was made with. A drive that comes back after a loose cable has
+/// another device name, and maybe another folder.
+pub fn fs_id(root: &Path, source: &str) -> Option<String> {
+    let name = kernel_name(root, source)?;
+    let entries = |dir: &str| fs::read_dir(root.join(dir)).into_iter().flatten().flatten();
+    let btrfs = entries("sys/fs/btrfs").find(|v| v.path().join("devices").join(&name).exists());
+    let found = btrfs.or_else(|| entries("dev/disk/by-uuid").find(|l| fs::read_link(l.path()).is_ok_and(|t| t.file_name().is_some_and(|f| f == name.as_str()))))?;
+    Some(found.file_name().to_string_lossy().into_owned())
+}
+
+/// What a whole disk calls itself for good (its maker's number for it), whatever the kernel calls it today.
+pub fn disk_id(root: &Path, disk: &str) -> Option<String> {
+    let dir = root.join("sys/block").join(disk);
+    ["wwid", "device/wwid"].iter().find_map(|f| read_trim(&dir.join(f)).filter(|t| !t.is_empty()))
+}
+
+/// All that tells this disk from another one of its kind: what it calls itself, and the serial number of the disk or of
+/// the USB stick it is. Some sticks of one batch have the same file system id. Empty when it says nothing.
+pub fn disk_serial(root: &Path, disk: &str) -> String {
+    let Ok(dir) = fs::canonicalize(root.join("sys/block").join(disk)) else { return String::new() };
+    let serial = |d: &Path| read_trim(&d.join("serial")).filter(|t| !t.is_empty());
+    let own = serial(&dir.join("device")).or_else(|| {
+        // The first USB device above it is the stick. What is above that is the hub, which has a number too.
+        dir.ancestors().find(|d| d.join("idVendor").exists()).and_then(serial)
+    });
+    [disk_id(root, disk), own].into_iter().flatten().collect::<Vec<_>>().join(":")
+}
+
 /// Temperature of the chip attached to the same device as the disk (nvme composite, drivetemp).
 fn disk_temp(root: &Path, disk: &str) -> Option<f32> {
     temp_c(&disk_chip(root, disk)?, 1)

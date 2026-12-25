@@ -134,7 +134,7 @@ The recipe for a card (`.panel`):
 5. Cards that stand in front of other cards use the solid `--panel`: menus with a `--line` border and a soft shadow of the background colour (`0 6px 22px`), tooltips and the constellation's hover card with a `--divider` border. Dialogs are a little different and are described in section 17.
 6. On hover every card also brightens its border (step 2) and gains a faint gold edge glow, `0 0 22px -10px` of `--accent` at 45%, as a 0.3s transition that runs once.
 
-Inside a card, tiles use `--tile` (white at 3.5%) with 12px corners; a divider is a 1px `--divider` line. The sidebar uses `--nav-bg` (background at 55%) with a divider on its edge. Dialogs dim the window with the background colour at 62%.
+Inside a card, tiles use `--tile` (white at 3.5%) with 12px corners; a divider is a 1px `--divider` line. The sidebar uses `--nav-bg` (background at 55%) with a divider on its edge; in a window under 800px wide it is a 56px strip of icons that shows a name beside the icon on hover and keyboard focus. Dialogs dim the window with the background colour at 62%.
 
 An app without a sky: use a solid `--panel` fill instead of the translucent card and keep everything else.
 

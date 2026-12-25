@@ -3,6 +3,8 @@
 import { addressFor } from './route.js';
 
 export const FIX_BUTTON = 'Help me fix this';
+/** The words of the button that opens a card's guide. A fan is a thing to look at: nothing here can fix it. */
+export const fixWords = (kind) => (kind === 'fan_stopped' ? 'What to check' : FIX_BUTTON);
 export const EXPLAIN_NOTE = 'Lunaris sends nothing anywhere. This is only text on your clipboard for you to paste into whatever assistant you like.';
 export const EXPLAIN_INTRO = 'This is exactly what Copy will put on the clipboard. Lunaris removed what it recognises (your user name, home folder, computer name, network addresses, serial numbers). Read it before you paste it anywhere: program and game names, and anything Lunaris did not recognise, can still be in it.';
 export const NO_GUIDE = 'There is no guide for this any more: the facts it was built from have changed. Close this and look at the card again.';

@@ -13,7 +13,18 @@ impl Unit {
     pub fn parse(text: &str, system: bool) -> Vec<Unit> {
         // In a list, a name with a backslash is put in quotes and its backslashes are doubled.
         let value = |k: &str, v: &str| if k != "Description" && v.contains('"') { v.replace('"', "").replace("\\\\", "\\") } else { v.to_string() };
-        text.split("\n\n").map(|b| Unit(b.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), value(k, v.trim()))).collect(), system)).filter(|u| !u.0.is_empty()).collect()
+        let unit = |block: &str| {
+            let mut all: HashMap<String, String> = HashMap::new();
+            for (k, v) in block.lines().filter_map(|l| l.split_once('=')) {
+                match all.get_mut(k) {
+                    // A line for each command, and for each address.
+                    Some(old) if matches!(k, "ExecStart" | "Listen") => *old = format!("{old}\n{}", value(k, v.trim())),
+                    _ => _ = all.insert(k.to_string(), value(k, v.trim())),
+                }
+            }
+            Unit(all, system)
+        };
+        text.split("\n\n").map(unit).filter(|u| !u.0.is_empty()).collect()
     }
 
     pub fn system(&self) -> bool {
@@ -112,6 +123,19 @@ const NETWORK: &[&str] = &["NetworkManager", "systemd-networkd", "systemd-resolv
 /// Offered with a word whether there is a connection now or not: one of these can keep it off.
 const VPNS: &[&str] = &["wg-quick", "openvpn*", "openconnect*", "strongswan*", "ipsec", "vpnc*", "nordvpn*", "mullvad-*", "protonvpn*", "proton-vpn*", "expressvpn*", "surfshark*", "windscribe*", "piavpn*", "xl2tpd", "warp-svc"];
 const FIREWALLS: &[&str] = &["nftables", "iptables", "ip6tables", "ufw", "firewalld", "shorewall*", "opensnitch*"];
+
+/// Jobs that can read a whole drive, or all its names, by the unit's name; and the programs that do that whenever they
+/// run. A short list on purpose: nothing is said of what is not in it.
+const LONG_JOBS: &[&str] = &["btrfs-scrub", "btrfs-balance", "btrfs-defrag", "xfs_scrub", "xfs_scrub_media", "xfs_scrub_all", "zfs-scrub", "zfs-scrub-weekly", "zfs-scrub-monthly", "raid-check", "mdcheck_start", "mdcheck_continue", "updatedb", "plocate-updatedb", "mlocate-updatedb", "borgmatic", "beesd", "aidecheck"];
+const LONG_PROGRAMS: &[&str] = &["updatedb", "updatedb.plocate", "updatedb.mlocate", "xfs_scrub", "xfs_scrub_all", "mdcheck", "checkarray", "raid-check", "fsck", "e2fsck", "badblocks", "borg", "borgmatic", "restic", "rsnapshot", "rdiff-backup", "duplicity", "snapraid", "duperemove", "beesd", "clamscan", "clamdscan", "aide"];
+/// Programs with many jobs, of which these take long.
+const LONG_WORDS: [(&str, &[&str]); 2] = [("btrfs", &["scrub", "balance", "check", "defragment"]), ("zpool", &["scrub"])];
+/// Servers that answer other PCs as they are set up at first: by the name of the unit or of the program, and those whose
+/// unit is not called after it (the program `ssh` is the one that goes out).
+const SERVERS: &[&str] = &["sshd", "dropbear", "smbd", "nmbd", "ksmbd", "rpc.nfsd", "vsftpd", "proftpd", "pure-ftpd", "in.tftpd", "ftpd", "httpd", "apache2", "nginx", "lighttpd", "caddy", "xrdp", "vncserver", "x11vnc", "krfb", "sunshine", "jellyfin", "minidlnad", "syncthing"];
+const SERVER_UNITS: &[&str] = &["ssh", "smb", "nmb", "samba", "nfs-server", "nfs-kernel-server", "tftpd", "rsyncd", "plexmediaserver", "minidlna"];
+/// These run another program, which is in their own words.
+const RUNS_ANOTHER: [&str; 11] = ["sh", "bash", "dash", "zsh", "env", "nice", "ionice", "chrt", "flock", "timeout", "systemd-inhibit"];
 
 /// Being pulled in by one of these means: it runs on the way to sleep, or to off.
 const TO_SLEEP: [&str; 14] = [
@@ -243,6 +267,53 @@ fn by_its_name(u: &Unit) -> Option<&'static str> {
     (!id.contains("updatedb") && BRINGS_UP_TO_DATE.iter().any(|w| id.contains(w))).then_some("brings something up to date, so it may change what is installed.")
 }
 
+/// The words of each of its commands, without the folders: "/usr/bin/btrfs scrub" is "btrfs" and "scrub". The times of its
+/// last run, which stand beside them, are left out.
+fn commands(u: &Unit) -> Vec<Vec<&str>> {
+    let words = |line| {
+        let argv = str::split_once(line, "argv[]=")?.1;
+        let argv = argv.split_once(" ; ignore_errors=").map_or(argv, |x| x.0);
+        Some(argv.split(|c: char| c.is_whitespace() || ";&|()'".contains(c)).filter_map(|w| w.rsplit('/').next()).filter(|w| !w.is_empty()).collect())
+    };
+    u.get("ExecStart").lines().filter_map(words).collect()
+}
+
+/// Whether a command is one of these programs, or hands on to one in its words.
+fn runs(words: &[&str], list: &[&str]) -> bool {
+    let is = |w: &&str| list.contains(w) || (w.starts_with("fsck.") && list.contains(&"fsck"));
+    words.first().is_some_and(|first| is(first) || (RUNS_ANOTHER.contains(first) && words.iter().any(is)))
+}
+
+/// Whether it may keep a drive busy for a long time, as far as its name and its commands tell.
+fn takes_long(u: &Unit) -> bool {
+    let one_of_many = |w: &[&str]| LONG_WORDS.iter().any(|(program, jobs)| runs(w, &[program]) && w.iter().any(|x| jobs.contains(x)));
+    u.get("Id").ends_with(".service") && (named(u, LONG_JOBS) || commands(u).iter().any(|w| runs(w, LONG_PROGRAMS) || one_of_many(w)))
+}
+
+/// Whether other PCs may be able to reach it while it is on. A socket's own addresses decide, and for what a socket
+/// starts, that socket does.
+fn reachable(u: &Unit) -> bool {
+    let id = u.get("Id");
+    if id.ends_with(".socket") {
+        let address = |l: &str| {
+            let a = l.rsplit_once(" (").map_or(l, |x| x.0);
+            // "[fe80::1%eth0]:80": which way it goes says nothing about who can.
+            let a = match (a.find('%'), a.find(']')) { (Some(z), Some(e)) if z < e => format!("{}{}", &a[..z], &a[e..]), _ => a.to_string() };
+            a.parse::<std::net::SocketAddr>().ok()
+        };
+        return u.get("Listen").lines().filter_map(address).any(|a| !a.ip().is_loopback());
+    }
+    let by_socket = u.list("TriggeredBy").any(|t| t.ends_with(".socket"));
+    id.ends_with(".service") && (named(u, SERVER_UNITS) || named(u, SERVERS) || (!by_socket && commands(u).iter().any(|w| runs(w, SERVERS))))
+}
+
+/// What `of` ("It", "That") may do to a drive, and who may reach it.
+fn takes_and_reaches(u: &Unit, of: &str) -> Vec<String> {
+    let long = takes_long(u).then(|| format!("{of} may work on a drive for a long time, and the PC can be slower until it is done."));
+    let reach = reachable(u).then(|| format!("Other PCs may be able to reach {} while it runs.", of.to_lowercase()));
+    long.into_iter().chain(reach).collect()
+}
+
 /// Whether this unit may be started again, with what has to be said. `behind`: what it starts, for one that sets
 /// something off.
 pub fn may(u: &Unit, behind: &[&Unit], around: &Around) -> May {
@@ -288,18 +359,25 @@ pub fn may(u: &Unit, behind: &[&Unit], around: &Around) -> May {
             None => format!("It does one job and ends, usually {when}. Starting it does that job now."),
         });
     }
+    let of_that = |x: &Unit| by_its_name(x).map(|w| format!("Going by its name that {w}")).into_iter().chain(takes_and_reaches(x, "That")).collect::<Vec<_>>();
     if u.get("Id").ends_with(".service") {
         say.extend(by_its_name(u).map(|what| format!("Going by its name it {what}")));
     } else if !u.get("Id").ends_with(".socket") {
         // A clock whose time has passed, or a watcher whose file is there, starts it at once.
         for b in behind {
-            let what = by_its_name(b);
-            if what.is_some() || b.get("Type") == "oneshot" {
-                say.push(format!("It may start “{}” right away.{}", b.title(), what.map_or(String::new(), |w| format!(" Going by its name that {w}"))));
+            let what = of_that(b);
+            if !what.is_empty() || b.get("Type") == "oneshot" {
+                say.push(std::iter::once(format!("It may start “{}” right away.", b.title())).chain(what).collect::<Vec<_>>().join(" "));
             }
         }
     }
-    say.extend(around.with.iter().filter(|x| x.get("Id").ends_with(".service")).filter_map(|x| Some(format!("“{}” comes with it. Going by its name that {}", x.title(), by_its_name(x)?))));
+    say.extend(takes_and_reaches(u, "It"));
+    for x in &around.with {
+        let what = if x.get("Id").ends_with(".service") { of_that(x) } else { takes_and_reaches(x, "That") };
+        if !what.is_empty() {
+            say.push(format!("“{}” comes with it. {}", x.title(), what.join(" ")));
+        }
+    }
     if say.is_empty() { May::Yes } else { May::Careful(say.join(" ")) }
 }
 

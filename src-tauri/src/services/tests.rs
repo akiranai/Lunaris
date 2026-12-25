@@ -167,6 +167,74 @@ fn what_sets_something_off_is_judged_with_what_it_sets_off() {
     assert_eq!(watches("example.service"), None);
 }
 
+/// What `systemctl show` says of a command: `argv`, with its program first.
+fn runs(argv: &str) -> String {
+    let path = argv.split(' ').next().unwrap();
+    format!("{{ path={path} ; argv[]={argv} ; ignore_errors=no ; start_time=[Fri 2026-12-25 00:07:43 CET] ; stop_time=[n/a] ; pid=4242 ; code=(null) ; status=0/0 }}")
+}
+
+const LONG: &str = "It may work on a drive for a long time, and the PC can be slower until it is done.";
+const REACH: &str = "Other PCs may be able to reach it while it runs.";
+
+#[test]
+fn what_may_keep_a_drive_busy_for_long_says_so_before() {
+    let job = |id: &str, argv: &str| alone(true, id, &[("Type", "oneshot"), ("TriggeredBy", "example.timer"), ("ExecStart", &runs(argv))]);
+    assert_eq!(warned(job("btrfs-scrub@-.service", "/usr/bin/btrfs scrub start -B /")), format!("It does one job and ends, and a clock starts it at set times. Starting it does that job now. {LONG}"));
+    // Its command tells, whatever the owner called it; its name tells when the command is a program nobody knows.
+    #[rustfmt::skip]
+    let long = [("example-monthly.service", "/usr/bin/btrfs balance start -dusage=50 /"), ("example-night.service", "/usr/bin/updatedb"), ("example-night.service", "/usr/bin/borg create /mnt/example::now /home"), ("example-night.service", "/usr/bin/restic backup /home"),
+        ("example-night.service", "/bin/sh -c sleep 60; exec /usr/bin/zpool scrub tank"), ("borgmatic.service", "/usr/bin/systemd-inhibit --who=x --why=y /usr/bin/borgmatic --verbosity -2"), ("example-night.service", "/usr/bin/nice -n 19 /usr/bin/fsck.ext4 -n /dev/sdb1"),
+        ("btrfs-balance.service", "/usr/share/btrfsmaintenance/btrfs-balance.sh"), ("plocate-updatedb.service", ""), ("mdcheck_start.service", "/usr/share/mdadm/mdcheck --duration 6 hours")];
+    for (id, argv) in long {
+        assert!(warned(job(id, argv)).contains(LONG), "{id} {argv}");
+    }
+    // Never a guess: another job of the same program, a word in its settings, a script or a name nobody knows.
+    for (id, argv) in [("example-night.service", "/usr/bin/btrfs device stats /"), ("example-night.service", "/usr/bin/zpool import tank"), ("example-night.service", "/usr/bin/example --skip borg scrub"), ("example-backup.service", "/usr/local/bin/night.sh"), ("fstrim.service", "/usr/bin/fstrim --all"), ("xfs_scrub_fail@example.service", "/usr/lib/xfsprogs/xfs_scrub_fail example")] {
+        assert!(!warned(job(id, argv)).contains("long time"), "{id} {argv}");
+    }
+    // Several commands: any of them.
+    let two = format!("{}\nExecStart={}", runs("/usr/bin/btrfs scrub start -B /"), runs("/usr/bin/true"));
+    assert_eq!(warned(alone(true, "example-night.service", &[("ExecStart", &two)])), LONG);
+}
+
+#[test]
+fn what_other_pcs_may_reach_says_so_before() {
+    for id in ["sshd.service", "ssh.service", "smb.service", "smbd.service", "nfs-server.service", "vsftpd.service", "nginx.service", "xrdp.service"] {
+        assert_eq!(warned(alone(true, id, &[])), REACH, "{id}");
+    }
+    assert_eq!(warned(alone(false, "example-remote.service", &[("ExecStart", &runs("/usr/bin/sshd -D -p 2222"))])), REACH);
+    assert_eq!(alone(false, "example-tunnel.service", &[("ExecStart", &runs("/usr/bin/ssh -N -L 9000:127.0.0.1:9000 lumen-desk"))]), May::Yes, "that one goes out");
+    let socket = |listen: &str, behind: &str, argv: &str| may(&unit(true, "example.socket", &[("Listen", listen), ("Triggers", behind)]), &[&unit(true, behind, &[("ExecStart", &runs(argv)), ("TriggeredBy", "example.socket")])], &Around::default());
+    for open in ["[::]:22 (Stream)", "0.0.0.0:69 (Datagram)", "192.0.2.7:80 (Stream)", "[fe80::1%eth0]:80 (Stream)", "/run/example.sock (Stream)\nListen=[::]:9090 (Stream)", "[::]:9090 (Stream)\nListen=/run/example.sock (Stream)"] {
+        assert_eq!(warned(socket(open, "example.service", "/usr/bin/example")), REACH, "{open}");
+    }
+    // Only programs on this PC can reach these, whatever answers there. An unknown one is not guessed about.
+    for near in ["/run/ssh-unix-local/socket (Stream)", "127.0.0.1:631 (Stream)", "[::1]:631 (Stream)", "@example (Stream)", "vsock::22 (Stream)", "kobject-uevent 1 (Netlink)", ""] {
+        assert_eq!(socket(near, "example.service", "/usr/bin/sshd -i"), May::Yes, "{near}");
+    }
+    assert_eq!(alone(true, "example@1.service", &[("TriggeredBy", "example.socket"), ("ExecStart", &runs("/usr/bin/sshd -i"))]), May::Yes, "its socket decides");
+}
+
+#[test]
+fn what_comes_along_or_is_set_off_is_said_by_its_name() {
+    let scrub = unit(true, "btrfs-scrub@-.service", &[("Description", "Btrfs scrub on /"), ("Type", "oneshot"), ("ExecStart", &runs("/usr/bin/btrfs scrub start -B /"))]);
+    let clock = may(&unit(true, "btrfs-scrub@-.timer", &[("Triggers", "btrfs-scrub@-.service")]), &[&scrub], &Around::default());
+    assert_eq!(warned(clock), "It may start “Btrfs scrub on /” right away. That may work on a drive for a long time, and the PC can be slower until it is done.");
+    let with = Around { with: vec![unit(true, "smb.service", &[("Description", "Example file sharing")]), unit(true, "example.socket", &[("Listen", "[::]:9090 (Stream)")])], ..Default::default() };
+    assert_eq!(warned(may(&unit(true, "example-sync.service", &[]), &[], &with)), "“Example file sharing” comes with it. Other PCs may be able to reach that while it runs. “example” comes with it. Other PCs may be able to reach that while it runs.");
+}
+
+#[test]
+fn the_question_is_the_same_when_only_the_times_of_the_last_run_changed() {
+    let r = Rig::new();
+    let m = Manager::with(&[("example-night.service", &[("ExecStart", &runs("/usr/bin/updatedb"))])]).then(&[UP], "example-night.service");
+    let q = r.ask(&m, "user", "example-night.service").unwrap();
+    assert_eq!(q.warning.as_deref(), Some(LONG));
+    let later = m.now.lock().unwrap()["example-night.service"].replace("pid=4242", "pid=5555");
+    m.now.lock().unwrap().insert("example-night.service".into(), later);
+    assert!(r.start(&m, &q.token).is_ok());
+}
+
 #[test]
 fn lengths_of_time_and_too_many_starts() {
     assert_eq!(span_us("10s"), Some(10_000_000));

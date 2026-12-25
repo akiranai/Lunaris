@@ -630,3 +630,15 @@ fn a_sensor_that_names_its_critical_heat_comes_before_the_list() {
     std::fs::remove_dir_all(d.path().join("sys/class/hwmon/hwmon0")).unwrap();
     assert_eq!(cpu_limit(d.path()), None);
 }
+
+#[test]
+fn not_good_never_starts_below_worth_a_look() {
+    let d = crate::config::AlertConfig::default().cpu_temp;
+    let known = Known { limit: Some(limit(95.0)), ..Known::default() };
+    // Only "not good" chosen, under where "worth a look" would start by itself: that one gives way downwards.
+    let l = lines(Kind::CpuHot, &Threshold { alarm: 70.0, own_alarm: true, ..d.clone() }, &known);
+    assert_eq!((l.notice, l.alarm), (70.0, 70.0));
+    // Only "worth a look" chosen, over where "not good" starts: that one is not made quieter for it.
+    let l = lines(Kind::CpuHot, &Threshold { notice: 110.0, own_notice: true, ..d }, &known);
+    assert_eq!((l.notice, l.alarm), (95.0, 95.0), "too hot is still told at the part's own limit");
+}

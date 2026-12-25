@@ -8,6 +8,7 @@ import { call } from '../api.js';
 import { everyWhileShown, visibility } from '../lib/visibility.js';
 import { closeProgram } from '../lib/endprogram.js';
 import { FORCE_AFTER_MS, SERVICE_ROW, GONE_ROW, endState, endResultText } from '../lib/endwords.js';
+import { toHeading } from '../lib/focus.js';
 import { COLUMNS, INTRO, NO_ROWS, NO_WINDOW_ROWS, NO_WINDOW_HELP, OWN_ROW, DESKTOP_ROW, NOT_YOURS, cells, columnsShown, filterRows, firstHalf, noteFor, placeRows, sameNameHints, sortRows, focusHolds } from '../lib/busymodel.js';
 
 const REFRESH_MS = 2000;
@@ -32,6 +33,10 @@ export function unmount() {
   S.wide.removeEventListener('change', S.onWide);
   S = null;
 }
+
+// A narrow window draws a row as a small grid (the stylesheet): the roles are said outright, so that a screen reader
+// still finds a table there.
+const role = (name, ...els) => els.forEach((n) => n.setAttribute('role', name));
 
 /** One table with its headings: a very wide window shows two side by side, each with half the programs. */
 function makeTable() {
@@ -59,6 +64,10 @@ function makeTable() {
   hr.append(actHead);
   thead.append(hr);
   table.append(thead);
+  role('table', table);
+  role('rowgroup', thead);
+  role('row', hr);
+  role('columnheader', ...hr.children);
   return { table, thead, th };
 }
 
@@ -221,7 +230,10 @@ function makeRow(me) {
   noteTr.append(note);
   noteTr.hidden = true;
   tb.append(tr, noteTr);
-  const row = { tb, nm, parts, chip, sub, cpu, mem, gpu, disk, act, note, noteTr, prog: null, state: null };
+  role('rowgroup', tb);
+  role('row', tr, noteTr);
+  role('cell', ...tr.children, note);
+  const row = { tb, tr, nm, parts, chip, sub, cpu, mem, gpu, disk, act, note, noteTr, prog: null, state: null };
   act.addEventListener('click', (e) => {
     const b = e.target.closest('button');
     if (b) onEnd(me, row, b.dataset.force === '1');
@@ -272,9 +284,12 @@ function paintAction(me, row) {
   row.state = label;
   const words = { desktop: DESKTOP_ROW, own: OWN_ROW, none: NOT_YOURS, service: SERVICE_ROW, gone: GONE_ROW, wait: 'Waiting for it to close…' }[state] ?? '';
   setText(row.sub, words);
+  const held = row.act.contains(document.activeElement);
   if (words) row.act.replaceChildren(h('span', 'busy-actnote muted', words));
   else if (state === 'end') row.act.replaceChildren(actionButton('Close this program', prog.name, false));
   else row.act.replaceChildren(actionButton('Force it to close', prog.name, true));
+  // The keyboard stays in the row.
+  if (held) toHeading(row.act.querySelector('button') ?? row.tr);
 }
 
 async function onEnd(me, row, force) {

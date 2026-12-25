@@ -170,10 +170,10 @@ export function clock(t, off = localOffsetS) {
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-/** "Dec 6" */
+/** "6 Dec" */
 export function dateText(t, off = localOffsetS) {
   const d = new Date((t + off(t)) * 1000);
-  return `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}`;
+  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]}`;
 }
 
 /** "Tuesday 14:10" */

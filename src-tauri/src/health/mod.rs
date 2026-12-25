@@ -42,6 +42,9 @@ pub struct DriveHealth {
     /// The drive's own verdict and reason, when `files` changed what `verdict` and `reason` say.
     #[serde(skip)]
     pub own: Option<(Verdict, String)>,
+    /// The drive did not give its numbers (wear and the like) in this reading: that says nothing of them.
+    #[serde(skip)]
+    pub partial: bool,
 }
 
 impl DriveHealth {
@@ -53,7 +56,7 @@ impl DriveHealth {
 
 impl Default for DriveHealth {
     fn default() -> Self {
-        DriveHealth { id: String::new(), model: String::new(), device: String::new(), kind: "Other".into(), verdict: Verdict::Unknown, reason: String::new(), wear_pct: None, written_bytes: None, power_on_hours: None, power_cycles: None, unsafe_shutdowns: None, media_errors: None, bad_sectors: None, spare_pct: None, spare_threshold_pct: None, temp_c: None, over_warning_temp_minutes: None, updated_s: None, selftest: None, files: Vec::new(), plain: false, own: None }
+        DriveHealth { id: String::new(), model: String::new(), device: String::new(), kind: "Other".into(), verdict: Verdict::Unknown, reason: String::new(), wear_pct: None, written_bytes: None, power_on_hours: None, power_cycles: None, unsafe_shutdowns: None, media_errors: None, bad_sectors: None, spare_pct: None, spare_threshold_pct: None, temp_c: None, over_warning_temp_minutes: None, updated_s: None, selftest: None, files: Vec::new(), plain: false, own: None, partial: false }
     }
 }
 
@@ -285,37 +288,60 @@ impl Reader {
     }
 }
 
-/// A verdict that got worse since it was last seen.
+/// A verdict that got worse since it was last seen, or a trouble that joined it at the same level.
 #[derive(Debug, PartialEq)]
 pub struct Worse {
     pub event: AlertEvent,
+    /// The troubles this is news of (see `verdict::troubles`).
+    pub fresh: Vec<String>,
 }
 
-/// Compares each drive with the saved verdict, records the new one, and says
-/// which drives got worse. A drive never seen before counts as having been
-/// healthy; "unknown" is neither saved nor announced. `true` when the saved map changed.
-/// While alerts are muted a worse verdict is not saved, so the first check after the mute
-/// announces it; a better or equal one is saved as usual. Only the drive's own verdict counts here: the
-/// file systems' counters have a memory and a notice of their own (`fscount::observe`).
-pub fn worsening(saved: &mut BTreeMap<String, String>, drives: &[DriveHealth], muted: bool) -> (Vec<Worse>, bool) {
+/// Compares each drive with the saved verdict and the troubles it had (`known`), records the new ones, and says which
+/// drives got worse. A drive never seen before counts as having been healthy; "unknown" is neither saved nor announced.
+/// `true` when something saved changed. While alerts are muted a worse verdict is not saved, so the first check after the
+/// mute announces it; a better or equal one is saved as usual. A saved verdict without its troubles is of an older version:
+/// what the drive has then counts as told. A reading without the drive's numbers (`partial`) ends no trouble that is known
+/// from them. Only the drive's own verdict counts here: the file systems' counters have a
+/// memory and a notice of their own (`fscount::observe`).
+pub fn worsening(saved: &mut BTreeMap<String, String>, known: &mut BTreeMap<String, Vec<String>>, drives: &[DriveHealth], muted: bool) -> (Vec<Worse>, bool) {
     let mut out = Vec::new();
     let mut changed = false;
     for d in drives {
         let (verdict, reason) = d.own();
         let Some(now) = verdict.rank() else { continue };
         let before = saved.get(&d.id).map_or(0, |s| Verdict::from_saved(s).rank().unwrap_or(0));
-        if now > before {
+        let mut has = if now == 0 { Vec::new() } else { verdict::troubles(reason) };
+        // Without its numbers a drive can only look better than it is.
+        let unseen: Vec<String> = known.get(&d.id).into_iter().flatten().filter(|t| d.partial && !has.contains(t) && verdict::of_numbers(t)).cloned().collect();
+        if now < before && !unseen.is_empty() || d.partial && now > 0 && now == before && !known.contains_key(&d.id) {
+            continue;
+        }
+        let fresh = match known.get(&d.id) {
+            _ if now > before => has.clone(),
+            Some(k) if now == before => verdict::fresh(k, &has),
+            _ => Vec::new(),
+        };
+        if !fresh.is_empty() {
             let (level, body) = if verdict == Verdict::Replace { (Level::Alarm, "Back up your files now. The Drives page has the numbers.") } else { (Level::Notice, "The Drives page has the numbers.") };
+            let reason = verdict::first(reason, &fresh);
             out.push(Worse {
                 event: AlertEvent { kind: Kind::Health, level, subject: d.model.clone(), value: f64::from(now), title: format!("{}: {} — {reason}", d.model, verdict.words()), body: body.into() },
+                fresh: fresh.clone(),
             });
         }
-        if muted && now > before {
+        if muted && !fresh.is_empty() {
             continue;
         }
         if saved.get(&d.id).map(String::as_str) != Some(verdict.saved()) {
             saved.insert(d.id.clone(), verdict.saved().into());
             changed = true;
+        }
+        if now == before {
+            has.extend(unseen);
+        }
+        if known.get(&d.id).map_or(&[][..], Vec::as_slice) != has.as_slice() {
+            changed = true;
+            if has.is_empty() { known.remove(&d.id) } else { known.insert(d.id.clone(), has) };
         }
     }
     (out, changed)
@@ -354,12 +380,13 @@ mod tests {
     #[test]
     fn muted_keeps_a_worse_verdict_unseen_but_saves_a_better_one() {
         let mut saved = BTreeMap::new();
-        let (w, changed) = worsening(&mut saved, &[drive("a", Verdict::Replace, "r")], true);
+        let mut known = BTreeMap::new();
+        let (w, changed) = worsening(&mut saved, &mut known, &[drive("a", Verdict::Replace, "r")], true);
         assert!(!changed && saved.is_empty());
         assert_eq!(w.len(), 1);
-        let (w, _) = worsening(&mut saved, &[drive("a", Verdict::Replace, "r")], false);
+        let (w, _) = worsening(&mut saved, &mut known, &[drive("a", Verdict::Replace, "r")], false);
         assert_eq!(w.len(), 1);
-        let (w, changed) = worsening(&mut saved, &[drive("a", Verdict::Watch, "r")], true);
+        let (w, changed) = worsening(&mut saved, &mut known, &[drive("a", Verdict::Watch, "r")], true);
         assert!(w.is_empty() && changed);
         assert_eq!(saved["a"], "watch");
     }
@@ -368,8 +395,9 @@ mod tests {
     fn the_saved_verdict_and_its_alert_follow_the_drives_own_word_only() {
         // The counters of the file systems have their own memory and notice (`fscount`).
         let mut saved = BTreeMap::from([("a".to_string(), "healthy".to_string())]);
+        let mut known = BTreeMap::new();
         let d = DriveHealth { own: Some((Verdict::Healthy, "no warnings, no errors".into())), ..drive("a", Verdict::Attention, "its file system has found damaged data again") };
-        let (w, changed) = worsening(&mut saved, std::slice::from_ref(&d), false);
+        let (w, changed) = worsening(&mut saved, &mut known, std::slice::from_ref(&d), false);
         assert!(w.is_empty() && !changed);
         let looks = drive_looks(&[d]);
         assert_eq!(looks.len(), 1);
@@ -511,12 +539,13 @@ mod tests {
     #[test]
     fn worsening_names_the_drive_and_the_reason() {
         let mut saved = BTreeMap::new();
-        let (w, changed) = worsening(&mut saved, &[drive("a", Verdict::Watch, "80 % of its rated life used")], false);
+        let mut known = BTreeMap::new();
+        let (w, changed) = worsening(&mut saved, &mut known, &[drive("a", Verdict::Watch, "80 % of its rated life used")], false);
         assert!(changed);
         assert_eq!(w.len(), 1);
         assert_eq!(w[0].event.title, "Samsung SSD 970 PRO: keep an eye on it — 80 % of its rated life used");
         assert_eq!((w[0].event.kind, w[0].event.level), (Kind::Health, Level::Notice));
-        let (w, _) = worsening(&mut saved, &[drive("a", Verdict::Replace, "100 % of its rated life used")], false);
+        let (w, _) = worsening(&mut saved, &mut known, &[drive("a", Verdict::Replace, "100 % of its rated life used")], false);
         assert_eq!((w.len(), w[0].event.level), (1, Level::Alarm));
         assert!(w[0].event.title.contains("replace soon, back up now"));
     }
@@ -524,26 +553,28 @@ mod tests {
     #[test]
     fn the_same_or_a_better_verdict_does_not_alert_but_is_remembered() {
         let mut saved = BTreeMap::new();
-        worsening(&mut saved, &[drive("a", Verdict::Watch, "r")], false);
-        let (w, changed) = worsening(&mut saved, &[drive("a", Verdict::Watch, "r")], false);
+        let mut known = BTreeMap::new();
+        worsening(&mut saved, &mut known, &[drive("a", Verdict::Watch, "r")], false);
+        let (w, changed) = worsening(&mut saved, &mut known, &[drive("a", Verdict::Watch, "r")], false);
         assert!((w.is_empty(), changed) == (true, false));
-        let (w, changed) = worsening(&mut saved, &[drive("a", Verdict::Healthy, "r")], false);
+        let (w, changed) = worsening(&mut saved, &mut known, &[drive("a", Verdict::Healthy, "r")], false);
         assert!(w.is_empty() && changed);
         assert_eq!(saved["a"], "healthy");
         // Getting worse again after an improvement alerts again.
-        assert_eq!(worsening(&mut saved, &[drive("a", Verdict::Watch, "r")], false).0.len(), 1);
+        assert_eq!(worsening(&mut saved, &mut known, &[drive("a", Verdict::Watch, "r")], false).0.len(), 1);
         // Healthy never alerts, also the first time a drive is seen.
-        assert!(worsening(&mut BTreeMap::new(), &[drive("b", Verdict::Healthy, "r")], false).0.is_empty());
+        assert!(worsening(&mut BTreeMap::new(), &mut BTreeMap::new(), &[drive("b", Verdict::Healthy, "r")], false).0.is_empty());
     }
 
     #[test]
     fn unknown_is_neither_announced_nor_saved() {
         let mut saved = BTreeMap::from([("a".to_string(), "watch".to_string())]);
-        let (w, changed) = worsening(&mut saved, &[drive("a", Verdict::Unknown, "r")], false);
+        let mut known = BTreeMap::new();
+        let (w, changed) = worsening(&mut saved, &mut known, &[drive("a", Verdict::Unknown, "r")], false);
         assert!(w.is_empty() && !changed);
         assert_eq!(saved["a"], "watch");
         // So a drive that goes quiet and comes back as watch is not announced twice.
-        assert!(worsening(&mut saved, &[drive("a", Verdict::Watch, "r")], false).0.is_empty());
+        assert!(worsening(&mut saved, &mut known, &[drive("a", Verdict::Watch, "r")], false).0.is_empty());
     }
 
     #[test]

@@ -151,6 +151,9 @@ pub struct Place {
     /// The system had a good copy.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub good_copy: bool,
+    /// A later check read everything and did not meet it: it is still to be told, and damage there after that is new.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub gone: bool,
 }
 
 impl Place {
@@ -260,7 +263,7 @@ pub fn found(recs: &[Rec], dev: &str, several: bool, mounted: &dyn Fn(u64) -> Op
     f.files.truncate(MAX_FILES);
     // The lowest numbers first: the parts that are in use, not the newest snapshots.
     let lying = |s: &Spot| lies.get(&s[0]).map(|l| l.iter().take(MAX_COPIES).copied().collect()).unwrap_or_default();
-    let places = |m: BTreeSet<(Spot, String)>, good_copy| m.into_iter().map(|(spot, dev)| Place { files: lying(&spot), spot, dev, good_copy }).collect::<Vec<_>>();
+    let places = |m: BTreeSet<(Spot, String)>, good_copy| m.into_iter().map(|(spot, dev)| Place { files: lying(&spot), spot, dev, good_copy, gone: false }).collect::<Vec<_>>();
     (f.left, f.repaired) = (places(left, false), places(repaired, true));
     for v in [&mut f.left, &mut f.repaired] {
         f.more |= v.len() > MAX_SPOTS;

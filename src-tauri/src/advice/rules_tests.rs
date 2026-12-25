@@ -294,15 +294,96 @@ fn drive_and_verdict_cards_say_how_bad_they_are_and_what_they_cover() {
 
 use crate::advice::fanwatch::{FanFact, StoppedFan};
 
+/// A fan that always turned and stands still while it is cool.
+fn always(label: &str) -> StoppedFan {
+    StoppedFan { id: format!("board/{label}"), label: label.into(), part: "the processor".into(), temp_c: 45.0, named: false, very_hot: false, at_top: false, long_rest: false, again: ("the processor", 92.0), hot: false, always: true, last_day: None }
+}
+
+fn fan_card(stopped: &[StoppedFan]) -> Card {
+    fan_stopped(&Facts { fans: Some(&FanFact { stopped: stopped.to_vec(), loud: vec![] }), ..Default::default() }).unwrap()
+}
+
+#[test]
+fn a_fan_that_always_turned_is_told_in_the_owners_words_with_a_way_to_end_it() {
+    let c = fan_card(&[always("Case Fan 2")]);
+    assert_eq!(c.text, "Case Fan 2 is not turning. It has turned every day until now. Nothing is too hot yet.");
+    assert_eq!(c.why, "If you unplugged it, or it is meant to rest now, press \"It may rest\". If not, it may have come loose, be blocked or be worn out.");
+    assert_eq!((c.kind, c.fans.len(), c.fans[0].name.as_str(), c.can_hide_for_good, c.hide_days), ("fan_stopped", 1, "Case Fan 2", false, 1));
+    assert_eq!(c.fans[0].again, "the processor stays at 92 °C or more for a minute");
+    // Dead since the PC was off, or since yesterday: until when it turned is said.
+    let c = fan_card(&[StoppedFan { last_day: Some(20_811), ..always("Case Fan 2") }]);
+    assert_eq!(c.text, "Case Fan 2 is not turning. It turned every day until 24 December 2026. Nothing is too hot yet.");
+    // What is hot is named; what is not known is not said.
+    let c = fan_card(&[StoppedFan { temp_c: 78.4, ..always("Case Fan 2") }]);
+    assert_eq!(c.text, "Case Fan 2 is not turning. It has turned every day until now. The processor is at 78 °C.");
+    let c = fan_card(&[StoppedFan { part: String::new(), temp_c: 0.0, ..always("Case Fan 2") }]);
+    assert_eq!(c.text, "Case Fan 2 is not turning. It has turned every day until now.");
+    // Several.
+    let c = fan_card(&[always("Fan 1"), StoppedFan { last_day: Some(20_811), ..always("Fan 2") }]);
+    assert_eq!(c.text, "Fan 1 and Fan 2 are not turning. They turned every day before. Nothing is too hot yet.");
+    let c = fan_card(&[always("Fan 1"), always("Fan 2"), always("Fan 3"), always("Fan 4")]);
+    assert_eq!(c.text, "Fan 1, Fan 2 and 2 more are not turning. They have turned every day until now. Nothing is too hot yet.");
+    assert!(c.why.starts_with("If you unplugged them") && c.fans.len() == 4);
+}
+
+#[test]
+fn the_words_of_a_fan_card_name_the_buttons_that_are_there_and_no_other() {
+    let cool = |n: u8| always(&format!("Fan {n}"));
+    let own = StoppedFan { named: true, hot: true, temp_c: 80.0, ..always("CPU Fan") };
+    let buttons = |c: &Card| c.fans.iter().map(|f| f.button.clone()).collect::<Vec<_>>();
+    // Each of them has one.
+    let c = fan_card(&[cool(3)]);
+    assert!(buttons(&c) == ["It may rest"] && c.why.contains("press \"It may rest\""), "{}", c.why);
+    let c = fan_card(&[cool(3), cool(4)]);
+    assert!(buttons(&c) == ["\"Fan 3\" may rest", "\"Fan 4\" may rest"] && c.why.contains("press \"may rest\" for each"), "{}", c.why);
+    // The processor's fan is hot and has none: the other one is named, on the button too.
+    let c = fan_card(&[own.clone(), cool(3)]);
+    assert_eq!((c.text.as_str(), buttons(&c)), ("CPU Fan and Fan 3 are not turning. They have turned every day until now. The processor is at 80 °C.", vec!["\"Fan 3\" may rest".to_string()]));
+    assert_eq!(c.why, "One of them probably cools the processor, so look at it soon. If you unplugged Fan 3, or it is meant to rest now, press \"may rest\" for it. A fan that has come loose, is blocked or is worn out can let a part overheat.");
+    let c = fan_card(&[own.clone(), cool(3), cool(4)]);
+    assert!(c.fans.len() == 2 && c.why.contains("If you unplugged Fan 3 or Fan 4, or one of them is meant to rest now, press \"may rest\" for it."), "{}", c.why);
+    let c = fan_card(&[own.clone(), cool(3), cool(4), cool(5)]);
+    assert!(c.fans.len() == 3 && c.why.contains("If you unplugged Fan 3, Fan 4 or Fan 5, or one"), "{}", c.why);
+    // None has one: no word of it.
+    let c = fan_card(std::slice::from_ref(&own));
+    assert!(c.fans.is_empty() && !c.why.contains("rest") && !c.why.contains("unplugged"), "{}", c.why);
+}
+
+#[test]
+fn the_processors_fan_makes_the_stronger_card_and_the_heat_a_stronger_one_still() {
+    let cpu = StoppedFan { named: true, again: ("the processor", 70.0), ..always("CPU Fan") };
+    let c = fan_card(std::slice::from_ref(&cpu));
+    assert_eq!(c.text, "CPU Fan is not turning. It has turned every day until now. Nothing is too hot yet.");
+    assert!(c.why.starts_with("It probably cools the processor, so look at it soon.") && c.fans[0].again.contains("70 °C"), "{}", c.why);
+    let hot = |s: &StoppedFan| StoppedFan { hot: true, temp_c: 78.0, ..s.clone() };
+    let top = StoppedFan { at_top: true, very_hot: true, temp_c: 95.0, ..hot(&cpu) };
+    let strength = [vec![always("Fan 2")], vec![cpu.clone(), always("Fan 2")], vec![hot(&cpu)], vec![top.clone()]].map(|s| fan_card(&s).severity);
+    assert_eq!(strength, [0, 1, 2, 3]);
+    // "Not now" on one of them does not keep the next one back.
+    for n in 0..3u8 {
+        let mut h = super::super::hide::Hidden::default();
+        h.hide("fan_stopped", false, 1000, n).unwrap();
+        assert!(h.is_hidden("fan_stopped", 2000, n) && !h.is_hidden("fan_stopped", 2000, n + 1), "{n}");
+    }
+    // One that always turned is told in the heat with the same words, and without the button where it is told anyway.
+    let c = fan_card(&[hot(&cpu)]);
+    assert_eq!(c.text, "CPU Fan is not turning. It has turned every day until now. The processor is at 78 °C.");
+    assert!(c.fans.is_empty() && !c.why.contains("It may rest") && c.why.contains("overheat"), "{}", c.why);
+    // Beside one of which only the heat is known, each is spoken of once and only with what is true of it.
+    let c = fan_card(&[StoppedFan { always: false, very_hot: true, temp_c: 88.0, ..hot(&always("Fan 3")) }, always("Fan 5")]);
+    assert_eq!(c.text, "The fan \"Fan 3\" reads 0 while the processor is at 88 °C. Earlier it was turning. Fan 5 is not turning either.");
+    assert_eq!(c.fans.len(), 2);
+}
+
 #[test]
 fn a_stopped_fan_card_names_the_fan_the_part_and_the_heat_and_is_a_safety_kind() {
-    let fact = FanFact { stopped: vec![StoppedFan { id: "board/fan2".into(), label: "CPU Fan".into(), part: "the processor".into(), temp_c: 78.4, named: true, very_hot: false, at_top: false, long_rest: false, again: ("the processor", 92.0) }], loud: vec![] };
+    let fact = FanFact { stopped: vec![StoppedFan { id: "board/fan2".into(), label: "CPU Fan".into(), part: "the processor".into(), temp_c: 78.4, named: true, very_hot: false, at_top: false, long_rest: false, again: ("the processor", 92.0), hot: true, always: false, last_day: None }], loud: vec![] };
     let c = fan_stopped(&Facts { fans: Some(&fact), ..Default::default() }).unwrap();
     assert_eq!((c.kind, c.page), ("fan_stopped", "overview"));
     assert!(c.text.contains("\"CPU Fan\" reads 0") && c.text.contains("the processor") && c.text.contains("78 °C"), "{}", c.text);
     assert!(c.why.contains("guess"));
     assert!(!c.can_hide_for_good && c.hide_days == 1, "a safety kind hides for a day only");
-    let two = FanFact { stopped: vec![fact.stopped[0].clone(), StoppedFan { id: "board/fan3".into(), label: "Fan 3".into(), part: "Example Card".into(), temp_c: 72.0, named: false, very_hot: false, at_top: false, long_rest: false, again: ("the processor", 92.0) }], loud: vec![] };
+    let two = FanFact { stopped: vec![fact.stopped[0].clone(), StoppedFan { id: "board/fan3".into(), label: "Fan 3".into(), part: "Example Card".into(), temp_c: 72.0, named: false, very_hot: false, at_top: false, long_rest: false, again: ("the processor", 92.0), hot: true, always: false, last_day: None }], loud: vec![] };
     assert_eq!(fan_stopped(&Facts { fans: Some(&two), ..Default::default() }).unwrap().text, "The fan \"CPU Fan\" and 1 more read 0 while the processor is at 78 °C. Earlier they were turning.");
     assert!(c.fans.is_empty(), "the processor's own fan is never one that may stand still");
     let buttons = |stopped: &[&StoppedFan]| fan_stopped(&Facts { fans: Some(&FanFact { stopped: stopped.iter().map(|s| (*s).clone()).collect(), loud: vec![] }), ..Default::default() }).unwrap();
@@ -311,9 +392,9 @@ fn a_stopped_fan_card_names_the_fan_the_part_and_the_heat_and_is_a_safety_kind()
     // Very hot: nothing is known about the fan but that it was turning, and at the top it is no time to hide it.
     let hot = StoppedFan { part: "the processor".into(), temp_c: 88.2, very_hot: true, ..three.clone() };
     let c = buttons(&[&hot]);
-    assert_eq!((c.text.as_str(), c.fans.len(), c.severity), ("The fan \"Fan 3\" reads 0 while the processor is at 88 °C. Earlier it was turning.", 1, 1));
+    assert_eq!((c.text.as_str(), c.fans.len(), c.severity), ("The fan \"Fan 3\" reads 0 while the processor is at 88 °C. Earlier it was turning.", 1, 2));
     let c = buttons(&[&StoppedFan { temp_c: 95.0, at_top: true, ..hot.clone() }]);
-    assert_eq!((c.fans.len(), c.severity), (0, 2));
+    assert_eq!((c.fans.len(), c.severity), (0, 3));
     let c = buttons(&[&hot, &six]);
     assert_eq!(c.text, "The fan \"Fan 3\" and 1 more read 0 while the processor is at 88 °C. Earlier they were turning.");
     // The button says when a fan left alone is spoken of again: at the heat this processor's sensor gives.
@@ -328,7 +409,7 @@ fn a_stopped_fan_card_names_the_fan_the_part_and_the_heat_and_is_a_safety_kind()
     let c = buttons(&[&long(&three)]);
     assert_eq!(c.text, "The fan \"Fan 3\" has stood still for 15 minutes or more in all, with the processor above 70 °C. Earlier it was turning.");
     assert_eq!(c.why, "Some fans rest on purpose until it gets warmer. If this one should be turning, check that it is plugged in. Lunaris does not know which part it cools.");
-    assert_eq!((c.fans.len(), c.severity), (1, 1));
+    assert_eq!((c.fans.len(), c.severity), (1, 2));
     let c = buttons(&[&long(&three), &long(&six)]);
     assert_eq!(c.text, "The fan \"Fan 3\" and 1 more have stood still for 15 minutes or more in all, with the processor above 70 °C. Earlier they were turning.");
     // Two fans, and not the same is known of both: only what is true of both is said.

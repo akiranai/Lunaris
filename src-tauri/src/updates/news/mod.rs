@@ -393,7 +393,12 @@ impl News {
         };
         let last_update = self.last_full_update().filter(|t| *t <= now_s);
         let (cutoff, scope) = match last_update {
-            Some(t) => (t, format!("News since your last full system update, {} ago.", age_words(now_s - t))),
+            // The day is counted as the Updates box counts it, so that one update never has two ages on one page.
+            Some(t) => (t, format!("News since your last full system update, {}.", match crate::timeutil::days_ago(t, now_s, &crate::timeutil::local_offset_s) {
+                0 => "today".to_string(),
+                1 => "1 day ago".to_string(),
+                n => format!("{n} days ago"),
+            })),
             None => (now_s - DEFAULT_DAYS * 86_400, format!("News from the last {DEFAULT_DAYS} days. Lunaris could not tell when you last updated the system.")),
         };
         let items = select(all, cutoff, now_s);

@@ -5,8 +5,9 @@
 // deleted, pair partners, the extra tick); this page only shows and sends the
 // ticks. Everything that comes from the system is inserted with textContent.
 import { call } from '../api.js';
-import { bytes } from '../lib/format.js';
+import { bytes, longDate as dateText } from '../lib/format.js';
 import { confirm } from '../lib/dialog.js';
+import { focusLost, keepSpot, toHeading } from '../lib/focus.js';
 import { troubleBanner } from '../lib/trouble.js';
 import { groupByDay, summarise, numbersOf, dayLabel, clock, descriptionProblem } from '../lib/snapgroup.js';
 
@@ -27,11 +28,6 @@ function button(label, cls = 'btn') {
 
 const nowS = () => Math.floor(Date.now() / 1000);
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
-
-function dateText(t) {
-  const d = new Date(t * 1000);
-  return d.toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' });
-}
 
 function loadedText(t) {
   const d = new Date(t * 1000);
@@ -155,6 +151,7 @@ function draw(me) {
   // Once loaded, the intro shrinks to a single line.
   me.introText.textContent = 'These are the snapshots the system keeps. Nothing here changes until you confirm a password window.';
   me.intro.classList.add('sn-intro-done');
+  const shownFromButton = document.activeElement === me.show;
   me.show.hidden = true;
   const sum = summarise(l.snaps);
   me.strip.replaceChildren(...stripCells(sum));
@@ -180,8 +177,13 @@ function draw(me) {
     for (const r of d.rows) day.append(rowEl(me, r));
     parts.push(day);
   }
+  const held = me.tl.contains(document.activeElement);
+  const back = keepSpot(me.tl);
   me.tl.replaceChildren(...parts);
   updateBar(me);
+  back();
+  if (shownFromButton) me.refresh.focus();
+  else if (held && focusLost()) toHeading(me.tl.querySelector('input:not([hidden])') ?? me.root.querySelector('h1'));
 }
 
 function stripCells(sum) {

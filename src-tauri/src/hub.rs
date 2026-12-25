@@ -1,7 +1,7 @@
 //! The shared alert state: the rule engine, the latest crash list, the places
 //! that add "worth a look" items, and the delivery of notifications and sounds.
 
-use crate::alerts::{metrics, ActiveAlert, AlertEvent, Engine, Kind, Level};
+use crate::alerts::{is_heat, metrics, ActiveAlert, AlertEvent, Engine, Kept, Kind, Level, Metric, Past};
 use crate::config::{save_state, Config, State};
 use crate::crashes::{list_crashes_checked, new_crashes, Crash};
 use crate::lowbattery::LowBattery;
@@ -9,8 +9,10 @@ use crate::messages::{Said, Shown};
 use crate::notify::{deliver, Look, Notifier};
 use crate::paths::Paths;
 use crate::runner::Runner;
-use crate::sample::Sample;
+use crate::sample::{disks, Sample};
+use crate::told::{self, Clock, Moved};
 use crate::worker::Flight;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
@@ -178,15 +180,38 @@ pub(crate) fn random_hex() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// What the messages that are tried again go by (see `quiet::Backoff`); the others by `name_of`.
 const SUMMARY: &str = "summary";
+const UPDATE: &str = "after an update";
+const CRASHES: &str = "crashes";
+const BATTERY_LOW: &str = "battery";
+
+/// A message that comes at most once a day and is still on its way to the desktop is not sent a second time meanwhile (a
+/// desktop that hangs answers late or never). After this long it no longer counts as on its way.
+const ON_ITS_WAY_S: i64 = 3600;
+
+/// While heat that was told goes on, its memory is saved this often: after a restart that tells how long nobody looked.
+const HEAT_KEPT_MS: i64 = 5 * 60_000;
+
+fn name_of(kind: Kind, subject: &str) -> String {
+    format!("{kind:?}:{subject}")
+}
+
+fn at_level(name: &str, level: Level) -> String {
+    format!("{name}:{level:?}")
+}
+
+fn update_event(title: &str, body: String) -> AlertEvent {
+    AlertEvent { kind: Kind::AfterUpdate, level: Level::Notice, subject: title.to_string(), value: 0.0, title: title.to_string(), body }
+}
 
 /// What is said about a drive that waited to be told and is not there any more.
 const DRIVE_GONE: &str = "This was found earlier, and Lunaris does not see the drive now. Back up what you need from it if you can reach it.";
 
 pub struct AlertHub {
     shared: Arc<Shared>,
-    engine: Mutex<Engine>,
-    low_battery: Mutex<LowBattery>,
+    engine: Arc<Mutex<Engine>>,
+    low_battery: Arc<Mutex<LowBattery>>,
     providers: Mutex<Vec<SharedProvider>>,
     crashes: Mutex<Vec<Crash>>,
     /// The programs whose crashes were told lately: one that keeps crashing is not told every minute.
@@ -198,15 +223,22 @@ pub struct AlertHub {
     bundled: PathBuf,
     /// A game is fullscreen right now: quiet notices that can wait stay unsent.
     game_open: std::sync::atomic::AtomicBool,
-    /// A quiet notice that came while a game was fullscreen or alerts were muted: sent once when that ends.
-    held_notice: Mutex<Option<(String, String, Shown)>>,
-    /// The summary, and drive news that waits, are each told by one thread at a time.
+    /// The summary, drive news that waits, and the notice after an update are each told by one thread at a time.
     summing: Arc<std::sync::atomic::AtomicBool>,
     telling: Arc<std::sync::atomic::AtomicBool>,
+    noticing: Arc<std::sync::atomic::AtomicBool>,
     /// When a notification that failed is tried again.
-    tries: Mutex<crate::quiet::Backoff>,
-    /// The drives of the latest reading, each with how bad it is; `None` before the first.
-    latest_drives: Mutex<Option<DriveRanks>>,
+    tries: Arc<Mutex<crate::quiet::Backoff>>,
+    /// What comes at most once a day and was sent, but has not been answered by the desktop yet: since when.
+    on_its_way: Arc<Mutex<BTreeMap<String, i64>>>,
+    /// The drives and memory that had room at the latest reading (see `told`), and when that was.
+    with_room: Mutex<BTreeMap<String, i64>>,
+    /// Of a message about crashes that failed and is in the action log already: its programs and its title.
+    crash_logged: Mutex<Option<(String, String)>>,
+    /// What the parts and drives of the latest reading are remembered by (see `names`), each with how it looked.
+    things: Mutex<BTreeMap<String, (String, Option<String>)>>,
+    /// The drives of the latest reading, by their short ids; `None` before the first.
+    latest_drives: Mutex<Option<Vec<String>>>,
     /// The latest reading in which a file system's error counter had risen while a game was fullscreen or alerts
     /// were muted: looked at again when that ends.
     held_counts: Mutex<(Vec<crate::health::DriveHealth>, Option<Shown>)>,
@@ -221,19 +253,57 @@ pub struct AlertHub {
     alerts_logged: std::sync::atomic::AtomicU64,
     /// The local clock's offset from UTC at a moment (tests choose their own).
     local_off: fn(i64) -> i64,
+    /// Which start of the PC this is (a salted hash), where the system's own folders are, and how something is done apart
+    /// from the thread that reads the sensors (tests choose their own).
+    boot: String,
+    root: PathBuf,
+    apart: fn(Box<dyn FnOnce() + Send>),
 }
 
-type DriveRanks = Vec<(String, Option<u8>)>;
+/// What came of a message.
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Went {
+    Shown,
+    /// It waits for the summary after the quiet hours.
+    Held,
+    /// The desktop did not take it: it is tried again.
+    Failed,
+    /// Alerts were muted a moment ago.
+    Muted,
+}
+
+/// Says at once whether a notification appeared: the sound that follows takes its time.
+struct Tell<'a, F: FnOnce(bool)>(&'a dyn Notifier, Mutex<Option<F>>);
+
+impl<F: FnOnce(bool) + Send> Notifier for Tell<'_, F> {
+    fn notify(&self, title: &str, body: &str, critical: bool, silent: bool) -> bool {
+        let took = self.0.notify(title, body, critical, silent);
+        if let Some(done) = lock(&self.1).take() {
+            done(took);
+        }
+        took
+    }
+}
+
 
 type GameRefresh = Arc<dyn Fn() + Send + Sync>;
 
 impl AlertHub {
     pub fn new(shared: Arc<Shared>, notifier: Arc<dyn Notifier>, runner: Arc<dyn Runner>, bundled: PathBuf) -> AlertHub {
         let (since, battery) = {
-            let st = lock(&shared.state);
+            let mut st = lock(&shared.state);
+            crate::quiet::one_message_each(&mut st.drive_untold);
             (st.last_shown, LowBattery::after(st.laptop_battery_told))
         };
-        AlertHub { shared, engine: Mutex::new(Engine::new()), low_battery: Mutex::new(battery), providers: Mutex::new(Vec::new()), crashes: Mutex::new(Vec::new()), crashed_lately: Default::default(), look_since: Mutex::new(since), notifier, runner, bundled, game_open: Default::default(), held_notice: Mutex::new(None), summing: Default::default(), telling: Default::default(), tries: Default::default(), latest_drives: Default::default(), held_counts: Default::default(), file_checks: Mutex::new(None), crash_waited: Default::default(), battery_waited: Default::default(), game_refresh: Mutex::new(None), alerts_logged: Default::default(), local_off: crate::timeutil::local_offset_s }
+        let mut hub = AlertHub { shared, engine: Default::default(), low_battery: Arc::new(Mutex::new(battery)), providers: Mutex::new(Vec::new()), crashes: Mutex::new(Vec::new()), crashed_lately: Default::default(), look_since: Mutex::new(since), notifier, runner, bundled, game_open: Default::default(), summing: Default::default(), telling: Default::default(), noticing: Default::default(), tries: Default::default(), on_its_way: Default::default(), with_room: Default::default(), crash_logged: Default::default(), things: Default::default(), latest_drives: Default::default(), held_counts: Default::default(), file_checks: Mutex::new(None), crash_waited: Default::default(), battery_waited: Default::default(), game_refresh: Mutex::new(None), alerts_logged: Default::default(), local_off: crate::timeutil::local_offset_now_s, boot: String::new(), root: "/".into(), apart: |f| {
+            std::thread::spawn(f);
+        } };
+        let salt = hub.install_salt();
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+        hub.boot = if boot.trim().is_empty() { String::new() } else { crate::health::udisks::short_id(&format!("boot:{}", boot.trim()), "", &salt) };
+        let lately = lock(&hub.shared.state).crashes_lately.clone();
+        *lock(&hub.crashed_lately) = crate::crashes::Lately::after(lately, salt);
+        hub
     }
 
     /// The game tracker says whether a game is fullscreen. When it ends, a quiet notice that was held back
@@ -254,11 +324,8 @@ impl AlertHub {
         if self.game_open.load(std::sync::atomic::Ordering::Relaxed) || self.muted_until(now_s).is_some() {
             return;
         }
-        let held = lock(&self.held_notice).take();
-        if let Some((title, body, why)) = held {
-            self.notice(&title, &body, now_s, why);
-        }
         self.tell_drive_news(now_s);
+        self.tell_notices(now_s);
         let counted = lock(&self.held_counts).0.clone();
         if !counted.is_empty() {
             self.check_counts(&counted, now_s, false);
@@ -281,37 +348,60 @@ impl AlertHub {
         }
         let playing = self.game_open.load(std::sync::atomic::Ordering::Relaxed);
         let Some(_one) = Flight::take(&self.telling) else { return };
-        let waiting = lock(&self.shared.state).drive_untold.clone();
+        let salt = self.install_salt();
+        let mut waiting = lock(&self.shared.state).drive_untold.clone();
+        waiting.sort_by_key(|n| !n.alarm);
         for news in waiting {
-            if playing && (news.after_game || news.logged) || !lock(&self.tries).due(&news.title, now_s) {
-                continue;
-            }
             let mut ev = news.event();
+            let what = at_level(news.about(), ev.level);
             if !news.id.is_empty() {
-                let now = lock(&self.latest_drives).as_ref().map(|all| all.iter().find(|d| d.0 == news.id).map(|d| d.1));
-                match now {
+                let there = lock(&self.latest_drives).as_ref().map(|all| all.contains(&news.id));
+                match there {
                     // Nothing read yet: it waits for that.
                     None => continue,
                     // Better by now: no news any more.
-                    Some(Some(rank)) if rank.is_some_and(|r| r < news.rank) => {
+                    Some(true) if self.is_over(&news) => {
                         self.drop_drive_news(&news);
                         continue;
                     }
-                    Some(Some(_)) => {}
-                    Some(None) => ev.body = DRIVE_GONE.into(),
+                    Some(true) => {}
+                    // It is still told: nobody can look at the drive now, and it may be gone because of this.
+                    Some(false) => ev.body = DRIVE_GONE.into(),
                 }
             }
+            // A trouble that comes and goes is told at most once a day; until then it waits.
+            let troubles = if news.id.is_empty() { Vec::new() } else { news.troubles(&salt) };
+            if !troubles.is_empty() {
+                let st = lock(&self.shared.state);
+                if news.news_of(st.drive_troubles.get(&news.id), &salt).iter().all(|k| st.told_lately.lately(k, ev.level, now_s)) {
+                    continue;
+                }
+            }
+            if playing && (news.after_game || news.logged) || !lock(&self.tries).due(&what, now_s, news.logged) {
+                continue;
+            }
+            // A verdict that still stands is not of then.
+            let when = if ev.body == DRIVE_GONE { "It was found" } else { "This was" };
+            if news.rise.is_some() || ev.body == DRIVE_GONE {
+                ev.body.push_str(&crate::quiet::late(when, news.at, now_s, &self.local_off));
+            }
             // Drive news always comes through the quiet hours.
-            let quiet = if news.logged { self.quiet(now_s) } else { self.post(&ev, now_s, news.why).unwrap_or(true) };
+            let quiet = if news.logged { self.quiet(now_s) } else { self.post(&ev, now_s, news.why, None, false).unwrap_or(true) };
             let mut cfg = self.shared.config.read().unwrap_or_else(|e| e.into_inner()).clone();
             let sound_due = !quiet && cfg.sounds_enabled && !news.heard;
             cfg.sounds_enabled = sound_due;
             let st = lock(&self.shared.state).clone();
             if deliver(&ev, &cfg, &st, now_s, quiet, &*self.notifier, &*self.runner, &self.shared.paths, &self.bundled) {
-                self.drop_drive_news(&news);
+                lock(&self.tries).done(&what, now_s, news.logged);
+                {
+                    let mut st = lock(&self.shared.state);
+                    troubles.iter().for_each(|k| st.told_lately.note(k, ev.level, now_s));
+                    news.gone_out(&mut st.drive_untold);
+                }
+                self.shared.persist_state();
                 continue;
             }
-            lock(&self.tries).failed(&news.title, now_s);
+            lock(&self.tries).failed(&what, now_s, false);
             let changed = {
                 let mut st = lock(&self.shared.state);
                 st.drive_untold.iter_mut().find(|n| **n == news).is_some_and(|n| {
@@ -325,13 +415,20 @@ impl AlertHub {
         }
     }
 
+    /// The drive's verdict is better by now, or none of the troubles it is news of is there any more.
+    fn is_over(&self, news: &crate::quiet::DriveNews) -> bool {
+        let st = lock(&self.shared.state);
+        let rank = st.drive_verdicts.get(&news.id).and_then(|v| crate::health::Verdict::from_saved(v).rank());
+        let gone = |has: &Vec<String>| crate::health::verdict::fresh(&news.fresh(), has).len() == has.len();
+        rank.is_some_and(|r| r < news.rank) || st.drive_troubles.get(&news.id).is_some_and(gone)
+    }
+
     fn drop_drive_news(&self, news: &crate::quiet::DriveNews) {
-        lock(&self.tries).done(&news.title);
         lock(&self.shared.state).drive_untold.retain(|n| n != news);
         self.shared.persist_state();
     }
 
-    /// The one summary of what waited for the quiet hours, once they are over and no game or mute is in the way. What
+    /// The summary of what waited for the quiet hours, once they are over and no game or mute is in the way. What
     /// waited is kept in the state file until the summary has appeared, so a PC that was off at the end of them, or a
     /// notification service that was not up yet, loses nothing.
     fn sum_up(&self, now_s: i64) {
@@ -343,19 +440,31 @@ impl AlertHub {
         if self.game_open.load(std::sync::atomic::Ordering::Relaxed) || self.muted_until(now_s).is_some() {
             return;
         }
-        if !lock(&self.tries).due(SUMMARY, now_s) {
+        let more = lock(&self.shared.state).quiet_held.more;
+        if !lock(&self.tries).due(SUMMARY, now_s, more) {
             return;
         }
         let Some(_one) = Flight::take(&self.summing) else { return };
-        let held = lock(&self.shared.state).quiet_held.clone();
-        let Some((title, body)) = held.summary() else { return };
+        // From here on what comes is kept for the next summary, so that its title is named there.
+        let held = lock(&self.shared.state).quiet_held.sum();
+        let Some((title, body)) = held.summary() else {
+            lock(&self.shared.state).quiet_held.not_told();
+            return;
+        };
         if !self.notifier.notify(&title, &body, false, false) {
-            lock(&self.tries).failed(SUMMARY, now_s);
+            lock(&self.shared.state).quiet_held.not_told();
+            lock(&self.tries).failed(SUMMARY, now_s, false);
             return;
         }
-        lock(&self.tries).done(SUMMARY);
+        // What it does not name is in the next one, a minute from now.
+        lock(&self.tries).done(SUMMARY, now_s, !held.rest.is_empty());
         crate::messages::record(&self.shared.paths, &Said { time: now_s, kind: "QuietSummary", level: Level::Notice, title: &title, body: &body, shown: Shown::Yes }, false);
-        lock(&self.shared.state).quiet_held.told(&held);
+        {
+            let mut st = lock(&self.shared.state);
+            for (key, level) in st.quiet_held.told() {
+                st.told_lately.note(&key, level, now_s);
+            }
+        }
         self.shared.persist_state();
     }
 
@@ -370,6 +479,7 @@ impl AlertHub {
         if !self.battery_enabled() || !lock(&self.low_battery).due(Level::Notice) {
             // Nothing waits any more.
             self.battery_waited.store(false, std::sync::atomic::Ordering::Relaxed);
+            lock(&self.tries).over(|what| what == BATTERY_LOW);
             return;
         }
         self.fresh_game();
@@ -377,12 +487,24 @@ impl AlertHub {
             self.battery_waited.store(true, std::sync::atomic::Ordering::Relaxed);
             return;
         }
-        let ev = lock(&self.low_battery).take(Level::Notice);
-        self.keep_battery_told();
-        if let Some(ev) = ev {
-            let waited = self.battery_waited.swap(false, std::sync::atomic::Ordering::Relaxed);
-            self.send(&ev, now_s, if waited { Shown::Game } else { Shown::Yes });
+        let again = lock(&self.tries).just_failed(BATTERY_LOW, now_s).is_some();
+        if self.muted_until(now_s).is_some() || !lock(&self.tries).due(BATTERY_LOW, now_s, false) {
+            return;
         }
+        let (before, ev) = {
+            let mut b = lock(&self.low_battery);
+            (b.told(), b.take(Level::Notice))
+        };
+        if let Some(ev) = ev {
+            let waited = self.battery_waited.load(std::sync::atomic::Ordering::Relaxed);
+            if matches!(self.send(&ev, now_s, if waited { Shown::Game } else { Shown::Yes }, BATTERY_LOW, again), Went::Shown | Went::Held) {
+                self.battery_waited.store(false, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                // Nobody saw it. The next look says the level of that moment.
+                lock(&self.low_battery).not_told(Level::Notice, before);
+            }
+        }
+        self.keep_battery_told();
     }
 
     /// Writes down when the battery warnings were given, when that changed: a restart must not repeat them.
@@ -417,30 +539,68 @@ impl AlertHub {
     }
 
     /// The quiet "worth a look" after an update. Same path as every alert (so Mute and the quiet hours apply), no
-    /// sound. While a game is fullscreen or alerts are muted it is held (the first one) and sent when that ends;
-    /// returns false then (true does not mean shown: in the quiet hours it waits for the summary).
+    /// sound. While a game is fullscreen or alerts are muted it is held and sent when that ends, and when
+    /// the desktop did not take it, it is tried again, also after a restart; returns false then (true does not mean shown:
+    /// in the quiet hours it waits for the summary).
     pub fn after_update_notice(&self, title: &str, body: &str, now_s: i64) -> bool {
-        self.notice(title, body, now_s, Shown::Yes)
+        self.fresh_game();
+        let why = self.in_the_way(now_s);
+        let new = crate::quiet::Notice { title: title.into(), body: body.into(), why: why.unwrap_or_default(), at: now_s, logged: false };
+        {
+            let waiting = &mut lock(&self.shared.state).notices_untold;
+            // One about another update waits beside this one, unless it says the same.
+            waiting.retain(|n| (&n.title, &n.body) != (&new.title, &new.body));
+            waiting.push(new.clone());
+            let extra = waiting.len().saturating_sub(5);
+            waiting.drain(..extra);
+        }
+        self.shared.persist_state();
+        why.is_none() && self.tell_notices(now_s).as_ref() == Some(&new)
     }
 
-    /// `was`: why it had to wait, if it did.
-    fn notice(&self, title: &str, body: &str, now_s: i64, was: Shown) -> bool {
-        self.fresh_game();
-        let muted = self.muted_until(now_s).is_some();
-        let ev = AlertEvent { kind: Kind::AfterUpdate, level: Level::Notice, subject: title.to_string(), value: 0.0, title: title.to_string(), body: body.to_string() };
-        if self.game_open.load(std::sync::atomic::Ordering::Relaxed) || muted {
-            let why = if muted { Shown::Muted } else { Shown::Game };
-            let mut held = lock(&self.held_notice);
-            if held.is_none() {
-                *held = Some((title.to_string(), body.to_string(), if was == Shown::Yes { why } else { was }));
-            } else {
-                // A second one is never shown: it is only in the list.
-                self.write_down(&ev, now_s, why, false);
-            }
-            return false;
+    /// Why a message that can wait has to wait now.
+    fn in_the_way(&self, now_s: i64) -> Option<Shown> {
+        if self.muted_until(now_s).is_some() {
+            return Some(Shown::Muted);
         }
-        self.send(&ev, now_s, was);
-        true
+        self.game_open.load(std::sync::atomic::Ordering::Relaxed).then_some(Shown::Game)
+    }
+
+    /// The notices after updates that have not appeared yet, once nothing is in the way: the oldest first, one at each
+    /// look. Gives the one that need not wait longer.
+    fn tell_notices(&self, now_s: i64) -> Option<crate::quiet::Notice> {
+        let mut went = None;
+        if lock(&self.shared.state).notices_untold.is_empty() {
+            return went;
+        }
+        // Right after a start the game is not known yet.
+        self.fresh_game();
+        let _one = Flight::take(&self.noticing)?;
+        let waiting = lock(&self.shared.state).notices_untold.clone();
+        for n in waiting {
+            let what = format!("{UPDATE}:{}", n.at);
+            // The card under Problems that it speaks of is gone by then.
+            if now_s.saturating_sub(n.at) <= crate::updates::after::CARD_LIFE_S {
+                if went.is_some() || self.in_the_way(now_s).is_some() || !lock(&self.tries).due(&what, now_s, n.logged) {
+                    continue;
+                }
+                let late = crate::quiet::late("This was", n.at, now_s, &self.local_off);
+                match self.send(&update_event(&n.title, format!("{}{late}", n.body)), now_s, n.why, &what, n.logged) {
+                    Went::Shown | Went::Held => went = Some(n.clone()),
+                    Went::Muted => continue,
+                    Went::Failed => {
+                        if !n.logged {
+                            lock(&self.shared.state).notices_untold.iter_mut().filter(|x| **x == n).for_each(|x| x.logged = true);
+                            self.shared.persist_state();
+                        }
+                        continue;
+                    }
+                }
+            }
+            lock(&self.shared.state).notices_untold.retain(|x| *x != n);
+            self.shared.persist_state();
+        }
+        went
     }
 
     pub fn shared(&self) -> &Arc<Shared> {
@@ -510,27 +670,19 @@ impl AlertHub {
         }
     }
 
-    /// An alert that is raised: written down, and either to be delivered (`Some`: whether it is quiet hours) or, in
-    /// the quiet hours, kept for the summary (`None`).
-    fn post(&self, ev: &AlertEvent, now_s: i64, was: Shown) -> Option<bool> {
+    /// An alert that is raised: written down (unless it is `logged` from a try before), and either to be delivered (`Some`:
+    /// whether it is quiet hours) or, in the quiet hours, kept for the summary (`None`), with what it is remembered by.
+    fn post(&self, ev: &AlertEvent, now_s: i64, was: Shown, key: Option<String>, logged: bool) -> Option<bool> {
         let quiet = self.quiet(now_s);
-        if quiet && !crate::quiet::comes_through(ev) {
-            self.write_down(ev, now_s, Shown::Quiet, true);
-            lock(&self.shared.state).quiet_held.hold(&ev.title);
-            self.shared.persist_state();
-            return None;
+        let held = quiet && !crate::quiet::comes_through(ev);
+        if !logged {
+            self.write_down(ev, now_s, if held { Shown::Quiet } else { was }, true);
         }
-        self.write_down(ev, now_s, was, true);
-        Some(quiet)
-    }
-
-    /// Puts drive news among what has yet to appear; the caller saves the state. A newer verdict of a drive takes the
-    /// place of the one that waited.
-    fn keep_drive_news(st: &mut State, news: crate::quiet::DriveNews) {
-        st.drive_untold.retain(|n| news.id.is_empty() || n.id != news.id);
-        st.drive_untold.push(news);
-        let extra = st.drive_untold.len().saturating_sub(20);
-        st.drive_untold.drain(..extra);
+        if held {
+            lock(&self.shared.state).quiet_held.hold(&ev.title, key.map(|k| (k, ev.level)));
+            self.shared.persist_state();
+        }
+        (!held).then_some(quiet)
     }
 
     /// How many alert lines this run has written to the action log.
@@ -538,64 +690,270 @@ impl AlertHub {
         self.alerts_logged.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Shows an alert and counts it; while muted neither. In the quiet hours it may only be kept (see `post`). News of
-    /// a failing drive is kept until it has appeared (see `tell_drive_news`), also through a mute.
-    fn send(&self, ev: &AlertEvent, now_s: i64, was: Shown) {
-        if ev.kind == Kind::Health {
-            Self::keep_drive_news(&mut lock(&self.shared.state), crate::quiet::DriveNews::of(ev, was));
-            self.shared.persist_state();
-            self.tell_drive_news(now_s);
-            return;
-        }
+    /// Shows a message without a sound and counts it; while muted neither. In the quiet hours it is only kept (see
+    /// `post`). `what` is its name for the next try, `again`: it was tried before and is written down.
+    fn send(&self, ev: &AlertEvent, now_s: i64, was: Shown, what: &str, again: bool) -> Went {
         self.fresh_game();
         let st = lock(&self.shared.state).clone();
         if st.muted_until(now_s).is_some() {
-            return;
+            return Went::Muted;
         }
-        let Some(quiet) = self.post(ev, now_s, was) else { return };
+        let Some(quiet) = self.post(ev, now_s, was, None, again) else {
+            lock(&self.tries).afresh(what);
+            return Went::Held;
+        };
         let cfg = self.shared.config.read().unwrap_or_else(|e| e.into_inner()).clone();
-        deliver(ev, &cfg, &st, now_s, quiet, &*self.notifier, &*self.runner, &self.shared.paths, &self.bundled);
+        let took = deliver(ev, &cfg, &st, now_s, quiet, &*self.notifier, &*self.runner, &self.shared.paths, &self.bundled);
+        if took {
+            lock(&self.tries).done(what, now_s, again);
+            return Went::Shown;
+        }
+        lock(&self.tries).failed(what, now_s, false);
+        Went::Failed
+    }
+
+    /// Notes how the clock stands, and when it was set back since the last look (also while Lunaris was closed) lets what
+    /// was told stay as long ago as it was. Where that cannot be known it is forgotten: told twice is better than not.
+    fn follow_clock(&self, now_s: i64, up_s: i64) {
+        let now = Clock { boot: self.boot.clone(), wall_s: now_s, up_s };
+        let moved = {
+            let mut st = lock(&self.shared.state);
+            let before = std::mem::replace(&mut st.told_clock, now.clone());
+            let started = !before.boot.is_empty() && !now.boot.is_empty() && before.boot != now.boot;
+            if started {
+                st.told_lately.memory_was_emptied();
+                st.heat_told.values_mut().for_each(Kept::pc_started);
+            }
+            let moved = before.moved(&now);
+            match moved {
+                Moved::No if !started => return,
+                Moved::No => {}
+                Moved::Back(by) => {
+                    st.told_lately.shift(by);
+                    st.heat_told.values_mut().for_each(|k| k.shift(by.saturating_mul(1000)));
+                }
+                Moved::Unknown => {
+                    st.told_lately = Default::default();
+                    st.heat_told.clear();
+                }
+            }
+            moved
+        };
+        if let Moved::Back(by) = moved {
+            lock(&self.engine).shift(by.saturating_mul(1000));
+        }
+        self.shared.persist_state();
+    }
+
+    /// What each part and drive of this reading is remembered by, by its `name_of`: a file system by its own id and a
+    /// drive by its maker's number for it, so that one that comes back after a loose cable is the same one, whatever it is
+    /// called now, and another stick in the same folder is not. None where nothing says which drive it is.
+    fn names(&self, readings: &[Metric], sample: &Sample) -> BTreeMap<String, String> {
+        let salt = self.install_salt();
+        let mut before = std::mem::take(&mut *lock(&self.things));
+        let mut found = BTreeMap::new();
+        for x in readings {
+            let name = name_of(x.kind, &x.subject);
+            let drive = || match x.kind {
+                Kind::DiskFull => sample.drives.iter().find(|d| d.mount.to_string_lossy() == x.subject),
+                Kind::DriveHot => sample.drives.iter().find(|d| crate::alerts::drive_subject(d) == x.subject),
+                _ => None,
+            };
+            let model = |d: &disks::Drive| d.model.clone().unwrap_or_default();
+            let look = drive().map_or_else(String::new, |d| format!("{}:{}:{}", d.device, d.total_bytes, model(d)));
+            // Of a file system on one disk also which disk: sticks of one batch can have the same file system id.
+            let serial = |d: &disks::Drive| match (&d.disk, d.disks.len()) {
+                (Some(disk), 0 | 1) => disks::disk_serial(&self.root, disk),
+                _ => String::new(),
+            };
+            let one = before.remove(&name).filter(|b| b.0 == look).unwrap_or_else(|| {
+                let thing = match (x.kind, drive()) {
+                    (Kind::DiskFull, Some(d)) => Some(match disks::fs_id(&self.root, &d.device) {
+                        Some(id) => format!("{id}:{}:{}", model(d), serial(d)),
+                        None => format!("{}:{}:{}:{}:{}", x.subject, d.fs, d.total_bytes, model(d), serial(d)),
+                    }),
+                    (Kind::DriveHot, Some(d)) => disks::disk_id(&self.root, d.disk.as_ref().unwrap_or(&d.device)),
+                    (Kind::DiskFull | Kind::DriveHot, None) => None,
+                    _ => Some(x.subject.clone()),
+                };
+                (look, thing.map(|t| told::key(x.kind, &t, &salt)))
+            });
+            found.insert(name, one);
+        }
+        let names = found.iter().filter_map(|(k, v)| Some((k.clone(), v.1.clone()?))).collect();
+        *lock(&self.things) = found;
+        names
+    }
+
+    /// Counts how long the drives and the memory have had room again since they were told as "not good".
+    fn count_room(&self, readings: &[Metric], names: &BTreeMap<String, String>, cfg: &crate::config::AlertConfig, now_ms: i64) {
+        // Two folders of one file system are one thing.
+        let mut full: BTreeMap<&String, (Kind, f64)> = BTreeMap::new();
+        for x in readings.iter().filter(|x| !is_heat(x.kind)) {
+            if let Some(key) = names.get(&name_of(x.kind, &x.subject)) {
+                let most = full.entry(key).or_insert((x.kind, x.value));
+                most.1 = most.1.max(x.value);
+            }
+        }
+        let now: Vec<(&String, Option<bool>)> = full.into_iter().map(|(key, (kind, v))| (key, crate::alerts::has_room(kind, v, cfg))).collect();
+        let with_room = now.iter().filter(|n| n.1 == Some(true)).map(|n| (n.0.clone(), now_ms)).collect();
+        let before = std::mem::replace(&mut *lock(&self.with_room), with_room);
+        let changed = {
+            let mut st = lock(&self.shared.state);
+            now.into_iter().fold(false, |changed, (key, room)| {
+                // What lies between two readings counts only when both have it.
+                let passed = before.get(key).map(|t| now_ms - t).filter(|p| (0..=crate::alerts::SAMPLING_GAP_MS).contains(p)).unwrap_or(0);
+                st.told_lately.reading(key, room, passed, now_ms / 1000) || changed
+            })
+        };
+        if changed {
+            self.shared.persist_state();
+        }
+    }
+
+    /// Saves what the engine has to know of the heat it told after a restart: when that changed, and now and then while the
+    /// heat goes on.
+    fn keep_heat(&self, now_ms: i64, names: &BTreeMap<String, String>) {
+        let heat = lock(&self.engine).kept(now_ms);
+        let heat: Vec<(&String, Kept)> = heat.iter().filter_map(|(kind, subject, k)| Some((names.get(&name_of(*kind, subject))?, *k))).collect();
+        {
+            let mut st = lock(&self.shared.state);
+            let news = |(key, k): &(&String, Kept)| st.heat_told.get(*key).is_none_or(|old| !old.says_the_same(k) || k.goes_on() && now_ms.saturating_sub(old.seen) >= HEAT_KEPT_MS);
+            if !heat.iter().any(news) {
+                return;
+            }
+            st.heat_told.extend(heat.into_iter().map(|(key, k)| (key.clone(), k)));
+            st.heat_told.retain(|_, k| k.matters(now_ms));
+        }
+        self.shared.persist_state();
     }
 
     /// Called after every sample.
     pub fn on_sample(&self, sample: &Sample) {
         let cfg = self.shared.config.read().unwrap_or_else(|e| e.into_inner()).alerts.clone();
         let now_s = sample.t_ms / 1000;
+        self.follow_clock(now_s, sample.uptime_secs as i64);
         // Asked once: an alert is either kept for after the mute, or shown and counted.
         let muted = self.muted_until(now_s).is_some();
         let mut readings = metrics(sample);
         self.shared.heat.fill(&mut readings, sample);
-        let mut events = lock(&self.engine).step_with(sample.t_ms, &readings, &cfg, muted);
-        {
+        let names = self.names(&readings, sample);
+        self.count_room(&readings, &names, &cfg, sample.t_ms);
+        let playing = self.game_open.load(std::sync::atomic::Ordering::Relaxed);
+        let (told, waiting, heat) = {
+            let st = lock(&self.shared.state);
+            (st.told_lately.clone(), st.quiet_held.clone(), st.heat_told.clone())
+        };
+        let tries = lock(&self.tries).clone();
+        let sent = lock(&self.on_its_way).clone();
+        // "Not good" that is on its way says "worth a look" as well.
+        let on_its_way = |key: &str, level: Level| [level, Level::Alarm].iter().any(|l| sent.get(&at_level(key, *l)).is_some_and(|t| (0..ON_ITS_WAY_S).contains(&(now_s - t))));
+        // Of those that failed before only one goes out at a time, and a mild one not over a game.
+        let turn = std::cell::Cell::new(true);
+        let failed = |what: &str, level: Level| tries.failed_before(what, now_s) && (level == Level::Notice && playing || !tries.due(what, now_s, false) || !turn.replace(false));
+        // What waits for a summary is told there. But it does not wait for a game to end, or for a notification service,
+        // when it happens again after the quiet hours.
+        let summary_soon = waiting.next.is_some() || self.quiet(now_s) || !playing && tries.due(SUMMARY, now_s, waiting.more);
+        let held = |x: &Metric, level: Level| {
+            let name = name_of(x.kind, &x.subject);
+            let day = names.get(&name).filter(|_| !is_heat(x.kind));
+            day.is_some_and(|k| told.lately(k, level, now_s) || summary_soon && waiting.has(k, level) || on_its_way(k, level)) || failed(&at_level(&name, level), level)
+        };
+        let kept = |x: &Metric| heat.get(names.get(&name_of(x.kind, &x.subject))?).copied();
+        let events = lock(&self.engine).step_after(sample.t_ms, &readings, &cfg, muted, &Past { held: &held, kept: &kept });
+        let empty = {
             let mut b = lock(&self.low_battery);
             b.step(sample.t_ms, &sample.batteries);
             // Nearly empty is told at once, over a game too; the earlier warning waits its turn (`low_battery_notice`).
-            if cfg.battery_enabled && !muted {
-                events.extend(b.take(Level::Alarm));
-            }
-        }
+            let before = b.told();
+            let due = cfg.battery_enabled && !muted && b.due(Level::Alarm) && !failed(&at_level(&name_of(Kind::LaptopBattery, ""), Level::Alarm), Level::Alarm);
+            due.then(|| b.take(Level::Alarm)).flatten().map(|ev| (ev, before))
+        };
         self.keep_battery_told();
+        self.end_tries();
         for ev in events {
-            // Playing a sound takes a moment; keep the sampling thread free.
-            if let Some(quiet) = self.post(&ev, now_s, Shown::Yes) {
-                self.deliver_detached(ev, quiet, now_s);
-            }
+            let name = name_of(ev.kind, &ev.subject);
+            let day = names.get(&name).filter(|_| !is_heat(ev.kind)).cloned();
+            self.raise(ev, name, day, now_s, None);
         }
+        if let Some((ev, before)) = empty {
+            self.raise(ev, name_of(Kind::LaptopBattery, ""), None, now_s, Some(before));
+        }
+        self.keep_heat(sample.t_ms, &names);
     }
 
-    /// Shows an alert on a thread of its own, whatever the mute says: whoever calls this has looked at it.
-    fn deliver_detached(&self, ev: AlertEvent, quiet: bool, now_s: i64) {
-        let cfg = self.shared.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+    /// What is not so any more, or not there, need not wait for its next try when it comes back.
+    fn end_tries(&self) {
+        let mut now = lock(&self.engine).active();
+        now.extend(lock(&self.low_battery).active().map(|a| ActiveAlert { subject: String::new(), ..a }));
+        let still: Vec<String> = now.iter().flat_map(|a| [Level::Notice, Level::Alarm].into_iter().filter(|l| *l <= a.level).map(|l| at_level(&name_of(a.kind, &a.subject), l))).collect();
+        const WATCHED: [Kind; 6] = [Kind::DiskFull, Kind::CpuHot, Kind::GpuHot, Kind::DriveHot, Kind::MemoryFull, Kind::LaptopBattery];
+        lock(&self.tries).over(|what| !still.iter().any(|s| s == what) && WATCHED.iter().any(|k| what.starts_with(&name_of(*k, ""))));
+    }
+
+    /// An alert that is still so when it is told. It counts as told only when it has appeared; until then the next readings
+    /// raise it again, after a while and with the numbers of that moment, as long as it is so. `day`: what it is
+    /// remembered by, when it comes at most once a day; `battery`: when the battery's warnings were told before this one.
+    fn raise(&self, ev: AlertEvent, name: String, day: Option<String>, now_s: i64, battery: Option<[i64; 2]>) {
+        let what = at_level(&name, ev.level);
+        let failed = lock(&self.tries).just_failed(&what, now_s);
+        let Some(quiet) = self.post(&ev, now_s, Shown::Yes, day.clone(), failed.is_some()) else {
+            lock(&self.engine).settled(ev.kind, &ev.subject, ev.level, true);
+            lock(&self.tries).afresh(&what);
+            return;
+        };
+        let heard = failed == Some(true);
+        let (kind, subject, level) = (ev.kind, ev.subject.clone(), ev.level);
+        let (engine, low, tries, shared, sent) = (self.engine.clone(), self.low_battery.clone(), self.tries.clone(), self.shared.clone(), self.on_its_way.clone());
+        if let Some(k) = &day {
+            lock(&sent).insert(at_level(k, level), now_s);
+        }
+        // Playing a sound takes a moment; keep the sampling thread free.
+        self.deliver_detached(ev, quiet, now_s, heard, move |took| {
+            let sent_no_more = || {
+                if let Some(k) = &day {
+                    lock(&sent).remove(&at_level(k, level));
+                }
+            };
+            if took {
+                lock(&tries).done(&what, now_s, false);
+                lock(&engine).settled(kind, &subject, level, true);
+                if let Some(k) = &day {
+                    {
+                        let mut st = lock(&shared.state);
+                        st.told_lately.note(k, level, now_s);
+                        st.quiet_held.leave_out(k, level);
+                    }
+                    shared.persist_state();
+                }
+                sent_no_more();
+                return;
+            }
+            // First when it is due again, then that it is.
+            lock(&tries).failed(&what, now_s, heard || !quiet);
+            lock(&engine).settled(kind, &subject, level, false);
+            if let Some(before) = battery {
+                lock(&low).not_told(level, before);
+            }
+            sent_no_more();
+        });
+    }
+
+    /// Shows an alert on a thread of its own, whatever the mute says: whoever calls this has looked at it. `heard`: its
+    /// sound was played at a try before; `done` learns whether it has appeared.
+    fn deliver_detached(&self, ev: AlertEvent, quiet: bool, now_s: i64, heard: bool, done: impl FnOnce(bool) + Send + 'static) {
+        let mut cfg = self.shared.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+        cfg.sounds_enabled &= !heard;
         let mut st = lock(&self.shared.state).clone();
         st.mute_until = 0;
         let (n, r, p, b) = (self.notifier.clone(), self.runner.clone(), self.shared.paths.clone(), self.bundled.clone());
         let refresh = lock(&self.game_refresh).clone();
-        std::thread::spawn(move || {
+        (self.apart)(Box::new(move || {
             if let Some(f) = refresh {
                 f();
             }
-            deliver(&ev, &cfg, &st, now_s, quiet, &*n, &*r, &p, &b);
-        });
+            deliver(&ev, &cfg, &st, now_s, quiet, &Tell(&*n, Mutex::new(Some(done))), &*r, &p, &b);
+        }));
     }
 
     /// The first look after an update from a version that may have forgotten crashes it had told. Once: what is remembered
@@ -628,8 +986,18 @@ impl AlertHub {
         if !fresh.is_empty() {
             self.fresh_game();
         }
+        // One that was not there at the last look is new: it does not wait for the next try of the others.
+        let new = {
+            let known = lock(&self.crashes);
+            fresh.iter().any(|c| !known.iter().any(|k| k.id == c.id))
+        };
+        if new {
+            lock(&self.tries).over(|what| what == CRASHES);
+        }
         let playing = self.game_open.load(std::sync::atomic::Ordering::Relaxed);
-        let due = if !enabled || muted || playing { Vec::new() } else { lock(&self.crashed_lately).due(&fresh, now_s) };
+        let not_yet = !lock(&self.tries).due(CRASHES, now_s, false);
+        let lately = lock(&self.crashed_lately).clone();
+        let mut due = if !enabled || muted || playing || not_yet { Vec::new() } else { lock(&self.crashed_lately).due(&fresh, now_s) };
         if enabled && !fresh.is_empty() {
             if muted {
                 // Not announced, as before, but it is in the list of messages.
@@ -639,22 +1007,54 @@ impl AlertHub {
                 self.crash_waited.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
+        *lock(&self.crashes) = all;
+        // What nobody saw was not told: these crashes stay new, and the next try tells them with those that come till then.
+        if !due.is_empty() && !self.tell_crashes(&due, &fresh, now_s) {
+            due.clear();
+            *lock(&self.crashed_lately) = lately;
+        }
         // Switched off or muted, they are remembered without a word.
         let (done, waiting): (Vec<Crash>, Vec<Crash>) = fresh.into_iter().partition(|c| !enabled || muted || due.iter().any(|t| t.program == c.program()));
-        if crate::crashes::remember(&mut lock(&self.shared.state), &done, &waiting, now_s) {
+        let told = lock(&self.crashed_lately).saved();
+        let changed = {
+            let mut st = lock(&self.shared.state);
+            if !due.is_empty() {
+                st.crashes_lately = told;
+            }
+            crate::crashes::remember(&mut st, &done, &waiting, now_s)
+        };
+        if changed {
             self.shared.persist_state();
         }
-        *lock(&self.crashes) = all;
-        if due.is_empty() {
-            if waiting.is_empty() {
-                self.crash_waited.store(false, std::sync::atomic::Ordering::Relaxed);
-            }
-            return;
+        if due.is_empty() && waiting.is_empty() {
+            self.crash_waited.store(false, std::sync::atomic::Ordering::Relaxed);
         }
-        let (title, body) = crate::crashes::message(&due);
+    }
+
+    /// The one message about these crashes. Whether it has appeared (or waits for the summary).
+    fn tell_crashes(&self, due: &[crate::crashes::Told], fresh: &[Crash], now_s: i64) -> bool {
+        let (title, mut body) = crate::crashes::message(due);
+        let newest = fresh.iter().filter(|c| due.iter().any(|t| t.program == c.program())).map(|c| c.time_s).max().unwrap_or(0);
+        let one = due.iter().map(|t| t.times).sum::<usize>() == 1;
+        body.push_str(&crate::quiet::late(if one { "This was" } else { "The last one was" }, newest, now_s, &self.local_off));
         let subject = due.iter().map(|t| t.program.as_str()).collect::<Vec<_>>().join(", ");
-        let waited = self.crash_waited.swap(false, std::sync::atomic::Ordering::Relaxed);
-        self.send(&AlertEvent { kind: Kind::Crash, level: Level::Notice, subject, value: 0.0, title, body }, now_s, if waited { Shown::Game } else { Shown::Yes });
+        let waited = self.crash_waited.load(std::sync::atomic::Ordering::Relaxed);
+        let logged = lock(&self.crash_logged).clone().filter(|l| l.0 == subject).map(|l| l.1);
+        let ev = AlertEvent { kind: Kind::Crash, level: Level::Notice, subject, value: 0.0, title, body };
+        let went = self.send(&ev, now_s, if waited { Shown::Game } else { Shown::Yes }, CRASHES, logged.is_some());
+        if went == Went::Failed && logged.is_none() {
+            *lock(&self.crash_logged) = Some((ev.subject.clone(), ev.title.clone()));
+        }
+        let told = matches!(went, Went::Shown | Went::Held);
+        if told {
+            // More of them came between the first try and this one: the list has what was said in the end.
+            if logged.is_some_and(|title| title != ev.title) {
+                self.write_down(&ev, now_s, if went == Went::Held { Shown::Quiet } else { Shown::Yes }, true);
+            }
+            *lock(&self.crash_logged) = None;
+            self.crash_waited.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        told
     }
 
     /// A fresh drive reading: announce each drive whose verdict got worse since the saved one (once). The new verdict
@@ -673,7 +1073,7 @@ impl AlertHub {
         if hold_in_game {
             self.fresh_game();
         }
-        let seen: DriveRanks = drives.iter().filter(|d| !d.plain).map(|d| (d.id.clone(), d.own().0.rank())).collect();
+        let seen: Vec<String> = drives.iter().filter(|d| !d.plain).map(|d| d.id.clone()).collect();
         // A reading without a single drive that answered says nothing of any.
         if !seen.is_empty() {
             *lock(&self.latest_drives) = Some(seen);
@@ -685,19 +1085,23 @@ impl AlertHub {
         } else {
             Shown::Yes
         };
+        let mut new: Vec<String> = Vec::new();
         let changed = {
             let mut st = lock(&self.shared.state);
             let mut changed = false;
             for d in drives {
-                let (events, moved) = crate::health::worsening(&mut st.drive_verdicts, std::slice::from_ref(d), false);
+                let State { drive_verdicts, drive_troubles, .. } = &mut *st;
+                let (events, moved) = crate::health::worsening(drive_verdicts, drive_troubles, std::slice::from_ref(d), false);
                 changed |= moved;
                 for w in events {
-                    let news = crate::quiet::DriveNews { id: d.id.clone(), after_game: hold_in_game, ..crate::quiet::DriveNews::of(&w.event, why) };
-                    Self::keep_drive_news(&mut st, news);
+                    let news = crate::quiet::DriveNews { id: d.id.clone(), fresh: w.fresh, after_game: hold_in_game, at: now_s, ..crate::quiet::DriveNews::of(&w.event, why) };
+                    new.push(at_level(news.about(), w.event.level));
+                    news.join(&mut st.drive_untold);
                 }
             }
             changed
         };
+        new.iter().for_each(|what| lock(&self.tries).afresh(what));
         if changed {
             self.shared.persist_state();
         }
@@ -719,7 +1123,7 @@ impl AlertHub {
         let look = |news: &std::collections::BTreeMap<_, _>| {
             let mut st = lock(&self.shared.state);
             let muted = now_s < st.mute_until;
-            let (rose, changed, came) = crate::health::fscount::observe_with(&mut st.fs_counts, drives, muted || playing, news);
+            let (rose, changed, came) = crate::health::fscount::rises(&mut st.fs_counts, drives, muted || playing, news);
             ((rose, changed, muted), came)
         };
         let checks = lock(&self.file_checks).clone();
@@ -735,10 +1139,16 @@ impl AlertHub {
             *held = if wait { (drives.to_vec(), before.or(Some(if muted { Shown::Muted } else { Shown::Game }))) } else { Default::default() };
             before
         };
-        if !wait {
-            rose.iter().for_each(|ev| self.send(ev, now_s, was.unwrap_or(Shown::Yes)));
-        }
-        if changed {
+        if !wait && !rose.is_empty() {
+            for rise in rose {
+                let news = crate::quiet::DriveNews::counted(rise, was.unwrap_or(Shown::Yes), now_s);
+                // More was counted: that is news, also when what waited before could not be shown.
+                lock(&self.tries).afresh(&at_level(news.about(), Level::Notice));
+                news.join(&mut lock(&self.shared.state).drive_untold);
+            }
+            self.shared.persist_state();
+            self.tell_drive_news(now_s);
+        } else if changed {
             self.shared.persist_state();
         }
     }
@@ -802,9 +1212,13 @@ impl AlertHub {
     pub fn test_alert(&self, kind: Kind, now_s: i64) {
         let ev = crate::commands::sample_alarm(kind);
         // The owner asked to hear it, so the quiet hours do not apply.
-        self.deliver_detached(ev, false, now_s);
+        self.deliver_detached(ev, false, now_s, false, |_| {});
     }
 }
+
+#[cfg(test)]
+#[path = "hub_told_tests.rs"]
+mod told_tests;
 
 #[cfg(test)]
 mod tests {
@@ -842,7 +1256,10 @@ mod tests {
         let shared = Arc::new(Shared::new(Paths::under(d.path()), cfg, state, None));
         let rec = Arc::new(Rec::default());
         let runner = Arc::new(FakeRunner::new().reply(&["coredumpctl"], 0, FIXTURE, b""));
-        (AlertHub::new(shared, rec.clone(), runner, PathBuf::from("/b")), rec)
+        let mut h = AlertHub::new(shared, rec.clone(), runner, PathBuf::from("/b"));
+        // Not this PC's own drives.
+        h.root = d.path().into();
+        (h, rec)
     }
 
     /// Advice reads the state and asks the hub in one go; the hub locks the same
@@ -1059,13 +1476,19 @@ mod tests {
         }
     }
 
+    /// The same reading of another drive.
+    fn another(mut s: Sample, i: i64) -> Sample {
+        (s.drives[0].mount, s.drives[0].device) = (format!("/mnt/{i}").into(), format!("sdx{i}"));
+        s
+    }
+
     #[test]
     fn every_alert_that_is_shown_counts_once() {
         let d = tempfile::tempdir().unwrap();
         let (h, rec) = hub(&d, State { installed_at: 1, ..State::default() }, Config::default());
-        // A drive going up and down around its limit is told every time, so it counts every time.
-        for i in 0..16 {
-            h.on_sample(&reading(1_796_400_000 + i * 5, 40.0, if i % 2 == 0 { 91 } else { 87 }));
+        // Eight drives, one after the other.
+        for i in 0..8 {
+            h.on_sample(&another(reading(1_796_400_000 + i * 5, 40.0, 91), i));
         }
         assert_eq!(shown(&rec, 8).len(), 8);
         assert_eq!((crate::history::marks_since(&h.shared().paths, 0).len(), h.alerts_logged()), (8, 8));
@@ -1837,6 +2260,7 @@ mod tests {
         let runner = Arc::new(FakeRunner::new().reply(&["pw-play"], 0, b"", b""));
         let mut h = AlertHub::new(shared, rec.clone(), runner.clone(), PathBuf::from("/b"));
         h.local_off = |_| 0;
+        h.root = d.path().into();
         (h, rec, runner)
     }
 
@@ -2141,6 +2565,7 @@ mod tests {
         let desk = Arc::new(Desk::default());
         let mut h = AlertHub::new(shared, desk.clone(), Arc::new(FakeRunner::new().reply(&["pw-play"], 0, b"", b"")), PathBuf::from("/b"));
         h.local_off = |_| 0;
+        h.root = d.path().into();
         (h, desk)
     }
 
@@ -2161,8 +2586,7 @@ mod tests {
         let (h, desk) = desk_hub(&d);
         warm(&h, hm(7, 0), 5, 40.0, 99);
         assert_eq!(desk.how(1), [(true, true)]);
-        warm(&h, hm(7, 1), 5, 40.0, 50);
-        warm(&h, hm(7, 50), 5, 40.0, 91);
+        h.on_sample(&another(reading(hm(7, 50), 40.0, 91), 1));
         h.check_crashes(hm(8, 0));
         assert_eq!(desk.how(2)[1], (false, false));
     }
@@ -2198,8 +2622,8 @@ mod tests {
     fn the_summary_counts_everything_that_waited() {
         let d = tempfile::tempdir().unwrap();
         let (h, desk) = desk_hub(&d);
-        for i in 0..600 {
-            h.on_sample(&reading(hm(1, 0) + i * 5, 40.0, if i % 2 == 0 { 91 } else { 80 }));
+        for i in 0..300 {
+            h.on_sample(&another(reading(hm(1, 0) + i * 5, 40.0, 91), i));
         }
         h.check_crashes(hm(8, 0));
         assert_eq!(desk.titles(), ["While it was quiet: 300 messages"]);
@@ -2369,7 +2793,7 @@ mod tests {
         h.check_drive_health(&[drive("b", Healthy)], hm(13, 0));
         end(&h);
         assert_eq!(desk.titles().len(), 1);
-        assert_eq!(crate::messages::list(&h.shared().paths).messages[0].body.as_deref(), Some(DRIVE_GONE));
+        assert_eq!(crate::messages::list(&h.shared().paths).messages[0].body.as_deref(), Some(format!("{DRIVE_GONE} It was found at 12:01.").as_str()));
         // After a restart nothing is known of the drive yet: it waits for a reading.
         let (d, h, _) = waiting();
         h.check_drive_health_after_selftest(&[drive("a", Replace)], hm(12, 1));

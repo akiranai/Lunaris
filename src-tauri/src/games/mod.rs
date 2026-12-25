@@ -233,19 +233,20 @@ pub fn reading_of(s: &Sample) -> Reading {
 struct Sum {
     peak: Option<f32>,
     total: f64,
-    n: u64,
+    secs: f64,
 }
 
 impl Sum {
-    fn add(&mut self, v: Option<f32>) {
+    /// `secs`: for how long the reading stands.
+    fn add(&mut self, v: Option<f32>, secs: f64) {
         if let Some(v) = v.filter(|v| v.is_finite()) {
             self.peak = Some(self.peak.map_or(v, |p| p.max(v)));
-            self.total += v as f64;
-            self.n += 1;
+            self.total += v as f64 * secs;
+            self.secs += secs;
         }
     }
     fn avg(&self) -> Option<f32> {
-        (self.n > 0).then(|| (self.total / self.n as f64) as f32)
+        (self.secs > 0.0).then(|| (self.total / self.secs) as f32)
     }
 }
 
@@ -285,6 +286,8 @@ impl Open {
 #[derive(Default)]
 pub struct Tracker {
     open: Option<Open>,
+    /// When the last reading was.
+    fed_ms: Option<i64>,
 }
 
 impl Tracker {
@@ -394,10 +397,11 @@ impl Tracker {
     }
 
     /// A sampler reading (while a session is open).
-    pub fn feed(&mut self, r: Reading) {
+    pub fn feed(&mut self, t_ms: i64, r: Reading) {
+        let secs = crate::sampler::stands_for(&mut self.fed_ms, t_ms);
         let Some(o) = self.open.as_mut() else { return };
-        o.cpu.add(r.cpu_temp);
-        o.gpu.add(r.gpu_temp);
+        o.cpu.add(r.cpu_temp, secs);
+        o.gpu.add(r.gpu_temp, secs);
         o.mem_peak_kb = o.mem_peak_kb.max(r.mem_used_kb);
         o.vram_free_min_mb = match (o.vram_free_min_mb, r.vram_free_mb) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -625,7 +629,7 @@ impl Games {
     pub fn feed(&self, s: &Sample) {
         let mut t = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
         if t.is_open() {
-            t.feed(reading_of(s));
+            t.feed(s.t_ms, reading_of(s));
         }
     }
 

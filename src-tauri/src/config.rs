@@ -160,6 +160,8 @@ pub struct State {
     pub advice_hidden: std::collections::BTreeMap<String, i64>,
     /// How bad each hidden card was when it was hidden (1 usual, 2 worse); a worse card shows again at once.
     pub advice_hidden_level: std::collections::BTreeMap<String, u8>,
+    /// What a hidden card spoke of (kind → ids, the fans that stood still); one that speaks of another shows again at once.
+    pub advice_hidden_about: std::collections::BTreeMap<String, Vec<String>>,
     /// Fans the owner said may stand still, by chip and number, with the name they were shown under. At most 64.
     pub fans_left_alone: std::collections::BTreeMap<String, String>,
     /// The time of the newest package upgrade Lunaris has noted (for the after-update check); 0 before the first look.
@@ -174,6 +176,26 @@ pub struct State {
     /// News of a failing drive that has not appeared yet. At most 20.
     #[serde(deserialize_with = "lenient")]
     pub drive_untold: Vec<crate::quiet::DriveNews>,
+
+    // ---- Version 13: what was told, so that a restart repeats nothing (an older version drops all of it) ----
+    /// What comes at most once a day, by a salted hash of each thing (see `told`). At most 200.
+    #[serde(deserialize_with = "lenient")]
+    pub told_lately: crate::told::Told,
+    /// The heat that was told in the last hours, by a salted hash of each part.
+    #[serde(deserialize_with = "lenient")]
+    pub heat_told: std::collections::BTreeMap<String, crate::alerts::Kept>,
+    /// The clock when these were last saved, to notice one that was changed since.
+    #[serde(deserialize_with = "lenient")]
+    pub told_clock: crate::told::Clock,
+    /// Messages after an update that have not appeared yet. At most 5.
+    #[serde(deserialize_with = "lenient")]
+    pub notices_untold: Vec<crate::quiet::Notice>,
+    /// The programs whose crashes were told lately (see `crashes::Lately`). At most 200.
+    #[serde(deserialize_with = "lenient")]
+    pub crashes_lately: std::collections::BTreeMap<String, (i64, i64)>,
+    /// What is wrong with each drive of `drive_verdicts` that is not healthy, in the words of `verdict::troubles`.
+    #[serde(deserialize_with = "lenient")]
+    pub drive_troubles: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// The longest mute on offer (the tray and Quick jump mute for an hour).
@@ -360,14 +382,30 @@ fn save_json<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
 }
 
 pub fn load_config(p: &Paths) -> Config {
-    load_json(&p.config_dir.join("config.json"))
+    ordered(load_json(&p.config_dir.join("config.json")))
+}
+
+/// A file with "not good" below "worth a look" (written by hand, or by an older version) is used the right way round.
+/// The file is not rewritten for it. Of a heat level that is automatic the number says nothing: `heat::lines` sees to those.
+fn ordered(mut c: Config) -> Config {
+    use crate::alerts::Kind;
+    let a = &mut c.alerts;
+    let chosen = |kind, t: &Threshold| crate::heat::automatic(kind, t) == [false, false];
+    let both = [true, true, chosen(Kind::CpuHot, &a.cpu_temp), chosen(Kind::GpuHot, &a.gpu_temp), chosen(Kind::DriveHot, &a.drive_temp)];
+    for (t, both) in [&mut a.disk, &mut a.memory, &mut a.cpu_temp, &mut a.gpu_temp, &mut a.drive_temp].into_iter().zip(both) {
+        if both && t.notice > t.alarm {
+            std::mem::swap(&mut t.notice, &mut t.alarm);
+            std::mem::swap(&mut t.own_notice, &mut t.own_alarm);
+        }
+    }
+    c
 }
 
 /// The settings, and the plain-English trouble note when the file existed but
 /// could not be used (so the owner's protected folders are not in the result).
 pub fn load_config_checked(p: &Paths) -> (Config, Option<String>) {
     let (c, trouble) = load_json_checked(&p.config_dir.join("config.json"));
-    (c, trouble.then(|| SETTINGS_TROUBLE.to_string()))
+    (ordered(c), trouble.then(|| SETTINGS_TROUBLE.to_string()))
 }
 
 pub fn save_config(p: &Paths, c: &Config) -> anyhow::Result<()> {
@@ -482,7 +520,7 @@ mod tests {
         c.ignored_log_keys.push("abc".into());
         save_config(&p, &c).unwrap();
         assert_eq!(load_config(&p), c);
-        let s = State { installed_at: 5, last_shown: 6, announced_crashes: vec!["x".into()], crashes_told_to: 4, crashes_taken_over: true, startup_log_read: true, mute_until: 7, laptop_battery_told: [2, 3], settings_trouble: None, drive_verdicts: [("d1".to_string(), "watch".to_string())].into(), space_since: 8, fs_counts: [("0123456789".to_string(), crate::health::fscount::Remembered { base: 158, checked: true, seen: 168 })].into(), install_salt: "abc".into(), startup_off_instances: vec!["a@1.service".into()], sensor_drivers_tried: vec!["nct6775".into()], app_last_seen: [("pkg:x".to_string(), 7)].into(), advice_hidden: [("cleanable".to_string(), i64::MAX)].into(), advice_hidden_level: [("cleanable".to_string(), 1)].into(), fans_left_alone: [("nct6799/fan3".to_string(), "Fan 3".to_string())].into(), pkg_noted_tx: 1_796_000_000, after_pending: Some(crate::updates::after::Pending { tx_s: 5, before: crate::updates::after::Before { failed: Some(vec!["a.service".into()]), crashes: vec!["x".into()] }, boot_after_s: Some(9) }), after_result: Some(crate::updates::after::Done { tx_s: 5, done_s: 9, new_failed: vec!["b.service".into()], new_crashes: vec![], failed_compared: true }), quiet_held: crate::quiet::Waiting { count: 2, named: 2, titles: vec!["A crashed".into()] }, drive_untold: vec![crate::quiet::DriveNews { title: "t".into(), alarm: true, why: crate::messages::Shown::Muted, ..Default::default() }] };
+        let s = State { installed_at: 5, last_shown: 6, announced_crashes: vec!["x".into()], crashes_told_to: 4, crashes_taken_over: true, startup_log_read: true, mute_until: 7, laptop_battery_told: [2, 3], settings_trouble: None, drive_verdicts: [("d1".to_string(), "watch".to_string())].into(), drive_troubles: [("d1".to_string(), vec!["bad sector found".to_string()])].into(), space_since: 8, fs_counts: [("0123456789".to_string(), crate::health::fscount::Remembered { base: 158, checked: true, seen: 168 })].into(), install_salt: "abc".into(), startup_off_instances: vec!["a@1.service".into()], sensor_drivers_tried: vec!["nct6775".into()], app_last_seen: [("pkg:x".to_string(), 7)].into(), advice_hidden: [("cleanable".to_string(), i64::MAX)].into(), advice_hidden_level: [("cleanable".to_string(), 1)].into(), advice_hidden_about: [("fan_stopped".to_string(), vec!["nct6799/fan2".to_string()])].into(), fans_left_alone: [("nct6799/fan3".to_string(), "Fan 3".to_string())].into(), pkg_noted_tx: 1_796_000_000, after_pending: Some(crate::updates::after::Pending { tx_s: 5, before: crate::updates::after::Before { failed: Some(vec!["a.service".into()]), crashes: vec!["x".into()] }, boot_after_s: Some(9) }), after_result: Some(crate::updates::after::Done { tx_s: 5, done_s: 9, new_failed: vec!["b.service".into()], new_crashes: vec![], failed_compared: true }), quiet_held: crate::quiet::Waiting { count: 2, named: 2, titles: vec!["A crashed".into()], ..Default::default() }, drive_untold: vec![crate::quiet::DriveNews { title: "t".into(), alarm: true, why: crate::messages::Shown::Muted, ..Default::default() }], told_lately: serde_json::from_str(r#"{"DiskFull:0123456789":{"at":[5,5],"room_ms":30000}}"#).unwrap(), heat_told: [("CpuHot:0123456789".to_string(), serde_json::from_str(r#"{"fired":[true,false],"sent":[4,null],"seen":5}"#).unwrap())].into(), told_clock: crate::told::Clock { boot: "ab".into(), wall_s: 5, up_s: 3 }, notices_untold: vec![crate::quiet::Notice { title: "t".into(), at: 5, ..Default::default() }], crashes_lately: [("0123456789".to_string(), (5, 1800))].into() };
         save_state(&p, &s).unwrap();
         assert_eq!(load_state(&p), s);
         let leftovers = std::fs::read_dir(&p.config_dir).unwrap().count();
@@ -726,5 +764,22 @@ mod tests {
         assert_eq!(MiniView::from_name("moon"), Some(MiniView::Moon));
         assert_eq!(MiniView::from_name("dials"), Some(MiniView::Dials));
         assert_eq!(MiniView::from_name("Moon"), None);
+    }
+
+    #[test]
+    fn a_pair_in_the_wrong_order_is_used_in_the_right_one_and_the_file_is_left_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths::under(d.path());
+        let text = r#"{"alerts":{"disk":{"notice":99,"alarm":85},"memory":{"notice":98,"alarm":60},"cpu_temp":{"notice":99,"alarm":75,"own_notice":true,"own_alarm":true},"gpu_temp":{"notice":100,"alarm":90,"own_notice":true}}}"#;
+        write(&p.config_dir.join("config.json"), text);
+        for c in [load_config(&p), load_config_checked(&p).0] {
+            assert_eq!((c.alerts.disk.notice, c.alerts.disk.alarm), (85.0, 99.0));
+            assert_eq!((c.alerts.memory.notice, c.alerts.memory.alarm), (60.0, 98.0));
+            assert_eq!((c.alerts.cpu_temp.notice, c.alerts.cpu_temp.alarm), (75.0, 99.0));
+            assert!(c.alerts.cpu_temp.own_notice && c.alerts.cpu_temp.own_alarm);
+            // One chosen, one automatic: the numbers stay, the levels in use are put right in heat::lines.
+            assert_eq!((c.alerts.gpu_temp.notice, c.alerts.gpu_temp.alarm), (100.0, 90.0));
+        }
+        assert_eq!(std::fs::read_to_string(p.config_dir.join("config.json")).unwrap(), text);
     }
 }

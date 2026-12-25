@@ -116,7 +116,7 @@ test('axis ticks: four to seven round, ascending marks inside the range', () => 
 });
 
 test('time text', () => {
-  assert.equal(dateText(Date.UTC(2026, 11, 3, 8) / 1000, utc), 'Dec 3');
+  assert.equal(dateText(Date.UTC(2026, 11, 3, 8) / 1000, utc), '3 Dec');
   const t = Date.UTC(2026, 11, 8, 14, 5) / 1000;
   assert.equal(clock(t, utc), '14:05');
   assert.equal(whenText(t, utc), 'Tuesday 14:05');
@@ -133,7 +133,7 @@ test('the three plain lines', () => {
   }, utc);
   assert.equal(l[0], 'Hottest this week: 83 °C on the graphics card, Tuesday 14:10.');
   assert.equal(l[1], 'Busiest hour: Wednesday 21:00–22:00, the processor averaging 61% load.');
-  assert.equal(l[2], "The processor's usual temperature is 6 °C higher than when Lunaris started keeping records (Dec 3): 58 °C now, 52 °C then.");
+  assert.equal(l[2], "The processor's usual temperature is 6 °C higher than when Lunaris started keeping records (3 Dec): 58 °C now, 52 °C then.");
   const same = summaryLines({ days: 5, hottest: null, busiest_hour: null, comparison: { metric: 'cpu_temp', now: 53, before: 52, from_s: 0, to_s: 1 } }, utc);
   assert.match(same[2], /about the same/);
   assert.equal(same[0], 'No temperature readings yet.');

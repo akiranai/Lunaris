@@ -12,7 +12,7 @@ export function summaryText(list) {
 function when(startS) {
   const d = new Date(startS * 1000);
   const mm = String(d.getMinutes()).padStart(2, '0');
-  return `${d.getDate()} ${MONTHS[d.getMonth()]}, ${d.getHours()}:${mm}`;
+  return `${d.getDate()} ${MONTHS[d.getMonth()]}, ${String(d.getHours()).padStart(2, '0')}:${mm}`;
 }
 
 function length(s) {

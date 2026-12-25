@@ -4,8 +4,10 @@ import { call } from '../api.js';
 import { bytes, percent } from '../lib/format.js';
 import { closeProgram } from '../lib/endprogram.js';
 import { FORCE_AFTER_MS, endState, endResultText } from '../lib/endwords.js';
-import { visibility } from '../lib/visibility.js';
+import { everyWhileShown, visibility } from '../lib/visibility.js';
 import { openMemoryDetail } from './overview-memory.js';
+import { keepRows, setText } from '../lib/keeprows.js';
+import { focusLost, nextAfter, toHeading } from '../lib/focus.js';
 
 const REFRESH_MS = 2000;
 const TITLES = {
@@ -15,8 +17,9 @@ const TITLES = {
 
 let panel = null;
 
-// Nothing is read while the window is hidden: the panel closes (it is opened again on purpose).
-visibility.subscribe((hidden) => { if (hidden) closeUsing(); });
+// Nothing is read while the window is hidden: the panel closes (it is opened again on purpose). Open but out of sight,
+// it stays and is read again when it is back in view.
+visibility.subscribe((hidden) => { if (hidden && !visibility.away) closeUsing(); });
 
 function h(tag, cls, text) {
   const n = document.createElement(tag);
@@ -27,7 +30,7 @@ function h(tag, cls, text) {
 
 export function closeUsing() {
   if (!panel) return;
-  clearInterval(panel.timer);
+  panel.timer.stop();
   clearTimeout(panel.msgTimer);
   document.removeEventListener('keydown', panel.onKey);
   panel.el.remove();
@@ -40,7 +43,8 @@ export function openUsing(host, id) {
     panel.id = id;
     panel.rows.clear();
     panel.waiting.clear();
-    panel.list.replaceChildren();
+    panel.round += 1;
+    keepRows(panel.list, []);
     paintHead(panel);
     refresh(panel);
     return;
@@ -66,15 +70,21 @@ export function openUsing(host, id) {
   el.append(head, note, more, busy, list, msg);
   host.append(el);
 
-  const p = { host, el, title, note, more, list, msg, id, rows: new Map(), waiting: new Map(), busy: null, timer: null, msgTimer: null, onKey: null };
+  const p = { host, el, title, note, more, list, msg, id, round: 0, rows: new Map(), waiting: new Map(), busy: null, timer: null, msgTimer: null, onKey: null };
   panel = p;
-  close.addEventListener('click', closeUsing);
+  // Closed by hand, the keyboard goes back to the dial it was opened from, else to the page.
+  const from = document.activeElement;
+  const leave = () => {
+    closeUsing();
+    if (focusLost()) (from?.isConnected && from !== document.body ? from : document.getElementById('page'))?.focus({ preventScroll: true });
+  };
+  close.addEventListener('click', leave);
   // Escape closes the panel wherever focus is, unless a dialog is open (it takes Escape first).
-  p.onKey = (e) => { if (e.key === 'Escape' && !document.querySelector('dialog[open]')) closeUsing(); };
+  p.onKey = (e) => { if (e.key === 'Escape' && !document.querySelector('dialog[open]')) leave(); };
   document.addEventListener('keydown', p.onKey);
   paintHead(p);
   refresh(p);
-  p.timer = setInterval(() => refresh(p), REFRESH_MS);
+  p.timer = everyWhileShown(() => refresh(p), REFRESH_MS);
   requestAnimationFrame(() => el.classList.add('open'));
   close.focus();
 }
@@ -118,18 +128,22 @@ function paint(p, list) {
     let row = p.rows.get(prog.key);
     if (!row) { row = makeRow(p); p.rows.set(prog.key, row); }
     row.prog = prog;
-    row.name.textContent = prog.name;
+    setText(row.name, prog.name);
     row.name.title = prog.name;
-    row.sub.textContent = prog.parts > 1 ? `${prog.parts} parts` : '';
-    row.val.textContent = value(p, prog);
+    setText(row.sub, prog.parts > 1 ? `${prog.parts} parts` : '');
+    setText(row.val, value(p, prog));
     row.fill.style.width = `${Math.max(2, ((p.id === 'cpu' ? prog.cpu_pct : prog.mem_bytes) / max) * 100)}%`;
     paintAction(p, row);
-    order.push(row.li);
+    order.push([`${p.round} ${prog.key}`, () => row.li]);
   }
+  // The row with the keyboard may be about to go: its place in the list is where the keyboard goes on.
+  const at = [...p.list.children].findIndex((li) => li.contains(document.activeElement));
   for (const [key, row] of p.rows) {
     if (!seen.has(key)) { row.li.remove(); p.rows.delete(key); p.waiting.delete(key); }
   }
-  p.list.replaceChildren(...order);
+  // The rows that stay are moved round the one with the keyboard, never that one itself.
+  keepRows(p.list, order);
+  if (at >= 0) nextAfter(p.list, at, p.title);
 }
 
 function makeRow(p) {
@@ -159,6 +173,15 @@ function actionButton(label, force) {
   return b;
 }
 
+/** Puts `node` (or nothing) where a row's button or words are; the keyboard stays in the row. */
+function setAct(row, node) {
+  const held = row.act.contains(document.activeElement);
+  row.act.replaceChildren(...(node ? [node] : []));
+  if (!held) return;
+  if (node?.tagName === 'BUTTON') node.focus();
+  else toHeading(row.li);
+}
+
 function paintAction(p, row) {
   const prog = row.prog;
   // No id: the system could not make a safe token. Lunaris itself has no button here.
@@ -166,18 +189,16 @@ function paintAction(p, row) {
   if (state === 'own' || state === 'service' || state === 'gone') state = 'none';
   if (row.state === state) return;
   row.state = state;
-  if (state === 'none') {
-    row.act.replaceChildren();
-  } else if (state === 'desktop') {
-    row.act.replaceChildren(h('span', 'using-wait', 'part of the desktop'));
+  if (state === 'desktop') {
+    setAct(row, h('span', 'using-wait', 'part of the desktop'));
   } else if (state === 'end') {
-    row.act.replaceChildren(actionButton('End this program', false));
+    setAct(row, actionButton('End this program', false));
   } else if (state === 'wait') {
-    row.act.replaceChildren(h('span', 'using-wait', 'Waiting for it to close…'));
+    setAct(row, h('span', 'using-wait', 'Waiting for it to close…'));
   } else if (state === 'force') {
-    row.act.replaceChildren(actionButton('Force it to close', true));
+    setAct(row, actionButton('Force it to close', true));
   } else {
-    row.act.replaceChildren();
+    setAct(row, null);
   }
 }
 

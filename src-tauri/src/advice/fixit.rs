@@ -291,6 +291,25 @@ fn start_line(f: &Facts, _now: i64) -> Option<Guide> {
     Some(guide("start_line", "Lunaris does not start with the PC", "Nothing in your desktop's start-up lines, autostart folders or user services starts Lunaris. Lunaris never edits your desktop's config: add the line yourself, then use Check again in Settings.", vec![card.why.clone()], steps))
 }
 
+fn fan_stopped(f: &Facts, _now: i64) -> Option<Guide> {
+    let card = rules::fan_stopped(f)?;
+    let steps = vec![
+        page(Page::Overview, None, "See the speed of each fan on the Overview"),
+        by_hand("Look into the case, without touching anything while the PC is on. If the fan turns, only its speed reading is wrong."),
+        by_hand("If it stands still: shut the PC down and pull its power cable. Check that the fan's plug sits firmly, and that no cable or dust holds the fan."),
+        by_hand("Start the PC again. If the fan still does not turn, try it on another fan connector. If it stands still there too, it needs to be replaced."),
+    ];
+    // Only of a button that the card has.
+    let names: Vec<String> = card.fans.iter().map(|f| f.name.clone()).collect();
+    let rest = match (names.len(), f.fans.map_or(0, |f| f.stopped.len())) {
+        (0, _) => String::new(),
+        (1, 1) => " If you unplugged it, or if it is meant to rest now, press \"It may rest\" on the card instead.".to_string(),
+        (n, all) if n == all => " If you unplugged one, or if it is meant to rest now, press \"may rest\" for it on the card instead.".to_string(),
+        _ => format!(" {}", rules::some_may_rest(&names)),
+    };
+    Some(guide("fan_stopped", "What to check", &format!("A fan that stops by itself is usually unplugged, blocked or worn out.{rest}"), vec![card.text], steps))
+}
+
 pub const CATALOGUE: &[Entry] = &[
     Entry { kind: "service_failed", needs: &["failed_owner"], build: service_failed },
     Entry { kind: "log_errors", needs: &["log"], build: log_errors },
@@ -305,6 +324,7 @@ pub const CATALOGUE: &[Entry] = &[
     Entry { kind: "game_slower", needs: &["game_slow"], build: game_slower },
     Entry { kind: "battery_evening", needs: &["battery"], build: battery_evening },
     Entry { kind: "start_line", needs: &["start_line"], build: start_line },
+    Entry { kind: "fan_stopped", needs: &["fans"], build: fan_stopped },
 ];
 
 /// The guide for a kind of card, or `None` when it has no entry or a fact it needs is missing.

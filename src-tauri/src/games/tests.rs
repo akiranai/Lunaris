@@ -84,6 +84,23 @@ fn a_game_is_a_fullscreen_steam_app_gamescope_or_a_listed_game() {
 
 // ---- the session logic ----
 
+#[test]
+fn the_average_of_a_session_does_not_follow_the_pace_of_the_readings() {
+    let mut t = Tracker::default();
+    t.feed(T0 * 1000, reading(40.0, 40.0));
+    t.observe(T0, game("a"));
+    // The window beside the game shows for ten seconds, then it is out of sight for ten: 60 °C and 80 °C.
+    for s in 1..=10 {
+        t.feed((T0 + s) * 1000, reading(60.0, 60.0));
+    }
+    for s in [15, 20] {
+        t.feed((T0 + s) * 1000, reading(80.0, 80.0));
+    }
+    t.observe(T0 + 600, game("a"));
+    let r = t.observe(T0 + 720, None).unwrap();
+    assert_eq!((r.cpu_avg, r.gpu_avg, r.cpu_peak), (Some(70.0), Some(70.0), Some(80.0)));
+}
+
 fn reading(cpu: f32, gpu: f32) -> Reading {
     Reading { cpu_temp: Some(cpu), gpu_temp: Some(gpu), mem_used_kb: Some(8_000_000 + (gpu as u64) * 1000), vram_free_mb: Some(10_000 - (gpu as u64) * 10) }
 }
@@ -92,8 +109,8 @@ fn reading(cpu: f32, gpu: f32) -> Reading {
 fn a_session_starts_when_first_seen_and_ends_after_two_minutes_without_it() {
     let mut t = Tracker::default();
     assert!(t.observe(T0, game("a")).is_none() && t.is_open());
-    t.feed(reading(60.0, 70.0));
-    t.feed(reading(80.0, 90.0));
+    t.feed(T0 * 1000, reading(60.0, 70.0));
+    t.feed(T0 * 1000 + 5000, reading(80.0, 90.0));
     for i in 1..=10 {
         assert!(t.observe(T0 + i * 60, game("a")).is_none());
     }
@@ -147,7 +164,7 @@ fn two_games_back_to_back_make_two_sessions() {
     t.observe(T0 + 600, game("a"));
     let first = t.observe(T0 + 660, game("b")).unwrap();
     assert_eq!((first.name.as_str(), first.duration_s), ("Game a", 600));
-    t.feed(reading(50.0, 60.0));
+    t.feed(T0 * 1000, reading(50.0, 60.0));
     t.observe(T0 + 1260, game("b"));
     let second = t.observe(T0 + 1260 + 120, None).unwrap();
     assert_eq!((second.name.as_str(), second.start_s, second.duration_s), ("Game b", T0 + 660, 600));
@@ -157,7 +174,7 @@ fn two_games_back_to_back_make_two_sessions() {
 #[test]
 fn readings_are_ignored_while_no_session_is_open() {
     let mut t = Tracker::default();
-    t.feed(reading(99.0, 99.0));
+    t.feed(T0 * 1000, reading(99.0, 99.0));
     t.observe(T0, game("a"));
     t.observe(T0 + 600, game("a"));
     let r = t.observe(T0 + 720, None).unwrap();

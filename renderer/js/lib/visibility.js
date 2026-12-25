@@ -1,20 +1,31 @@
 // Whether the window is on screen. The backend sends `hidden` and `shown` when
-// it hides or shows the window (tray, close button, second launch); the
-// browser's own `visibilitychange` is followed too. Every page timer stops
-// while hidden: a hidden window costs nothing.
+// it hides or shows the window (tray, close button, second launch), and `away`
+// when the window is open but no screen shows it (another workspace, or behind
+// a full-screen window); the browser's own `visibilitychange` is followed too.
+// Every page timer stops while hidden or away: a window nobody sees costs
+// nothing. What a page lets go of when the window closes, it keeps while away.
 
 export function createVisibility() {
-  let hidden = false;
+  let closed = false;
+  let unseen = false;
+  let was = 'shown';
   const subs = new Set();
+  const word = () => (closed ? 'hidden' : unseen ? 'away' : 'shown');
+  const changed = () => {
+    if (word() === was) return;
+    was = word();
+    for (const fn of [...subs]) fn(was !== 'shown');
+  };
   return {
-    get hidden() { return hidden; },
-    set(v) {
-      const next = !!v;
-      if (next === hidden) return;
-      hidden = next;
-      for (const fn of [...subs]) fn(hidden);
-    },
-    /** `fn(hidden)` on every change. Returns the function that stops listening. */
+    /** Nobody sees the window: closed, or away. */
+    get hidden() { return closed || unseen; },
+    /** Open, but on no screen. */
+    get away() { return unseen && !closed; },
+    /** The backend's word: 'shown', 'away' or 'hidden'. */
+    tell(w) { closed = w === 'hidden'; unseen = w === 'away'; changed(); },
+    /** Closed or not, as the browser itself says it: whether the window is away stays as it was. */
+    set(v) { closed = !!v; changed(); },
+    /** `fn(hidden)` on every change, also from away to closed. Returns the function that stops listening. */
     subscribe(fn) {
       subs.add(fn);
       return () => subs.delete(fn);
@@ -26,17 +37,20 @@ export const visibility = createVisibility();
 
 /**
  * Connects the shared state to the backend events and the page's own visibility.
- * `ask` (optional) is the backend's `is_window_visible`: a `--hidden` start must
- * not look "shown" until the window really is.
+ * `ask` and `askAway` (optional) are the backend's `is_window_visible` and `is_window_away`: a `--hidden` start must
+ * not look "shown" until the window really is. An event that comes before the answer is the newer of the two.
  */
-export function wire(listen, doc = typeof document === 'undefined' ? null : document, ask = null) {
+export function wire(listen, doc = typeof document === 'undefined' ? null : document, ask = null, askAway = null) {
+  let told = false;
+  const tell = (w) => { told = true; visibility.tell(w); };
   if (ask) {
-    Promise.resolve().then(ask).then((v) => visibility.set(!v)).catch(() => { if (doc) visibility.set(doc.visibilityState === 'hidden'); });
+    Promise.resolve().then(() => Promise.all([ask(), askAway?.()]))
+      .then(([open, away]) => { if (!told) visibility.tell(!open ? 'hidden' : away ? 'away' : 'shown'); })
+      .catch(() => { if (doc && !told) visibility.set(doc.visibilityState === 'hidden'); });
   } else if (doc) {
     visibility.set(doc.visibilityState === 'hidden');
   }
-  listen('hidden', () => visibility.set(true));
-  listen('shown', () => visibility.set(false));
+  for (const w of ['hidden', 'away', 'shown']) listen(w, () => tell(w));
   doc?.addEventListener('visibilitychange', () => visibility.set(doc.visibilityState === 'hidden'));
 }
 
@@ -54,6 +68,19 @@ export function everyWhileShown(fn, ms, vis = visibility) {
     else { begin(); fn(); }
   });
   if (!vis.hidden) begin();
+  return { stop() { end(); off(); } };
+}
+
+/**
+ * For a job that must not stand still while the window is open but out of sight (a count that goes on): it runs every
+ * `ms` only then. In sight the page has its own timer, and closed nothing runs. `stop()` ends it for good.
+ */
+export function everyWhileAway(fn, ms, vis = visibility) {
+  let id = null;
+  const end = () => { if (id != null) { clearInterval(id); id = null; } };
+  const follow = () => { end(); if (vis.away) id = setInterval(fn, ms); };
+  const off = vis.subscribe(follow);
+  follow();
   return { stop() { end(); off(); } };
 }
 

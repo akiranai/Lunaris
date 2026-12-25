@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { bytes, percent, temp, watts, ghz, rate, duration, count } from '../js/lib/format.js';
+import { bytes, percent, temp, watts, ghz, rate, duration, count, longDate, shortDate, timeOfDay, dateAndTime } from '../js/lib/format.js';
 
 test('bytes', () => {
   assert.equal(bytes(0), '0 B');
@@ -38,4 +38,13 @@ test('sizes: the table the backend keeps to as well (src-tauri/src/size.rs)', ()
   const table = JSON.parse(readFileSync(new URL('../../src-tauri/tests/fixtures/sizes.json', import.meta.url), 'utf8'));
   assert.ok(table.length > 30);
   for (const [n, want] of table) assert.equal(bytes(n), want, String(n));
+});
+
+test('dates and times are written one way, in English', () => {
+  const t = new Date(2026, 11, 24, 4, 5, 9).getTime() / 1000;
+  assert.equal(longDate(t), '24 December 2026');
+  assert.equal(shortDate(t), '24 Dec');
+  assert.equal(timeOfDay(t), '04:05');
+  assert.equal(dateAndTime(t), '24 Dec, 04:05');
+  assert.equal(dateAndTime(t, { seconds: true }), '24 Dec, 04:05:09');
 });

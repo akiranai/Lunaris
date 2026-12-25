@@ -502,3 +502,90 @@ fn the_running_programs_own_path_is_cleaned_of_the_deleted_mark() {
     assert_eq!(own_exe(Some("/usr/bin/lunaris".into())), Some(PathBuf::from("/usr/bin/lunaris")));
     assert_eq!(own_exe(None), None);
 }
+
+/// A PC of its own, on which packages come and go.
+fn own_pc(d: &Path) -> impl Fn() -> (Env, Vec<PathBuf>) + '_ {
+    copy_tree(&fx().join("pacman"), &d.join("db"));
+    move || (Env { pacman_db: d.join("db"), pacman_lock: d.join("db.lck"), ..env() }, vec![])
+}
+
+fn put_package(d: &Path, name: &str) {
+    let pk = d.join(format!("db/{name}-1-1"));
+    std::fs::create_dir_all(&pk).unwrap();
+    std::fs::write(pk.join("desc"), format!("%NAME%\n{name}\n\n%VERSION%\n1-1\n\n%VALIDATION%\npgp\n\n%SIZE%\n9999999\n\n")).unwrap();
+    std::fs::write(pk.join("files"), "%FILES%\nusr/bin/example-new\n").unwrap();
+}
+
+#[test]
+fn what_changed_hears_of_an_app_at_its_next_look_also_while_the_window_is_open() {
+    let d = tempfile::tempdir().unwrap();
+    let live = own_pc(d.path());
+    let cache = AppsCache::default();
+    let log = crate::changes::ChangeLog::open(d.path().join("changes.json"), NOW);
+    let paths = Paths::under(d.path());
+    // A service whose unit file, and an entry whose file, belong to that package.
+    let look = |t: i64| {
+        let starts = || {
+            let there = d.path().join("db/example-new-1-1").exists();
+            let units: &[u8] = if there { b"example-new.service enabled enabled\nsync.service enabled enabled\n" } else { b"sync.service enabled enabled\n" };
+            crate::changes::gather::startup_checked(&paths, &FakeRunner::new().reply(&["systemctl", "--user", "list-unit-files", "--state=enabled", "--no-legend"], 0, units, b""))
+        };
+        let (apps, startup) = cache.look_again(&live, &no_flatpak(), starts, t).unzip();
+        let there = apps.is_some();
+        log.absorb(crate::changes::gather::observe(&FakeRunner::new(), apps, startup.flatten(), vec![], None, t), t, &|_| 0);
+        (there, log.notes_between(t, t + 1).0.into_iter().map(|e| e.title).collect::<Vec<_>>())
+    };
+    const HALF: i64 = 1800;
+    assert_eq!(look(NOW), (true, vec![]), "the first one is only remembered");
+    put_package(d.path(), "example-new");
+    assert_eq!(look(NOW + HALF), (true, vec!["New app: example-new".to_string(), "Start-up entry added: example-new".to_string()]));
+    // An update takes a package's record away and writes the new one later. A look that falls in between says nothing.
+    std::fs::write(d.path().join("db.lck"), "").unwrap();
+    std::fs::remove_dir_all(d.path().join("db/example-new-1-1")).unwrap();
+    assert_eq!(look(NOW + 2 * HALF), (false, vec![]));
+    assert!(cache.get().unwrap().installed.contains("example-new"), "the list of before stays");
+    put_package(d.path(), "example-new");
+    std::fs::remove_file(d.path().join("db.lck")).unwrap();
+    assert_eq!(look(NOW + 3 * HALF), (true, vec![]), "it was never gone");
+    std::fs::remove_dir_all(d.path().join("db/example-new-1-1")).unwrap();
+    assert_eq!(look(NOW + 4 * HALF), (true, vec!["App gone: example-new".to_string(), "Start-up entry removed: example-new".to_string()]));
+    // The update begins after the apps were read, while the start-up entries are.
+    assert!(cache.look_again(&live, &no_flatpak(), || std::fs::write(d.path().join("db.lck"), "").unwrap(), NOW + 5 * HALF).is_none());
+}
+
+#[test]
+fn a_list_read_while_packages_change_is_not_used() {
+    let d = tempfile::tempdir().unwrap();
+    let (env, _) = own_pc(d.path())();
+    let lock = &env.pacman_lock;
+    assert_eq!(settled(&env, || 1), Some(1));
+    // It began, or was all over, while the list was read.
+    assert_eq!(settled(&env, || std::fs::write(lock, "").unwrap()), None);
+    assert_eq!(settled(&env, || 1), None);
+    std::fs::remove_file(lock).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_eq!(settled(&env, || put_package(d.path(), "example-new")), None);
+    // Flatpak puts the version it has replaced aside: a list from that moment can lack the app.
+    let env = Env { flatpak_dirs: vec![d.path().join("flatpak"), d.path().join("none")], ..env };
+    std::fs::create_dir_all(d.path().join("flatpak/.removed")).unwrap();
+    assert_eq!(settled(&env, || 1), Some(1));
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_eq!(settled(&env, || std::fs::create_dir(d.path().join("flatpak/.removed/example-old")).unwrap()), None);
+    let lock = &env.pacman_lock;
+    // One that a run left behind when it was cut off does not switch this off for good.
+    std::fs::write(lock, "").unwrap();
+    std::fs::File::options().write(true).open(lock).unwrap().set_modified(std::time::SystemTime::now() - 2 * LOCK_LIVES).unwrap();
+    assert_eq!(settled(&env, || 1), Some(1));
+}
+
+#[test]
+fn a_quiet_look_does_not_write_over_a_newer_list() {
+    let d = tempfile::tempdir().unwrap();
+    let live = own_pc(d.path());
+    let cache = AppsCache::default();
+    cache.set(inventory(&live().0, &no_flatpak(), &[], NOW + 5));
+    assert!(cache.look_again(&live, &no_flatpak(), || (), NOW).is_some());
+    assert_eq!(cache.read_at(), Some(NOW + 5), "the Apps page read it again meanwhile");
+    assert!(cache.look_again(&live, &no_flatpak(), || (), NOW + 60).is_some());
+    assert_eq!(cache.read_at(), Some(NOW + 60));
+}

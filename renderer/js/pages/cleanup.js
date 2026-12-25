@@ -6,6 +6,7 @@ import { troubleBanner } from '../lib/trouble.js';
 import { call } from '../api.js';
 import { bytes } from '../lib/format.js';
 import { confirm } from '../lib/dialog.js';
+import { keepSpot } from '../lib/focus.js';
 import { selections, summarise, itemsText, promptSentence, actionLabel, isGameRow, gameGroup, carryOver, forgetDone, keptText, clickPackage, packageTicked, sayAndDetail, heldLine, resultHead, resultWhat, isList, listNoun, keyOf } from '../lib/cleanplan.js';
 
 const SECTIONS = [
@@ -118,7 +119,9 @@ function draw(me) {
     if (sec.tier === 'leftover' && games.rows.length) blocks.push(gameSection(me, games));
   }
   if (games.rows.length && !items.some((i) => i.tier === 'leftover')) blocks.unshift(gameSection(me, games));
+  const back = keepSpot(me.list);
   me.list.replaceChildren(...blocks);
+  back();
 }
 
 /** "Game leftovers": Steam's shader caches and Proton folders, per game, with the same tick-and-confirm flow. */
@@ -131,7 +134,7 @@ function gameSection(me, g) {
   for (const it of me.gameAll ? g.rows : g.shown) box.append(row(me, it));
   if (g.rest.length) {
     const more = button(me.gameAll ? 'Show fewer' : `Show ${g.rest.length} more`, 'btn btn-tiny cl-games-more');
-    more.addEventListener('click', () => { me.gameAll = !me.gameAll; draw(me); update(me); });
+    more.addEventListener('click', () => { me.gameAll = !me.gameAll; draw(me); update(me); me.list.querySelector('.cl-games-more')?.focus(); });
     box.append(more);
   }
   return box;

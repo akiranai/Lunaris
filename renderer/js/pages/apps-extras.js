@@ -3,6 +3,7 @@
 // selected text stay where they are.
 import { call } from '../api.js';
 import { copyField } from '../lib/copyfield.js';
+import { focusLost, toHeading } from '../lib/focus.js';
 import { commandWords, dayMonth, diffWords, firmwareSummary, leftSummary, needsRefresh } from '../lib/updatesmodel.js';
 
 function h(tag, cls, text) {
@@ -46,7 +47,11 @@ async function showDiff(path) {
   const foot = h('div', 'dialog-foot');
   foot.append(close);
   dlg.append(foot);
-  dlg.addEventListener('close', () => dlg.remove());
+  dlg.addEventListener('close', () => {
+    dlg.remove();
+    // The list may have been drawn again meanwhile, with a new button for the same file.
+    if (focusLost()) toHeading([...document.querySelectorAll('.ap-x-list [data-key]')].find((n) => n.dataset.key === path));
+  });
   document.body.append(dlg);
   dlg.showModal();
   close.focus();

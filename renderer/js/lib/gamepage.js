@@ -35,7 +35,7 @@ const rate = (v) => `${Math.round(v)}`;
 
 function when(t) {
   const d = new Date(t * 1000);
-  return `${shortDate(t)}, ${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`;
+  return `${shortDate(t)}, ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
 /**

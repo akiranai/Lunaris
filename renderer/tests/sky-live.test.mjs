@@ -127,6 +127,39 @@ test('the sky moves in the background by default and is cancelled while hidden',
   assert.equal(s.sky.motion, 'run');
 });
 
+test('out of sight the sky stands where it is and costs nothing; back in view it goes on from there within a tenth of a second', async () => {
+  const s = await fakeSky();
+  s.dom.advance(5000);
+  const anims = [...s.dom.env.anims];
+  s.visibility.tell('away');
+  assert.equal(s.sky.motion, 'hold');
+  assert.equal(s.dom.running().length, 0);
+  const before = { ...s.sky.stats };
+  const at = anims.map((a) => a.currentTime);
+  s.dom.advance(3 * 3600_000);
+  assert.equal(s.dom.env.timers.size + s.dom.env.frames.size, 0, 'no timer and no frame waits');
+  assert.deepEqual(s.sky.stats, before, 'nothing was drawn');
+  s.visibility.tell('shown');
+  assert.equal(s.sky.motion, 'run');
+  assert.ok(anims.every((a) => s.dom.env.anims.has(a)), 'the same animations, not new ones that fade in');
+  assert.deepEqual(anims.map((a) => a.currentTime), at, 'from the same place');
+  s.dom.advance(100);
+  assert.ok(anims.every((a, i) => a.currentTime !== at[i]), 'and moving');
+});
+
+test('a style without motion, and Reduce motion, keep their still picture out of sight', async () => {
+  for (const opts of [{ style: 'still' }, { reduced: { on: true } }]) {
+    const s = await fakeSky(opts);
+    const before = { ...s.sky.stats };
+    s.visibility.tell('away');
+    s.dom.advance(3600_000);
+    assert.equal(s.dom.env.timers.size + s.dom.env.frames.size, 0);
+    s.visibility.tell('shown');
+    assert.equal(s.sky.motion, 'off');
+    assert.equal(s.sky.stats.nAurora, before.nAurora);
+  }
+});
+
 test('the parallax eases by time, so it settles as fast at 144 Hz as at 60 Hz', () => {
   const settle = (hz) => {
     let x = 0, t = 0;

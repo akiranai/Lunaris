@@ -149,7 +149,7 @@ function draw(me) {
     if (range) {
       const clear = h('button', 'btn', 'Show everything again');
       clear.type = 'button';
-      clear.addEventListener('click', () => { KEEP.pick = null; draw(me); });
+      clear.addEventListener('click', () => { KEEP.pick = null; draw(me); me.input?.focus(); });
       const top = h('div', 'chg-feel-top');
       top.append(h('h2', null, range.head), clear);
       const list = h('ul', 'chg-sum');

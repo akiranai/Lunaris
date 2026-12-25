@@ -2,6 +2,7 @@
 // opened by the backend). Names and folders are inserted with textContent only. Nothing is ticked by
 // default and a whole group can never be ticked (the backend refuses it too). Removal is the same
 // preview, confirm and trash steps as the rest of Storage, with a fresh look at the files first.
+import { focusLost, keepSpot, toHeading } from '../lib/focus.js';
 import { call } from '../api.js';
 import { bytes } from '../lib/format.js';
 import { confirm } from '../lib/dialog.js';
@@ -109,7 +110,9 @@ export function mountDupes(box, onChanged = () => {}) {
       }
       return card;
     });
+    const back = keepSpot(list);
     list.replaceChildren(...cards);
+    back();
     drawSelection();
   }
 
@@ -208,6 +211,7 @@ export function mountDupes(box, onChanged = () => {}) {
       if (me.alive) { me.groups = r.groups; me.total = r.total_groups; me.status = s; }
     } catch { /* keep what is shown */ }
     draw();
+    if (me.alive && focusLost()) toHeading(list.querySelector('input:not([disabled])') ?? choose);
   });
 
   refresh();

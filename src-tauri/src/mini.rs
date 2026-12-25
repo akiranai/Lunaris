@@ -53,11 +53,14 @@ fn saved_view(app: &AppHandle) -> crate::config::MiniView {
         .unwrap_or_default()
 }
 
-/// Which of the two windows are on screen.
+/// Which of the two windows are open.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Shown {
     pub main: bool,
     pub mini: bool,
+    /// The main window is open and nobody can see it (`onscreen`): on a workspace that no screen shows, or behind another
+    /// window in full screen. Everything rests as if it were closed, but nothing it holds is let go of.
+    pub away: bool,
 }
 
 /// Where a new reading goes.
@@ -71,14 +74,30 @@ pub enum EmitPlan {
 }
 
 impl Shown {
-    /// The sampler runs at its quick pace while either window is on screen, and drops back to
-    /// the slow hidden pace when both are away.
-    pub fn sampler_visible(self) -> bool {
+    /// Somebody can see the main window, as far as is known.
+    pub fn main_seen(self) -> bool {
+        self.main && !self.away
+    }
+
+    /// Whether there is a window that may ask for something. One that was just asked for before it went out of sight still
+    /// gets its answer.
+    pub fn open(self) -> bool {
         self.main || self.mini
     }
 
+    /// What the main window's page is told: `shown`, `away` or `hidden`.
+    pub fn word(self) -> &'static str {
+        if self.main_seen() { "shown" } else if self.main { "away" } else { "hidden" }
+    }
+
+    /// The sampler runs at its quick pace while either window is on screen, and drops back to
+    /// the slow hidden pace when both are out of sight.
+    pub fn sampler_visible(self) -> bool {
+        self.main_seen() || self.mini
+    }
+
     pub fn emit_plan(self) -> EmitPlan {
-        match (self.main, self.mini) {
+        match (self.main_seen(), self.mini) {
             (true, _) => EmitPlan::Everyone,
             (false, true) => EmitPlan::MiniOnly,
             (false, false) => EmitPlan::Nobody,
@@ -86,7 +105,7 @@ impl Shown {
     }
 }
 
-/// The two flags behind one lock. The lock is held only while the new state is handed to `apply`
+/// The flags behind one lock. The lock is held only while the new state is handed to `apply`
 /// (the sampler's flag: two atomics, nothing that calls back), so two threads cannot leave the
 /// sampler with an older answer than the flags.
 #[derive(Default)]
@@ -94,7 +113,7 @@ pub struct ViewState(Mutex<Shown>);
 
 impl ViewState {
     pub fn new(main_shown: bool) -> Self {
-        ViewState(Mutex::new(Shown { main: main_shown, mini: false }))
+        ViewState(Mutex::new(Shown { main: main_shown, ..Default::default() }))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Shown> {
@@ -107,9 +126,22 @@ impl ViewState {
 
     pub fn set_main(&self, v: bool, apply: impl FnOnce(Shown)) -> Shown {
         let mut g = self.lock();
+        // Closed or just opened, nothing is known yet. One that was open stays where it is, seen or not.
+        g.away &= v && g.main;
         g.main = v;
         apply(*g);
         *g
+    }
+
+    /// Whether the main window is out of sight while it is open. Answers whether that is new.
+    pub fn set_away(&self, v: bool, apply: impl FnOnce(Shown)) -> bool {
+        let mut g = self.lock();
+        let new = g.main && g.away != v;
+        if new {
+            g.away = v;
+            apply(*g);
+        }
+        new
     }
 
     pub fn set_mini(&self, v: bool, apply: impl FnOnce(Shown)) -> Shown {
@@ -243,7 +275,7 @@ fn set_shown(app: &AppHandle, v: bool) {
         Some(vs) => {
             vs.set_mini(v, apply);
         }
-        None => apply(Shown { main: false, mini: v }),
+        None => apply(Shown { mini: v, ..Default::default() }),
     }
 }
 
@@ -354,7 +386,7 @@ mod tests {
 
     #[test]
     fn the_sampler_is_quick_while_either_window_shows_and_slow_when_both_are_away() {
-        let s = |main, mini| Shown { main, mini }.sampler_visible();
+        let s = |main, mini| Shown { main, mini, away: false }.sampler_visible();
         assert!(s(true, false));
         assert!(s(false, true));
         assert!(s(true, true));
@@ -373,7 +405,7 @@ mod tests {
         assert!(flag.load(Ordering::SeqCst), "main still showing");
         v.set_main(false, apply);
         assert!(!flag.load(Ordering::SeqCst), "both away: slow again");
-        assert_eq!(v.get(), Shown { main: false, mini: false });
+        assert_eq!(v.get(), Shown::default());
     }
 
     #[test]
@@ -384,10 +416,35 @@ mod tests {
 
     #[test]
     fn readings_go_to_everyone_while_the_main_window_shows_and_only_to_mini_otherwise() {
-        assert_eq!(Shown { main: true, mini: true }.emit_plan(), EmitPlan::Everyone);
-        assert_eq!(Shown { main: true, mini: false }.emit_plan(), EmitPlan::Everyone);
-        assert_eq!(Shown { main: false, mini: true }.emit_plan(), EmitPlan::MiniOnly);
-        assert_eq!(Shown { main: false, mini: false }.emit_plan(), EmitPlan::Nobody);
+        assert_eq!(Shown { main: true, mini: true, away: false }.emit_plan(), EmitPlan::Everyone);
+        assert_eq!(Shown { main: true, mini: false, away: false }.emit_plan(), EmitPlan::Everyone);
+        assert_eq!(Shown { main: false, mini: true, away: false }.emit_plan(), EmitPlan::MiniOnly);
+        assert_eq!(Shown { main: false, mini: false, away: false }.emit_plan(), EmitPlan::Nobody);
+    }
+
+    #[test]
+    fn a_main_window_nobody_can_see_costs_what_a_closed_one_does() {
+        let flag = AtomicBool::new(true);
+        let apply = |s: Shown| flag.store(s.sampler_visible(), Ordering::SeqCst);
+        let quick = || flag.load(Ordering::SeqCst);
+        let v = ViewState::new(true);
+        assert!(v.set_away(true, apply) && !quick());
+        assert_eq!((v.get().word(), v.get().emit_plan(), v.get().open()), ("away", EmitPlan::Nobody, true));
+        assert!(!v.set_away(true, apply), "told once");
+        // The mini window has its own life.
+        v.set_mini(true, apply);
+        assert_eq!((quick(), v.get().emit_plan(), v.get().word()), (true, EmitPlan::MiniOnly, "away"));
+        v.set_mini(false, apply);
+        // Asked for from the tray while it is on another workspace: only the desktop knows whether it can be seen now.
+        assert_eq!(v.set_main(true, apply).word(), "away");
+        assert!(v.set_away(false, apply) && quick());
+        assert_eq!((v.get().word(), v.get().emit_plan()), ("shown", EmitPlan::Everyone));
+        // Closed while out of sight, and opened again: seen until something else is known.
+        v.set_away(true, apply);
+        assert_eq!(v.set_main(false, apply).word(), "hidden");
+        assert!(!v.set_away(true, apply) && !v.set_away(false, apply), "a closed window is closed");
+        assert_eq!(v.set_main(true, apply).word(), "shown");
+        assert!(quick());
     }
 
     #[test]

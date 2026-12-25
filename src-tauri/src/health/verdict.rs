@@ -223,8 +223,118 @@ pub fn verdict(d: &RawDrive) -> (Verdict, String) {
     }
 }
 
+/// What is wrong, taken from a `verdict`'s line of reason: one name for each trouble in it, without its numbers and
+/// without the age of the reading. More of the same has the same name, anything else another one.
+pub fn troubles(reason: &str) -> Vec<String> {
+    const WARNING: &str = "the drive reports a critical warning (";
+    let name = |part: &str| {
+        let words = part.split_whitespace().map(|w| w.trim_matches(|c: char| c.is_ascii_digit() || c == '%'));
+        let one = |w| match w {
+            "errors" => "error",
+            "sectors" => "sector",
+            "minutes" => "minute",
+            w => w,
+        };
+        words.filter(|w| !w.is_empty()).map(one).collect::<Vec<&str>>().join(" ")
+    };
+    let mut out: Vec<String> = Vec::new();
+    for part in reason.split("; ").filter(|p| !p.starts_with("this reading is ")) {
+        match part.strip_prefix(WARNING).and_then(|w| w.strip_suffix(')')) {
+            Some(flags) => out.extend(flags.split(", ").map(|f| format!("warning: {f}"))),
+            None => out.push(name(part)),
+        }
+    }
+    out
+}
+
+/// The troubles of `now` that `known` does not have. One of the drive's own checks that failed in the past, fails or has
+/// recovered is one trouble: many a drive has a temperature check that does so on every warm day, and a check that matters
+/// makes the drive say that it is failing.
+pub fn fresh(known: &[String], now: &[String]) -> Vec<String> {
+    let own_check = |t: &String| t.starts_with("one of its own health checks ");
+    now.iter().filter(|t| !known.contains(t) && !(own_check(t) && known.iter().any(own_check))).cloned().collect()
+}
+
+/// This trouble is known from the numbers a drive gives on a call of their own (see `DriveHealth::partial`): without them
+/// it is not over.
+pub fn of_numbers(trouble: &str) -> bool {
+    trouble.starts_with("warning: ") || ["rated life", "spare space", "media error", "critical temperature", "too hot right now"].iter().any(|w| trouble.contains(w))
+}
+
+/// The same line of reason with these troubles first; the age of the reading stays last.
+pub fn first(reason: &str, these: &[String]) -> String {
+    let mut parts: Vec<&str> = reason.split("; ").collect();
+    parts.sort_by_key(|p| if p.starts_with("this reading is ") { 2 } else { u8::from(!troubles(p).iter().any(|t| these.contains(t))) });
+    parts.join("; ")
+}
+
 #[cfg(test)]
 mod tests {
+    /// Every trouble a drive can report, alone and in pairs: each has a name of its own, whatever its numbers are.
+    #[test]
+    fn every_trouble_has_a_name_of_its_own_that_no_number_changes() {
+        type Set = fn(&mut RawDrive, u64);
+        type Change = dyn Fn(&mut RawDrive, u64);
+        type Trouble = (&'static str, Box<Change>);
+        fn boxed(f: Set) -> Box<Change> {
+            Box::new(f)
+        }
+        let warn = |d: &mut RawDrive, w: &str| d.critical_warnings.get_or_insert_with(Vec::new).push(w.into());
+        // Two numbers of the same trouble each time: 0 and 1.
+        let all: Vec<Trouble> = {
+            let mut v: Vec<Trouble> = vec![
+                ("failing", boxed(|d, _| d.failing = Some(true))),
+                ("media errors", boxed(|d, n| d.media_errors = Some(1 + n * 41))),
+                ("spare at its limit", boxed(|d, n| (d.spare_pct, d.spare_threshold_pct) = (Some(9 + n as u8), Some(10)))),
+                ("spare low", boxed(|d, n| (d.spare_pct, d.spare_threshold_pct) = (Some(15 + n as u8), Some(10)))),
+                ("wear", boxed(|d, n| d.wear_pct = Some(80 + n as u8 * 7))),
+                ("bad sectors", boxed(|d, n| d.bad_sectors = Some(1 + n * 4))),
+                ("own check failing", boxed(|d, n| d.attributes_failing = Some(1 + n))),
+                ("own check failed once", boxed(|d, n| d.attributes_failed_in_past = Some(1 + n))),
+                ("critical temperature", boxed(|d, n| d.critical_temp_minutes = Some(1 + n * 9))),
+            ];
+            for w in ["temperature", "spare", "degraded", "readonly", "volatile_mem", "pmr_readonly", "new_flag"] {
+                v.push((w, Box::new(move |d, _| warn(d, w))));
+            }
+            for t in ["fatal", "error_unknown", "error_electrical", "error_servo", "error_read", "error_handling"] {
+                v.push((t, Box::new(move |d, _| d.selftest = Some(t.into()))));
+            }
+            v
+        };
+        let base = || RawDrive { has_health: true, ..Default::default() };
+        let named = |d: &RawDrive| troubles(&verdict(d).1);
+        let mut names = std::collections::BTreeMap::new();
+        for (what, set) in &all {
+            let of = |n: u64, age: Option<u64>| {
+                let mut d = RawDrive { reading_age_days: age, ..base() };
+                set(&mut d, n);
+                named(&d)
+            };
+            let name = of(0, None);
+            assert_eq!(name.len(), 1, "{what}: {name:?}");
+            assert_eq!((&of(1, None), &of(0, Some(9)), &of(1, Some(12))), (&name, &name, &name), "{what}: other numbers, an older reading");
+            assert!(names.insert(name[0].clone(), what).is_none(), "{what} has the name of another one: {name:?}");
+        }
+        assert_eq!(names.len(), 22);
+        // What a drive says without the call for its numbers.
+        let told = |n: &String| ["self-test", "own health checks", "bad sector", "says it is failing"].iter().any(|w| n.contains(w));
+        assert!(names.keys().all(|n| of_numbers(n) != told(n)), "{names:?}");
+        // Together they are both, unless the worse one is all that is said.
+        for (i, (a, set_a)) in all.iter().enumerate() {
+            for (b, set_b) in &all[i + 1..] {
+                let (mut one, mut two, mut both) = (base(), base(), base());
+                set_a(&mut one, 0);
+                set_b(&mut two, 0);
+                set_a(&mut both, 0);
+                set_b(&mut both, 0);
+                let apart: std::collections::BTreeSet<String> = named(&one).into_iter().chain(named(&two)).collect();
+                let together = named(&both);
+                assert!(!together.is_empty() && together.iter().all(|t| apart.contains(t)), "{a} and {b}: {together:?}");
+            }
+        }
+        assert_eq!(troubles("no warnings, no errors, 6 % of its rated life used").len(), 1, "never without a name");
+    }
+
     use super::*;
 
     fn nvme() -> RawDrive {
@@ -246,6 +356,20 @@ mod tests {
     }
     fn v(d: &RawDrive) -> Verdict {
         verdict(d).0
+    }
+
+    #[test]
+    fn a_new_trouble_is_named_first_and_a_check_that_comes_and_goes_is_one() {
+        let drive = |r: RawDrive| verdict(&RawDrive { reading_age_days: Some(9), ..r }).1;
+        let worn = RawDrive { wear_pct: Some(85), ..nvme() };
+        let both = drive(RawDrive { selftest: Some("error_read".into()), ..worn.clone() });
+        let new = fresh(&troubles(&drive(worn)), &troubles(&both));
+        assert_eq!(new, ["its last self-test failed (some data could not be read)"]);
+        assert_eq!(first(&both, &new), "its last self-test failed (some data could not be read); 85 % of its rated life used; this reading is 9 days old");
+        assert!(fresh(&new, &new).is_empty());
+        let (failing, past) = (RawDrive { attributes_failing: Some(1), ..sata() }, RawDrive { attributes_failed_in_past: Some(1), ..sata() });
+        let (failing, past) = (troubles(&drive(failing)), troubles(&drive(past)));
+        assert_eq!((fresh(&failing, &past).len(), fresh(&past, &failing).len(), fresh(&new, &past).len(), fresh(&new, &failing).len()), (0, 0, 1, 1));
     }
 
     #[test]

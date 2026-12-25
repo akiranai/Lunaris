@@ -41,3 +41,20 @@ export function backToAutomatic(t, row) {
   const { own_notice, own_alarm, ...rest } = t;
   return { ...rest, notice: row.came_with[0], alarm: row.came_with[1] };
 }
+
+/**
+ * The two levels in use right now. `saved` is newer than `row` for a moment after each save, so of a level the owner set
+ * (also one that an older version saved without saying so) the saved number counts, and only an automatic one is the row's.
+ */
+export function inUse(saved, row) {
+  const own = (prop, i) => !row || saved[`own_${prop}`] || saved[prop] !== row.came_with[i];
+  return { notice: own('notice', 0) ? saved.notice : row.notice, alarm: own('alarm', 1) ? saved.alarm : row.alarm };
+}
+
+export const WRONG_ORDER = '"Not good" has to be higher than "Worth a look".';
+
+/** The owner typed `value` into one of a level's two fields: all that is typed and not saved yet, and whether it may be saved. */
+export function typedPair(shown, pending, prop, value) {
+  const typed = { ...pending, [prop]: value };
+  return { typed, wrong: (typed.notice ?? shown.notice) >= (typed.alarm ?? shown.alarm) };
+}

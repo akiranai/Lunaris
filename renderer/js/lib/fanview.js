@@ -2,12 +2,11 @@
 // next to from its name; the window never states it as a fact. Also the buttons of Advice's "stopped" card.
 import { temp } from './format.js';
 
-/** One button for each fan of a "stopped" card that may be left alone for good, and what is asked before it is. */
+/** One button for each fan of a "stopped" card that may rest (unplugged, or still on purpose), and what is asked before it is left alone. */
 export function restButtons(card) {
-  const fans = card?.fans ?? [];
-  return fans.map((f) => ({
+  return (card?.fans ?? []).map((f) => ({
     id: f.id,
-    label: fans.length === 1 ? 'This fan may stand still' : `"${f.name}" may stand still`,
+    label: f.button,
     tip: `Lunaris no longer mentions ${f.name} unless ${f.again}. You can bring it back in Settings.`,
     title: `Leave ${f.name} alone?`,
     question: `Lunaris will not warn about ${f.name} any more, even if it breaks, unless ${f.again}.`,

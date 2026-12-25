@@ -162,11 +162,12 @@ export function installFakeDom({ width = 1700, height = 1000, focused = true, se
 export async function fakeSky({ style = 'aurora', reduced = { on: false }, ...dom } = {}) {
   const dom2 = installFakeDom(dom);
   const { startSky } = await import('../js/lib/sky.js');
+  const { createVisibility } = await import('../js/lib/visibility.js');
   const canvas = new FakeElement(dom2.env, 'canvas');
   dom2.body.append(canvas);
   const reduceFns = [];
-  const visibility = { hidden: false, subscribe() {} };
+  const visibility = createVisibility();
   const sky = startSky(canvas, { visibility, reduced: () => reduced.on, onReduce: (fn) => reduceFns.push(fn), area: dom2.page, style });
   const setReduced = (v) => { reduced.on = v; for (const fn of reduceFns) fn(); };
-  return { dom: dom2, sky, canvas, setReduced };
+  return { dom: dom2, sky, canvas, setReduced, visibility };
 }

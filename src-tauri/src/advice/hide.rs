@@ -35,7 +35,7 @@ pub const KINDS: [(&str, &str); 35] = [
     ("snapshots", "Many or large snapshots"),
     ("autostart", "Start with the PC does nothing here"),
     ("start_line", "Lunaris does not start with the PC"),
-    ("fan_stopped", "A fan reads 0 while its part is hot"),
+    ("fan_stopped", "A fan that stands still"),
     ("fan_loud", "A fan runs near full speed while everything is cool"),
     ("updates_waiting", "Updates have been waiting a while"),
     ("after_update", "What changed after an update"),
@@ -78,21 +78,27 @@ pub fn not_now_s(kind: &str, level: u8) -> i64 {
     if day_only(kind, level) { DAY_S } else { NOT_NOW_S }
 }
 
+/// Most things kept that one hidden card spoke of.
+const ABOUT_KEPT: usize = 64;
+
 /// The hidden kinds: when each shows again, and how bad it was when hidden.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Hidden {
     pub until: BTreeMap<String, i64>,
     pub level: BTreeMap<String, u8>,
+    /// What the card spoke of. Not there for a kind that says nothing of it, nor when an older version hid it.
+    pub about: BTreeMap<String, Vec<String>>,
 }
 
 impl Hidden {
     pub fn from_state(st: &State) -> Hidden {
-        Hidden { until: st.advice_hidden.clone(), level: st.advice_hidden_level.clone() }
+        Hidden { until: st.advice_hidden.clone(), level: st.advice_hidden_level.clone(), about: st.advice_hidden_about.clone() }
     }
 
     pub fn write_to(&self, st: &mut State) {
         st.advice_hidden = self.until.clone();
         st.advice_hidden_level = self.level.clone();
+        st.advice_hidden_about = self.about.clone();
     }
 
     /// "Not now" (a day or 30 days), or with `for_good` "Don't suggest this".
@@ -107,13 +113,22 @@ impl Hidden {
         }
         let until = if for_good { FOR_GOOD } else { now_s.saturating_add(not_now_s(kind, level)) };
         self.until.insert(kind.to_string(), until);
-        self.level.insert(kind.to_string(), level.max(1));
+        self.level.insert(kind.to_string(), level);
+        self.about.remove(kind);
         Ok(())
+    }
+
+    /// The hidden card spoke of these, as the window showed it.
+    pub fn spoke_of(&mut self, kind: &str, ids: Vec<String>) {
+        if self.until.contains_key(kind) && !ids.is_empty() {
+            self.about.insert(kind.to_string(), ids.into_iter().take(ABOUT_KEPT).collect());
+        }
     }
 
     pub fn show_again(&mut self, kind: &str) {
         self.until.remove(kind);
         self.level.remove(kind);
+        self.about.remove(kind);
     }
 
     /// Drops expired entries and kinds this version does not know (and for-good entries of safety kinds).
@@ -123,12 +138,18 @@ impl Hidden {
         self.until.retain(|k, until| known(k) && *until > now_s && !(safety(k) && *until == FOR_GOOD));
         let keep = &self.until;
         self.level.retain(|k, _| keep.contains_key(k));
+        self.about.retain(|k, _| keep.contains_key(k));
         before != (self.until.len(), self.level.len())
     }
 
     /// Hidden now, and not worse than when it was hidden (`severity` 1 is the usual case).
     pub fn is_hidden(&self, kind: &str, now_s: i64, severity: u8) -> bool {
         self.until.get(kind).is_some_and(|until| *until > now_s) && severity <= self.level.get(kind).copied().unwrap_or(1)
+    }
+
+    /// This card is hidden: no worse than it was, and it speaks of nothing that it did not speak of then.
+    pub fn hides(&self, card: &super::Card, now_s: i64) -> bool {
+        self.is_hidden(card.kind, now_s, card.severity) && self.about.get(card.kind).is_none_or(|then| card.about.iter().all(|id| then.contains(id)))
     }
 }
 

@@ -22,6 +22,7 @@ fn full() -> Gathered {
         battery: Some(vec![crate::batterylog::Evening { key: "hidpp_battery_0".into(), label: "Example Mouse".into(), level: 28, t_low_s: NOW + 3600, per_day: 31.0, cycle_s: NOW - DAY }]),
         start_line: Some(StartLineFact { line: Some("hl.exec_cmd(\"~/bin/example --hidden\")".into()), includes_unread: false }),
         crashes: Some(vec![("example-app".into(), "SIGSEGV".into()); 3]),
+        fans: Some(crate::advice::fanwatch::FanFact { stopped: vec![crate::advice::fanwatch::StoppedFan { id: "board/fan3".into(), label: "Fan 3".into(), part: "the processor".into(), temp_c: 45.0, named: false, very_hot: false, at_top: false, long_rest: false, again: ("the processor", 92.0), hot: false, always: true, last_day: None }], loud: vec![] }),
         ..Default::default()
     }
 }
@@ -40,11 +41,12 @@ fn strip(g: &mut Gathered, need: &str) {
         "battery" => g.battery = None,
         "start_line" => g.start_line = None,
         "crashes" => g.crashes = None,
+        "fans" => g.fans = None,
         other => panic!("a fact this test cannot remove: {other}"),
     }
 }
 
-const WANTED: [&str; 13] = ["service_failed", "log_errors", "crash_loop", "drive_full", "slow_start", "updates_waiting", "hot_hour", "temp_trend", "memory_pressure", "game_hotter", "game_slower", "battery_evening", "start_line"];
+const WANTED: [&str; 14] = ["service_failed", "log_errors", "crash_loop", "drive_full", "slow_start", "updates_waiting", "hot_hour", "temp_trend", "memory_pressure", "game_hotter", "game_slower", "battery_evening", "start_line", "fan_stopped"];
 
 #[test]
 fn every_situation_in_the_brief_has_an_entry_and_every_entry_is_a_real_card_kind() {
@@ -332,4 +334,24 @@ fn the_service_failed_guide_keeps_its_steps_in_order() {
     let guide = guide_for("service_failed", &g.facts(), NOW).unwrap();
     let kinds: Vec<&str> = guide.view().steps.iter().map(|s| s.kind).collect();
     assert_eq!(kinds, ["open_page", "copy_command", "copy_command", "do_action", "open_page"]);
+}
+
+#[test]
+fn the_guide_of_a_fan_speaks_of_the_button_only_when_the_card_has_it() {
+    let words = |change: fn(&mut crate::advice::fanwatch::StoppedFan), n: usize| {
+        // With `n` above ten: one of the processor's in the heat, beside a cool one.
+        let mut g = full();
+        let f = g.fans.as_mut().unwrap();
+        change(&mut f.stopped[0]);
+        f.stopped = vec![f.stopped[0].clone(); n.min(2)];
+        if n > 10 {
+            (f.stopped[0].hot, f.stopped[0].named) = (true, true);
+        }
+        guide_for("fan_stopped", &g.facts(), NOW).unwrap().explanation
+    };
+    assert!(words(|_| (), 1).contains("press \"It may rest\""));
+    assert!(words(|_| (), 2).contains("press \"may rest\" for it"));
+    assert!(words(|_| (), 11).contains("If you unplugged Fan 3, or it is meant to rest now, press \"may rest\" for it"));
+    let hot = words(|f| (f.hot, f.named, f.temp_c) = (true, true, 80.0), 1);
+    assert!(!hot.contains("may rest") && hot.contains("worn out"), "{hot}");
 }

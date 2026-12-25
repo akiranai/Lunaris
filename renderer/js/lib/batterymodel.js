@@ -3,6 +3,8 @@
 
 export const DAY = 86400;
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+import { timeOfDay } from './format.js';
+
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 export const NO_DEVICES = 'No connected device tells this computer its battery level right now. Many wireless devices never do; one that does is listed here by itself.';
@@ -17,7 +19,7 @@ export const HOW = `${NOTED} These are guesses from past readings, not measureme
 export const OWN_HOW = `${NOTED} The time left is worked out from the power used in the last minutes.`;
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
-const clock = (d) => `${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`;
+const clock = (d) => timeOfDay(d.getTime() / 1000);
 
 // A reading (`percent`, `status`) and a row of the battery log (`level`, `charging`) are read alike.
 const pctOf = (b) => b.percent ?? b.level ?? null;

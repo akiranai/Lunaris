@@ -4,10 +4,13 @@
 // the devices that are connected but do not tell their level.
 // Read-only. Device names come from the system and go in with textContent only. It asks when it opens, when
 // another device is chosen, and once a minute while it is open and the window shows.
+import { showFailed } from '../lib/readfail.js';
 import { call } from '../api.js';
 import { everyWhileShown } from '../lib/visibility.js';
 import { NO_DEVICES, HOW, OWN_HOW, batteriesTitle, chargeLines, chartModel, deviceLine, isLow, levelText, limitText, noChartText, perChargeText, pickDevice, projectionText, shortDate, sortBatteries, wearText } from '../lib/batterymodel.js';
 import { drawUnlisted, unlistedBox } from '../lib/batteryrows.js';
+import { keepRows } from '../lib/keeprows.js';
+import { patch } from '../lib/patch.js';
 
 const NS = 'http://www.w3.org/2000/svg';
 const REFRESH_MS = 60_000;
@@ -49,39 +52,37 @@ export function openBatteryDialog(key = null) {
   const chargesList = h('ul', 'bat-charges');
   const how = h('p', 'muted bat-how', HOW);
   const unlisted = unlistedBox();
+  const failed = h('div');
   const foot = h('div', 'dialog-foot');
   const closeBtn = h('button', 'btn', 'Close');
   closeBtn.type = 'button';
   foot.append(closeBtn);
-  dlg.append(title, chooser, line, box, per, proj, chargesHead, chargesList, how, unlisted, foot);
+  dlg.append(title, chooser, failed, line, box, per, proj, chargesHead, chargesList, how, unlisted, foot);
 
-  const st = { rows: [], key, hist: null, chooserKey: '', picks: [], chartKey: '', busy: false, alive: true };
+  const st = { rows: [], key, hist: null, chartKey: '', busy: false, alive: true };
 
   function drawChooser() {
-    // The buttons are rebuilt only when the list of devices changed, so the one with the focus keeps it.
-    const k = JSON.stringify(st.rows.map((r) => r.key));
-    if (k !== st.chooserKey) {
-      st.chooserKey = k;
-      st.picks = st.rows.map((r) => {
-        const b = h('button', 'pick');
-        const level = h('span', 'bat-pick-level');
-        const name = document.createTextNode('');
-        b.type = 'button';
-        b.append(name, level);
-        b.addEventListener('click', () => { st.key = r.key; st.hist = null; load(); });
-        return { b, name, level };
-      });
-      chooser.replaceChildren(...st.picks.map((p) => p.b));
-      chooser.hidden = st.rows.length < 2;
-    }
-    st.rows.forEach((r, i) => {
-      const { b, name, level } = st.picks[i];
-      setText(name, r.label);
-      setText(level, r.present ? levelText(r) : 'not seen lately');
-      level.classList.toggle('is-low', r.present && isLow(r));
-      b.classList.toggle('on', r.key === st.key);
-      b.setAttribute('aria-pressed', String(r.key === st.key));
-    });
+    // A button per device, kept while the levels change or the order does, so the one with the keyboard keeps it.
+    keepRows(chooser, st.rows.map((r) => [r.key, () => chooserButton(r.key), (b) => fillChooser(b, r)]));
+    chooser.hidden = st.rows.length < 2;
+    st.rows.forEach((r, i) => fillChooser(chooser.children[i], r));
+  }
+
+  function chooserButton(key) {
+    const b = h('button', 'pick');
+    b.type = 'button';
+    b.append(document.createTextNode(''), h('span', 'bat-pick-level'));
+    b.addEventListener('click', () => { st.key = key; st.hist = null; load(); });
+    return b;
+  }
+
+  function fillChooser(b, r) {
+    const [name, level] = b.childNodes;
+    setText(name, r.label);
+    setText(level, r.present ? levelText(r) : 'not seen lately');
+    level.classList.toggle('is-low', r.present && isLow(r));
+    b.classList.toggle('on', r.key === st.key);
+    b.setAttribute('aria-pressed', String(r.key === st.key));
   }
 
   function drawChart(hist) {
@@ -112,6 +113,10 @@ export function openBatteryDialog(key = null) {
     const row = st.rows.find((r) => r.key === st.key);
     drawChooser();
     setText(title, batteriesTitle(st.rows));
+    // Devices that could not be read are not "no devices"; a chart that could not be read is not "reading the log".
+    if (st.failed) showFailed(failed, load);
+    else failed.replaceChildren();
+    line.hidden = st.failed;
     how.hidden = !hist;
     box.hidden = !hist;
     if (!hist) {
@@ -120,7 +125,7 @@ export function openBatteryDialog(key = null) {
       setText(per, none ?? '');
       box.replaceChildren();
       for (const n of [proj, chargesHead]) setText(n, '');
-      chargesList.replaceChildren();
+      patch(chargesList, []);
       st.chartKey = '';
       return;
     }
@@ -134,7 +139,7 @@ export function openBatteryDialog(key = null) {
     setText(how, own ? OWN_HOW : HOW);
     const c = chargeLines(hist);
     setText(chargesHead, c.head);
-    chargesList.replaceChildren(...c.lines.map((t) => h('li', null, t)));
+    patch(chargesList, c.lines.map((t) => h('li', null, t)));
   }
 
   async function load() {
@@ -145,11 +150,13 @@ export function openBatteryDialog(key = null) {
       if (!st.alive) return;
       st.rows = sortBatteries(Array.isArray(rows) ? rows : []);
       drawUnlisted(unlisted, silent);
+      st.failed = false;
       st.key = pickDevice(st.rows, st.key);
       st.hist = st.rows.some((r) => r.key === st.key && r.chart) ? await call('battery_history', { key: st.key }) : null;
     } catch (e) {
       console.error(e);
       st.hist = null;
+      st.failed = true;
     } finally {
       st.busy = false;
     }

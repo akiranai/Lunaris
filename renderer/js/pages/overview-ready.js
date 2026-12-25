@@ -1,6 +1,7 @@
 // "Ready to play?": a small dialog that lists what could get in a game's way (memory under pressure, a heavy
 // background job, a nearly full drive, a hot part, the biggest programs), each with a link to the page that deals
 // with it. It changes nothing. Opened from the Overview header or from the tray menu.
+import { focusLost, keepSpot, toHeading } from '../lib/focus.js';
 import { call } from '../api.js';
 import { readyView } from '../lib/readymodel.js';
 
@@ -48,6 +49,8 @@ export function openReady() {
     const v = readyView(r);
     verdict.textContent = v.title;
     verdict.className = `ready-verdict${v.clear ? ' clear' : ''}`;
+    const held = list.contains(document.activeElement);
+    const back = keepSpot(list);
     list.replaceChildren(...v.items.map((it) => {
       const li = h('li', 'ready-item');
       const a = h('a', 'ready-link', it.label);
@@ -68,6 +71,9 @@ export function openReady() {
       }
       return li;
     }));
+    back();
+    // What was acted on is no longer a finding.
+    if (held && focusLost()) toHeading(again);
   }
 
   again.addEventListener('click', run);

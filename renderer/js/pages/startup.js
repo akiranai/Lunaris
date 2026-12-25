@@ -5,6 +5,7 @@
 // textContent only.
 import { call } from '../api.js';
 import { confirm } from '../lib/dialog.js';
+import { focusLost, keepSpot, toHeading } from '../lib/focus.js';
 import { troubleBanner } from '../lib/trouble.js';
 import { visibility } from '../lib/visibility.js';
 import { dur, stages, sentences, costText } from '../lib/startuptime.js';
@@ -42,19 +43,21 @@ export async function mount(el) {
   el.append(root);
   const me = (S = { alive: true, root, msg, undo, body, info: null, busy: false, open: new Set() });
   // Coming back to the window: look again (nothing here runs while it is hidden).
-  me.off = visibility.subscribe((hidden) => { if (!hidden && S === me && !me.busy) load(me); });
+  me.off = visibility.subscribe((hidden) => { if (!hidden && S === me && !me.busy) load(me, true); });
   troubleBanner().then((b) => { if (b && S === me) root.querySelector('h1').after(b); });
   await load(me);
 }
 
-async function load(me) {
+/** `back`: the window came back into view. The page then stands as it was left unless something really changed. */
+async function load(me, back = false) {
   try {
     const info = await call('startup_info');
-    if (S !== me) return;
+    if (S !== me || (back && (me.busy || JSON.stringify(info) === JSON.stringify(me.info)))) return;
     me.info = info;
     draw(me);
   } catch (e) {
     if (S !== me) return;
+    me.info = null;
     me.body.replaceChildren(h('p', 'muted', String(e)));
   }
 }
@@ -66,8 +69,13 @@ function say(me, text, bad = false) {
 
 function draw(me) {
   const i = me.info;
+  // The switch or button that had the keyboard is built anew: it gets the keyboard again. Undo goes when it has run.
+  const back = keepSpot(me.body);
+  const undoHeld = me.undo.contains(document.activeElement);
   me.body.replaceChildren(strip(i.boot), desktopGroup(i.desktop), servicesGroup(me, i.services), autostartGroup(me, i.autostart), systemGroup(me, i.system));
   drawUndo(me);
+  back();
+  if (undoHeld && focusLost()) toHeading(me.undo.querySelector('button') ?? me.root.querySelector('h1'));
 }
 
 function drawUndo(me) {

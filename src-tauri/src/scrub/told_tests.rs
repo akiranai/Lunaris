@@ -419,3 +419,47 @@ fn a_file_system_on_two_drives_adds_up_and_each_copy_is_a_place_of_its_own() {
     r.checks.refresh(T + 3 * MONTH + 600, true);
     assert_eq!(r.checks.report().checks[0].last.as_ref().unwrap().end, End::Failed);
 }
+
+#[test]
+fn a_place_without_a_name_that_was_found_clean_and_is_damaged_again_is_told_again() {
+    // One place, for which the kernel names no file, or a check of everything that finds nothing.
+    let check = |s: i64, counted: Option<u64>| {
+        let mut l = Log::default();
+        l.began(0.0, 1);
+        if let Some(n) = counted {
+            l.place(9.0, 4096, true).counted(9.0, n);
+        }
+        l.ended(300.0, 1, 0);
+        later(l, s)
+    };
+    let told = |r: &Room, n: i64| r.look(T + n * MONTH + 600).contains("found 1 damaged place");
+    let start = || {
+        let pc = Pc::new();
+        pc.counter(0);
+        Room::with(pc, ran(0.0, 300.0, 0))
+    };
+    // Lunaris looked after each of them.
+    let r = start();
+    r.pc.says(check(MONTH, Some(1)));
+    r.pc.counter(1);
+    assert!(told(&r, 1));
+    r.pc.says(check(2 * MONTH, None));
+    assert!(!told(&r, 2));
+    r.pc.says(check(3 * MONTH, Some(2)));
+    r.pc.counter(2);
+    assert!(told(&r, 3), "new damage at the same place");
+    // It was closed or the drive was away in between: both are read at once, and the first is told after the second.
+    let r = start();
+    r.pc.says(check(MONTH, Some(1)));
+    r.pc.says(check(2 * MONTH, None));
+    r.pc.counter(1);
+    assert!(told(&r, 2), "it was damaged, and nobody was told yet");
+    assert!(!told(&r, 2), "once");
+    r.pc.says(check(3 * MONTH, Some(2)));
+    r.pc.counter(2);
+    assert!(told(&r, 3), "new damage at the same place");
+    // The same damage met once more after that is no news.
+    r.pc.says(check(4 * MONTH, Some(3)));
+    r.pc.counter(3);
+    assert!(!told(&r, 4));
+}

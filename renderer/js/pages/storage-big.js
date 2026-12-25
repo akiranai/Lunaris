@@ -5,6 +5,7 @@
 import { call } from '../api.js';
 import { bytes } from '../lib/format.js';
 import { confirm } from '../lib/dialog.js';
+import { focusLost, keepSpot, toHeading } from '../lib/focus.js';
 import { everyWhileShown } from '../lib/visibility.js';
 import { LISTS, NOTE_LARGEST, staleWords, bigRowView, toggleSet, selectionLine, batchOutcome, previewLine } from '../lib/bigmodel.js';
 
@@ -87,7 +88,9 @@ export function mountBig(box, onChanged = () => {}) {
       row.append(lab, text, h('span', 'num big-size', m.size), h('span', 'muted big-when', m.when), open);
       return row;
     });
+    const back = keepSpot(rows);
     rows.replaceChildren(...nodes);
+    back();
   }
 
   async function load() {
@@ -148,6 +151,8 @@ export function mountBig(box, onChanged = () => {}) {
     me.busy = false;
     me.picked = new Set();
     await load();
+    // The moved files are gone: the keyboard goes on in the list.
+    if (me.alive && focusLost()) toHeading(rows.querySelector('input') ?? tabFor[me.list]);
     if (moved) onChanged();
   });
 

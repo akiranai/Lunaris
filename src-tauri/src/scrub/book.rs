@@ -207,6 +207,7 @@ impl Kept {
             if !f.more {
                 let here: BTreeSet<_> = still.iter().chain(&f.repaired).map(Place::at).collect();
                 self.told.retain(|p| here.contains(&p.at()));
+                self.fresh.iter_mut().filter(|p| !here.contains(&p.at())).for_each(|p| p.gone = true);
             }
         }
         (self.still, self.last) = (still, Some(c));
@@ -281,7 +282,7 @@ impl Kept {
         }
         if told {
             let fresh = std::mem::take(&mut self.fresh);
-            put(&mut self.told, fresh.into_iter());
+            put(&mut self.told, fresh.into_iter().filter(|p| !p.gone));
             (self.own, self.odd, self.io) = (false, false, false);
         }
     }

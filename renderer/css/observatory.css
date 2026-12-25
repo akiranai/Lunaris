@@ -134,17 +134,6 @@ body {
   .sidebar { padding: 14px 16px 12px; gap: 10px; }
   .nav-groups { gap: 8px; }
 }
-/* Narrow windows: the sidebar stacks above the content, its groups side by side. */
-@media (max-width: 800px) {
-  .shell { flex-direction: column; height: auto; min-height: 100vh; }
-  .sidebar { width: auto; border-right: 0; border-bottom: 1px solid var(--divider); padding: 16px; gap: 12px; overflow: visible; }
-  .nav-groups { flex-direction: row; flex-wrap: wrap; gap: 8px 18px; }
-  .nav-group { flex: 1 1 160px; }
-  .sidebar a { min-height: 40px; }
-  .side-uptime { margin-top: 0; flex-direction: row; align-items: baseline; gap: 10px; padding: 8px 12px; }
-  #page { overflow: visible; }
-}
-
 /* `position: relative`: the page area is the containing block of everything absolutely placed on a
    page. Without it a visually hidden control (a switch's checkbox) found its containing block in
    the shell, outside this scroller, and pushed the whole window past its bottom: Settings scrolled
@@ -525,10 +514,14 @@ button.ov-gauge:focus-visible { outline: 2px solid color-mix(in srgb, var(--part
   .ov-right.fit-1 .ov-fan-near, .ov-right.fit-1 .ov-temps-note { display: none; }
   .ov-right.fit-1 .ov-trows { gap: 7px; }
   .ov-right.fit-1 .ov-heat { gap: 12px; }
-  .ov-right.fit-2 .ov-trows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 18px; }
-  .ov-right.fit-2 .ov-trow { grid-template-columns: minmax(0, 1fr) auto; gap: 3px 8px; }
-  .ov-right.fit-2 .ov-tbar { grid-column: 1 / -1; grid-row: 2; height: 4px; }
-  .ov-right.fit-2 .ov-tval { grid-column: 2; grid-row: 1; }
+  /* Two columns only where a name fits beside its number (24 em: about 340 pixels). */
+  .ov-temps { container: temps / inline-size; }
+  @container temps (min-width: 24em) {
+    .ov-right.fit-2 .ov-trows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 18px; }
+    .ov-right.fit-2 .ov-trow { grid-template-columns: minmax(0, 1fr) auto; gap: 3px 8px; }
+    .ov-right.fit-2 .ov-tbar { grid-column: 1 / -1; grid-row: 2; height: 4px; }
+    .ov-right.fit-2 .ov-tval { grid-column: 2; grid-row: 1; }
+  }
   .ov-right.fit-3 .ov-fan { flex-direction: row; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 6px; padding: 7px 10px; }
   .ov-right.fit-3 .ov-fan-bar { flex: 1 0 100%; }
   .ov-right.fit-3 .ov-fans { gap: 8px; }
@@ -2386,7 +2379,7 @@ div.msgs-row:hover { background: none; }
 .quiet-times { margin: 12px 0 10px; }
 
 /* The smallest window: every page of the menu in view. */
-@media (max-height: 680px) and (min-width: 801px) {
+@media (max-height: 680px) and (min-width: 800px) {
   .sidebar { padding: 12px 16px 10px; gap: 6px; }
   .nav-groups { gap: 6px; padding-top: 5px; }
   .nav-group { gap: 1px; }
@@ -2395,3 +2388,232 @@ div.msgs-row:hover { background: none; }
   .side-uptime { flex-direction: row; align-items: baseline; justify-content: space-between; padding: 6px 12px; }
   .side-uptime-val { font-size: calc(14px * var(--fs)); }
 }
+
+/* ---- Version 13: keyboard, refresh and words ---- */
+/* The page takes the keyboard so that it can be scrolled; no frame is drawn round it. */
+#page:focus { outline: none; }
+/* A heading or a row the keyboard was sent to, when what it was on is gone. */
+#page [tabindex='-1']:focus { outline: none; }
+/* A button that waits for its answer looks as a switched-off one does, and keeps the keyboard. */
+.btn[aria-disabled='true'] { opacity: 0.45; cursor: default; }
+.ap-rows > .ap-empty { column-span: all; }
+/* "Could not read this just now.", with its button. */
+.read-failed { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 8px 0; }
+.read-failed p { margin: 0; }
+.hist-failed, .ov-failed { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; pointer-events: none; }
+.hist-failed > *, .ov-failed > * { pointer-events: auto; }
+.hist-failed:empty, .ov-failed[hidden] { display: none; }
+.read-failed { grid-column: 1 / -1; flex: 1 0 100%; }
+/* Settings: a pair of levels typed in the wrong order, under its two fields. */
+.alert-grid > .order-line { grid-column: 3 / -1; margin: -6px 0 0; color: var(--accent-text); }
+
+/* ================= Window sizes (version 13) ================= */
+
+/* ---------- The menu as a strip of icons, in windows under 800 px ----------
+   The page scrolls beside it, as in a large window. The name of an entry is written beside its icon by a script
+   (js/lib/strip.js), since a strip that scrolls cuts off whatever sticks out of it. */
+.nav-name { position: fixed; z-index: 2; padding: 5px 11px; border-radius: 9px; border: 1px solid var(--edge-hover); background: var(--panel); color: var(--text); font-size: calc(13.5px * var(--fs)); line-height: 1.4; white-space: nowrap; box-shadow: 0 6px 22px color-mix(in srgb, var(--bg) 70%, transparent); pointer-events: none; }
+.nav-name[hidden] { display: none; }
+@media (max-width: 799.98px) {
+  .sidebar { width: 56px; padding: 12px 0 0; gap: 8px; overflow: hidden; }
+  .brand { justify-content: center; padding: 0; }
+  .brand-word, .nav-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .sidebar .mark { width: 32px; height: 32px; }
+  .side-uptime, .nav-label { display: none; }
+  /* The groups are told apart by a thin line. */
+  .nav-groups { flex: 1 1 auto; min-height: 0; gap: 0; padding: 0 6px 8px; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; scroll-padding-block: 30px; }
+  .nav-groups::-webkit-scrollbar { display: none; }
+  .nav-group { flex: none; gap: 2px; }
+  .nav-group + .nav-group { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); }
+  /* All 14 pages fit from about 600 px of height; in a lower window the icons keep their size and scroll. */
+  .sidebar a { position: relative; justify-content: center; gap: 0; padding: 0; min-height: clamp(34px, calc((100vh - 122px) / 14), 44px); border-radius: 10px; }
+  .sidebar svg:not(.mark) { width: 20px; height: 20px; }
+  .nav-badge { position: absolute; top: 0; right: -2px; min-width: 18px; height: auto; padding: 1px 4px; border-radius: 9px; font-size: calc(10.5px * var(--fs)); line-height: 16px; }
+  /* More above or below: the icons fade out at that end, under a small arrow. */
+  .sidebar.more-down .nav-groups { -webkit-mask-image: linear-gradient(#000 calc(100% - 44px), transparent calc(100% - 10px)); mask-image: linear-gradient(#000 calc(100% - 44px), transparent calc(100% - 10px)); }
+  .sidebar.more-up .nav-groups { -webkit-mask-image: linear-gradient(transparent 10px, #000 44px); mask-image: linear-gradient(transparent 10px, #000 44px); }
+  .sidebar.more-up.more-down .nav-groups { -webkit-mask-image: linear-gradient(transparent 10px, #000 44px, #000 calc(100% - 44px), transparent calc(100% - 10px)); mask-image: linear-gradient(transparent 10px, #000 44px, #000 calc(100% - 44px), transparent calc(100% - 10px)); }
+  .sidebar.more-down::after, .sidebar.more-up::before { content: ""; position: absolute; left: 50%; width: 8px; height: 8px; border-right: 2px solid var(--accent-text); border-bottom: 2px solid var(--accent-text); pointer-events: none; }
+  .sidebar.more-down::after { bottom: 9px; transform: translateX(-50%) rotate(45deg); }
+  .sidebar.more-up::before { top: 58px; transform: translateX(-50%) rotate(-135deg); }
+}
+
+/* ---------- The Overview at every size ----------
+   Fans: as many to a row as have room for a four-digit number, and never more than three while every part is shown.
+   A longer number takes its unit to a second line, a long name takes a second line. */
+.ov-fan-grid { --fan: calc(82px * var(--fs)); grid-template-columns: repeat(auto-fill, minmax(max(var(--fan), calc((100% - 21px) / 3)), 1fr)); }
+.ov-fan-name { white-space: normal; overflow-wrap: anywhere; }
+.ov-fan-rpm { margin-top: auto; white-space: normal; }
+.ov-fan-rpm > * { display: inline-block; }
+.ov-fan-rpm small { white-space: pre; }
+/* Names go on a second line instead of being cut (a large window has room beside them). */
+@media (max-width: 1599px) {
+  .ov-tname, .ov-bat-name, .ov-model, .ov-stat-label, .ov-stat-value, .ov-hstat-label, .ov-big, .ov-small, .ov-tile-head .ov-cap { white-space: normal; overflow-wrap: anywhere; }
+  .ov-hstat-value { flex-wrap: wrap; column-gap: 5px; row-gap: 0; }
+  .ov-hstat-value small { white-space: normal; overflow-wrap: anywhere; line-height: 1.35; }
+  .ov-bat-last:not([hidden]) { display: block; }
+  .ov-bat-last .ov-bat-rest { white-space: pre-wrap; }
+}
+@media (min-width: 1100px) and (min-height: 700px) {
+  .ov-sub { white-space: normal; overflow: visible; overflow-wrap: anywhere; text-wrap: balance; }
+  .ov-left { position: relative; }
+  /* The graph keeps room for its times; when there is none the page gets longer (see `fitSide`). */
+  .ov-chart { min-height: auto; }
+  .ov-plot { min-height: 84px; }
+  .ov-right.fit-4 .ov-fan-grid { grid-template-columns: repeat(auto-fit, minmax(var(--fan), 1fr)); }
+  .ov-right.fit-4 .ov-fan { flex-wrap: nowrap; padding-inline: 8px; }
+  /* The page that does not fit: every part at its own height, and the page scrolls. */
+  #page > .ov.is-long { flex: 1 0 auto; height: auto; }
+  .ov.is-long .ov-lower { flex: 1 0 auto; }
+  .ov.is-long .ov-right { overflow: visible; }
+  .ov.is-long .ov-plot { min-height: 180px; }
+}
+@media (min-width: 1100px) and (max-width: 1599px) and (min-height: 700px) {
+  .ov-right.fit-5 :is(.ov-heat, .ov-fans) { padding-block: 10px; gap: 8px; }
+}
+@media (min-width: 1100px) and (max-width: 1279px) {
+  .ov-fan-grid { --fan: calc(81px * var(--fs)); gap: 8px; }
+  .ov-fan { padding-inline: 8px; }
+  .ov-tile .ov-cap { letter-spacing: 0.1em; }
+}
+/* The batteries have the longest words of the small tiles. */
+@media (min-width: 1100px) and (max-width: 1279px) and (min-height: 700px) {
+  .ov-tiles:not(.no-bat) { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.4fr); }
+}
+@media (max-width: 799.98px) {
+  .ov-head-right { flex-wrap: wrap; min-width: 0; }
+  .ov-pill { flex: 0 1 auto; white-space: normal; padding-block: 6px; }
+  .ov-pill-btn { flex: none; }
+  .ov-cat { white-space: normal; letter-spacing: 0.08em; }
+}
+/* Six times under a graph this narrow would touch. */
+@media (max-width: 640px) {
+  .ov-xaxis span:nth-child(even):not(:last-child) { display: none; }
+  .ov-xaxis { font-size: min(calc(11px * var(--fs)), 3.2vw); }
+  .ov-week, .ov-locked { flex-wrap: wrap; }
+  .ov-pill { gap: 8px; padding-left: 12px; }
+  .ov-pill-btn { padding-inline: 10px; }
+  .ov-chip { white-space: normal; }
+  .ov-locked-text { flex: 1 1 130px; }
+}
+
+/* ---------- Lists and tables in small windows ----------
+   Beside the strip a page is 56 px narrower than the window, beside the full menu 200 to 220 px: a small note goes
+   on a second line, or under the name it belongs to, instead of being cut. */
+@media (max-width: 1279px) {
+  .ap-name, .ap-why span, .ap-up-name, .ap-up-ver, .net-nm, .games-title, .prot-path, .st-mount-text b, .big-name, .big-folder { white-space: normal; overflow-wrap: anywhere; }
+  .ap-why { align-items: flex-start; }
+  .ap-lock { margin-top: 2px; }
+  /* A long message of the log takes up to three lines; the whole of it opens with the row. */
+  .log-msg { white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+}
+/* Storage's list: the note under the name, and in a very narrow list no bar (the share says the same). */
+@container (max-width: 560px) {
+  .st-name { display: grid; grid-template-columns: 1em minmax(0, 1fr); gap: 1px 6px; }
+  .st-name > .st-chip { grid-column: 2; justify-self: start; max-width: 100%; white-space: normal; border-radius: 9px; }
+}
+@container (max-width: 330px) {
+  .st-row { grid-template-columns: minmax(0, 1fr) 64px 36px; }
+  .st-row > .st-bar { display: none; }
+}
+@media (max-width: 799.98px) {
+  /* A message of the log under its time and program. */
+  .log-row.raw { flex-wrap: wrap; gap: 2px 12px; }
+  .log-row.raw .log-msg { flex: 1 0 100%; }
+  .log-row.raw :is(.log-when, .log-src) { width: auto; max-width: 100%; }
+  .ctx { gap: 8px; }
+  .ctx-line { flex-wrap: wrap; gap: 0 12px; }
+  .ctx-line > span:first-child { width: auto; }
+  .ctx-line > span:last-child { flex: 1 0 100%; }
+  .tabs { flex-wrap: wrap; }
+  .using-name, .search-label { white-space: normal; overflow-wrap: anywhere; }
+  .chg-feel-lab { flex-wrap: wrap; }
+  .chg-row { grid-template-columns: max(46px, 3.2em) minmax(0, 1fr) 14px; }
+  .su-lock { white-space: normal; text-align: right; }
+  .log-block .log-row.static > * { min-width: 0; overflow-wrap: anywhere; }
+}
+@media (max-width: 900px) {
+  .busy-table th.c-gpu, .busy-table td.c-gpu { display: none; }
+  .alert-grid { column-gap: 12px; }
+  .alert-grid .num-field { gap: 6px; }
+  .alert-grid .log-input.num { width: 62px; padding-inline: 8px; }
+}
+@media (max-width: 700px) {
+  /* Apps: the size and the last use under the name. */
+  .ap-headwrap { display: none; }
+  .ap-row { grid-template-columns: auto minmax(0, 1fr); }
+  .ap-row .ap-c-name { grid-column: 1 / -1; }
+  .ap-row .ap-c-size { text-align: left; }
+  .ap-row .ap-c-last { font-size: calc(12.5px * var(--fs)); color: var(--muted); }
+  .ap-act { width: auto; padding-left: 4px; }
+  .ap-act:empty { display: none; }
+  .ap-up-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); gap: 0 12px; padding-block: 4px; }
+  .ap-up-row > :nth-child(3) { grid-column: 2; font-size: calc(12px * var(--fs)); }
+  /* Busy now: name, processor and memory in a row, the button under them. */
+  .busy-table:not([hidden]), .busy-table thead, .busy-table tbody { display: block; }
+  .busy-table tr:not([hidden]) { display: grid; grid-template-columns: minmax(0, 1fr) max(72px, 3.6em) max(74px, 4em); align-items: baseline; }
+  .busy-table th.num, .busy-table td.num, .busy-table th.c-name { width: auto; }
+  .busy-table th { padding-inline: 4px; font-size: calc(10.5px * var(--fs)); letter-spacing: 0.03em; }
+  .busy-table td { padding-inline: 4px; }
+  .busy-table tr:first-child td { border-bottom: 0; }
+  .busy-table tbody { border-bottom: 1px solid var(--divider); }
+  .busy-table th.c-act, .busy-table td.c-act:not(:has(.btn)) { display: none; }
+  .busy-table td.c-act, .busy-table .busy-note td { grid-column: 1 / -1; width: auto; border-bottom: 0; }
+  .busy-table td.c-act { padding-top: 0; }
+  /* Games: the number of sessions under the hours. */
+  .games-row { grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; }
+  .games-row > .games-name { grid-row: 1 / span 2; }
+  .games-row > :nth-child(3) { grid-column: 2; }
+  .games-row-head > :nth-child(3) { display: none; }
+  .games-row > .num:nth-child(2) { align-self: end; }
+  .games-row > .num:nth-child(3) { align-self: start; font-size: calc(12px * var(--fs)); }
+  /* Network. */
+  .net-row { grid-template-columns: minmax(0, 1fr) 68px 68px; gap: 8px; }
+  .net-row-head { font-size: calc(10.5px * var(--fs)); letter-spacing: 0.03em; }
+  .net-day-name { letter-spacing: 0; font-size: min(calc(11px * var(--fs)), 2.8vw); }
+  .net-day-val { font-size: min(calc(11.5px * var(--fs)), 2.9vw); }
+  /* Drives: a battery's bar under its name. */
+  .dr-batt { display: flex; flex-wrap: wrap; gap: 4px 12px; padding-block: 3px; }
+  .dr-bname { flex: 1 1 auto; }
+  .dr-batt > :nth-child(2) { order: 1; flex: 1 0 100%; }
+  .dr-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr)); }
+  /* Storage: the buttons of a drive under its name. */
+  .st-drives { grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); }
+  .st-mount-row { flex-wrap: wrap; gap: 8px 12px; }
+  .st-mount-text { flex: 1 1 200px; }
+  .st-mount-acts { flex-wrap: wrap; flex-shrink: 1; }
+  .big-row { grid-template-columns: 28px minmax(0, 1fr) auto; gap: 10px; }
+  .dup-copy { grid-template-columns: 28px minmax(0, 1fr); gap: 10px; }
+  /* Clean up: what is chosen, and under it the two buttons on solid ground. */
+  .cl-bar { padding-top: 14px; background: linear-gradient(to top, var(--bg) calc(100% - 12px), transparent); }
+  .cl-summary { order: -1; flex: 1 0 100%; }
+  /* Snapshots: number and size on a line of their own, under the words. */
+  .sn-row { display: grid; grid-template-columns: auto auto minmax(0, 1fr); gap: 4px 12px; }
+  .sn-main, .sn-tags { grid-column: 2 / -1; }
+  .sn-tags:empty { display: none; }
+  .sn-num { grid-column: 2; }
+  .sn-size { text-align: left; }
+  .sn-bar { background: linear-gradient(to bottom, var(--bg) calc(100% - 10px), transparent); }
+  /* Settings: the two levels of an alert under its name, its switch and its Test button beside the name. */
+  .alert-grid { grid-template-columns: minmax(118px, 0.42fr) minmax(0, 0.58fr) auto auto; grid-auto-flow: row dense; gap: 8px; }
+  .alert-grid > span:empty { display: none; }
+  .alert-grid > .alert-name { grid-column: 1 / 3; margin-top: 6px; }
+  .alert-grid > .switch { grid-column: 3; }
+  .alert-grid > :is(.num-field, .set-head) { grid-column: 1; }
+  .alert-grid > .num-field + .num-field, .alert-grid > .set-head + .set-head { grid-column: 2 / -1; }
+  .alert-grid > .num-field + .num-field + * { grid-column: 4; }
+  .alert-grid > .num-field + .num-field + span:empty { display: block; }
+  .alert-grid > .set-note { grid-column: 1 / -1 !important; margin: 0; }
+  .alert-grid > .set-note + .btn { grid-column: 4; }
+  .alert-grid > .num-field { flex-wrap: wrap; gap: 2px 8px; }
+  .alert-grid .log-input.num { width: max(66px, 4.4em); }
+  .vol-row input[type=range] { flex: 0 1 220px; min-width: 60px; }
+  .alert-grid .heat-line { flex-wrap: wrap; margin-top: -2px; }
+  .letters .letter-card { padding: 18px 18px 20px; }
+  /* Memory in detail: what a figure means, under it. */
+  .mem-fig { grid-template-columns: minmax(0, 1fr) auto; gap: 1px 10px; }
+  .mem-fig-sub { grid-column: 1 / -1; }
+}
+.letter-parts { grid-template-columns: repeat(auto-fit, minmax(min(100%, max(300px, 30%)), 1fr)); }
+/* The message itself keeps its height when the lines around it are more than the panel can show. */
+.side-msg { flex: none; }

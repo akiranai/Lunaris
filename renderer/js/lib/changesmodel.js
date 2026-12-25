@@ -43,7 +43,7 @@ export const dayOf = (t, off) => Math.floor((t + zone(off)(t)) / DAY);
 
 export function clock(t, off) {
   const d = local(t, off);
-  return `${d.getUTCHours()}:${pad(d.getUTCMinutes())}`;
+  return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
 }
 
 /** "Today", "Yesterday", or "Tue 9 Dec". */

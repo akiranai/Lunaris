@@ -179,30 +179,31 @@ pub(crate) fn values(s: &Sample) -> [Option<f32>; METRICS] {
     v
 }
 
-/// Running average and highest, per reading, over one step.
+/// Running average and highest, per reading, over one step. `n` is what the parts of the average weigh together.
 #[derive(Clone)]
 struct Acc {
     t_s: i64,
     sum: [f64; METRICS],
-    n: [u32; METRICS],
+    n: [f64; METRICS],
     max: [f32; METRICS],
 }
 
 impl Acc {
     fn new(t_s: i64) -> Acc {
-        Acc { t_s, sum: [0.0; METRICS], n: [0; METRICS], max: [f32::MIN; METRICS] }
+        Acc { t_s, sum: [0.0; METRICS], n: [0.0; METRICS], max: [f32::MIN; METRICS] }
     }
 
-    fn add(&mut self, i: usize, avg: f32, high: f32) {
-        self.sum[i] += avg as f64;
-        self.n[i] += 1;
+    fn add(&mut self, i: usize, avg: f32, high: f32, weight: f64) {
+        self.sum[i] += avg as f64 * weight;
+        self.n[i] += weight;
         self.max[i] = self.max[i].max(high);
     }
 
-    fn add_sample(&mut self, v: &[Option<f32>; METRICS]) {
+    /// `secs`: for how long these readings stand.
+    fn add_sample(&mut self, v: &[Option<f32>; METRICS], secs: f64) {
         for (i, x) in v.iter().enumerate() {
             if let Some(x) = x {
-                self.add(i, *x, *x);
+                self.add(i, *x, *x, secs);
             }
         }
     }
@@ -211,7 +212,7 @@ impl Acc {
     fn add_point(&mut self, p: &Point) {
         for (i, x) in p.v.iter().enumerate() {
             if let Some((a, h)) = x {
-                self.add(i, *a, *h);
+                self.add(i, *a, *h, 1.0);
             }
         }
     }
@@ -219,8 +220,8 @@ impl Acc {
     fn point(&self) -> Option<Point> {
         let mut v = [None; METRICS];
         for (i, slot) in v.iter_mut().enumerate() {
-            if self.n[i] > 0 {
-                *slot = Some(((self.sum[i] / self.n[i] as f64) as f32, self.max[i]));
+            if self.n[i] > 0.0 {
+                *slot = Some(((self.sum[i] / self.n[i]) as f32, self.max[i]));
             }
         }
         v.iter().any(Option::is_some).then_some(Point { t_s: self.t_s, v })
@@ -257,6 +258,8 @@ struct Inner {
     cur: Option<Acc>,
     /// The ten-minute point being filled from finished minutes.
     fold: Option<Acc>,
+    /// When the last reading was.
+    fed_ms: Option<i64>,
     last_write_s: i64,
     /// Time of the newest minute point that is in the day file.
     day_written_t: i64,
@@ -443,6 +446,7 @@ impl History {
             week: week.points,
             cur: None,
             fold: None,
+            fed_ms: None,
             last_write_s: now_s,
             week_new: false,
             baseline,
@@ -469,6 +473,7 @@ impl History {
         let minute = t - t.rem_euclid(DAY_STEP);
         let v = values(s);
         let mut g = lock(&self.inner);
+        let secs = crate::sampler::stands_for(&mut g.fed_ms, s.t_ms);
         let floor = g.cur.as_ref().map(|c| c.t_s).or_else(|| g.day.last().map(|p| p.t_s));
         if let Some(f) = floor {
             if f - minute > CLOCK_BACK_S {
@@ -482,7 +487,7 @@ impl History {
                 g.finish_minute(&done);
             }
         }
-        g.cur.get_or_insert_with(|| Acc::new(minute)).add_sample(&v);
+        g.cur.get_or_insert_with(|| Acc::new(minute)).add_sample(&v, secs);
     }
 
     /// Called from the sampler's subscription. Every five minutes, if something
@@ -785,6 +790,21 @@ mod tests {
         s.gpus = vec![card(GpuKind::Discrete, None, None, true), card(GpuKind::Integrated, Some(3.0), Some(44.0), false)];
         let v = values(&s);
         assert_eq!([Metric::GpuLoad, Metric::GpuTemp, Metric::GpuPower].map(|m| v[m.index()]), [None, None, None]);
+    }
+
+    #[test]
+    fn a_minute_in_which_the_pace_changed_has_a_true_average() {
+        let d = tempfile::tempdir().unwrap();
+        let h = open(&d, 0);
+        // Half a minute in sight at 10 %, a reading a second; then half a minute out of sight at 70 %, one every five.
+        for t in (0..=30).chain((35..=60).step_by(5)) {
+            h.on_sample(&sample(t, if t <= 30 { 10.0 } else { 70.0 }, None));
+        }
+        h.on_sample(&sample(125, 0.0, None));
+        let p = h.range(Span::Day).remove(0);
+        let (avg, high) = p.v[Metric::CpuLoad.index()].unwrap();
+        assert_eq!((p.t_s, high), (0, 70.0));
+        assert!((avg - 35.0).abs() < 0.1, "{avg}");
     }
 
     #[test]

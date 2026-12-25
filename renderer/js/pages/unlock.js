@@ -3,6 +3,7 @@
 // next restart; the lines that make it permanent are shown to copy, never run.
 // Everything from the backend goes in with textContent only.
 import { call } from '../api.js';
+import { keepSpot } from '../lib/focus.js';
 import { visibility } from '../lib/visibility.js';
 import { describe, offerText, copyBlock } from '../lib/unlocktext.js';
 
@@ -105,8 +106,10 @@ function drawWatts(u) {
 }
 
 function draw(u) {
+  const back = [keepSpot(u.board), keepSpot(u.watts)];
   drawBoard(u);
   drawWatts(u);
+  for (const b of back) b();
 }
 
 async function refreshInfo(u) {

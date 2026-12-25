@@ -3,6 +3,7 @@
 // Nothing polls. All feed text goes in with textContent only; "Open in browser" sends the link back to Rust,
 // which opens it only if it is one of the links just shown, on one of the two news sites.
 import { call } from '../api.js';
+import { patch } from '../lib/patch.js';
 import { HEADING, INTRO, LOADING, COULD_NOT, SNAPSHOTS_LINK, CHECK_AGAIN, OPEN_IN_BROWSER, NEEDS_CHIP, itemView, summaryLine, ordered } from '../lib/newsmodel.js';
 
 function h(tag, cls, text) {
@@ -20,7 +21,7 @@ const READ_TRIES = 6; // 18 s
 export function mountNews(host) {
   const me = { alive: true, busy: false, view: null, error: '', wayBack: null, openMsg: '', retries: 0 };
   const draw = () => {
-    if (me.alive) host.replaceChildren(card(me, refresh, openLink));
+    if (me.alive) patch(host, [card(me, refresh, openLink)]);
   };
   async function refresh(force) {
     if (me.busy) return;
@@ -61,7 +62,8 @@ function card(me, refresh, openLink) {
   const again = h('button', 'btn btn-tiny', me.busy ? 'Reading…' : CHECK_AGAIN);
   again.type = 'button';
   again.disabled = me.busy;
-  again.addEventListener('click', () => refresh(true));
+  again.dataset.key = 'again';
+  again.onclick = () => refresh(true);
   top.append(again);
   box.append(top, h('p', 'muted ap-news-intro', INTRO));
   const v = me.view;
@@ -77,6 +79,7 @@ function card(me, refresh, openLink) {
     for (const it of ordered(v.items)) {
       const x = itemView(it);
       const row = h('article', `ap-news-item${x.needs ? ' needs' : ''}`);
+      row.dataset.key = x.link || x.title;
       const head = h('div', 'ap-news-head');
       head.append(h('span', 'ap-news-title', x.title));
       if (x.needs) head.append(h('span', 'ov-chip tone-hot ap-news-chip', NEEDS_CHIP));
@@ -86,7 +89,7 @@ function card(me, refresh, openLink) {
         const b = h('button', 'btn btn-tiny ap-news-open', OPEN_IN_BROWSER);
         b.type = 'button';
         b.setAttribute('aria-label', `${OPEN_IN_BROWSER}: ${x.title}`);
-        b.addEventListener('click', () => openLink(x.link));
+        b.onclick = () => openLink(x.link);
         row.append(b);
       }
       list.append(row);

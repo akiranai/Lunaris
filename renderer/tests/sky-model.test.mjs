@@ -418,10 +418,13 @@ test('the sky keeps moving in the background by default; held only when that is 
     assert.equal(skyMotion(st, { focused: false, background: false }), 'hold', st.id);
     assert.equal(skyMotion(st, { focused: true, background: false }), 'run', st.id);
     assert.equal(skyMotion(st, { hidden: true }), 'off', st.id);
+    assert.equal(skyMotion(st, { away: true }), 'hold', `${st.id}: open but out of sight, it stands where it is`);
+    assert.equal(skyMotion(st, { away: true, hidden: true }), 'off', st.id);
     assert.equal(skyMotion(st, { reduced: true, focused: false, background: false }), 'off', st.id);
   }
   assert.equal(skyMotion(still), 'off');
   assert.equal(skyMotion(still, { focused: false }), 'off');
+  assert.equal(skyMotion(still, { away: true }), 'off');
 });
 
 test('the motion ends where it should be whatever order styles, focus, showing and the setting change in', () => {
@@ -439,12 +442,12 @@ test('the motion ends where it should be whatever order styles, focus, showing a
   const seen = (s) => (s.anims === 0 ? 'off' : s.paused ? 'hold' : 'run');
   const events = [
     ...['aurora', 'stars', 'nebula', 'still'].map((id) => ['style', id]),
-    ['focus', true], ['focus', false], ['hidden', true], ['hidden', false],
+    ['focus', true], ['focus', false], ['hidden', true], ['hidden', false], ['away', true], ['away', false],
     ['background', false], ['background', true], ['reduced', true], ['reduced', false], ['resize'],
   ];
   const r = seeded(4242);
   for (let run = 0; run < 400; run++) {
-    const env = { style: 'aurora', focused: true, hidden: false, background: run % 2 === 0, reduced: false };
+    const env = { style: 'aurora', focused: true, hidden: false, away: false, background: run % 2 === 0, reduced: false };
     const { s, sw } = fake();
     const sync = (restart = false) => sw.to(skyMotion(skyStyle(env.style), env), { restart });
     sync();

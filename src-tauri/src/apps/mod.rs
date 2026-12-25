@@ -497,6 +497,40 @@ impl AppsCache {
         *self.inv.lock().unwrap_or_else(|e| e.into_inner()) = Some(inv.clone());
         inv
     }
+
+    /// The list as it is right now, for "What changed?": read on one thread that is last in line, so that nobody waits
+    /// for it or notices it. `also` reads whatever else comes with packages. `None` when packages were being installed,
+    /// updated or removed meanwhile.
+    pub fn look_again<T: Send>(&self, live: impl FnOnce() -> (Env, Vec<PathBuf>) + Send, runner: &dyn Runner, also: impl FnOnce() -> T + Send, now_s: i64) -> Option<(Inventory, T)> {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).start_handler(|_| crate::dupes::be_gentle()).build().ok()?;
+        let (inv, more) = pool.install(|| {
+            let (env, running) = live();
+            settled(&env, || (inventory(&env, runner, &running, now_s), also()))
+        })?;
+        let mut kept = self.inv.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.as_ref().is_none_or(|k| k.read_at <= now_s) {
+            *kept = Some(inv.clone());
+        }
+        Some((inv, more))
+    }
+}
+
+/// A lock file older than this was left behind by a run that was cut off.
+const LOCK_LIVES: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// What `read` finds, unless packages were being changed meanwhile: an update takes a package's record away before it
+/// writes the new one, so a list from in between has apps missing that never went. Flatpak swaps an app's version in one
+/// step and puts the old one aside; its list leaves an app out when that happens just while it reads it.
+fn settled<T>(env: &Env, read: impl FnOnce() -> T) -> Option<T> {
+    let at = |p: &Path| std::fs::symlink_metadata(p).and_then(|m| m.modified()).ok();
+    let locked = || at(&env.pacman_lock).is_some_and(|t| t.elapsed().is_ok_and(|age| age < LOCK_LIVES) || t.elapsed().is_err());
+    let marks = || (locked(), at(&env.pacman_db), env.flatpak_dirs.iter().map(|d| at(&d.join(".removed"))).collect::<Vec<_>>());
+    let before = marks();
+    if before.0 {
+        return None;
+    }
+    let got = read();
+    (before == marks()).then_some(got)
 }
 
 /// The real places, and what is running right now (one light walk of /proc).

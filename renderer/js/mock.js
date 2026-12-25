@@ -765,6 +765,7 @@ handlers.heat_levels = () => {
 handlers.get_settings_info = () => ({ builtin_protected: ['/home/me/.cache/huggingface', '/home/me/.cache/whisper', '/home/me/.cache/torch', '/home/me/.ollama', '/home/me/.cache/lm-studio', '/home/me/.lmstudio'], version: '0.2.0', settings_trouble: null, headset_tool: !(typeof location !== 'undefined' && new URLSearchParams(location.search).get('headsettool') === 'off') });
 handlers.settings_are_fine = () => {};
 handlers.is_window_visible = () => true;
+handlers.is_window_away = () => false;
 handlers.report_preview = () => ({
   token: 'mock-report-token',
   suggested_name: 'lunaris-health-report-2026-12-09.txt',
@@ -1718,22 +1719,23 @@ if (['watch', 'risen'].includes(mockCounts.mode)) {
   const f = mockCountFiles()[0];
   advAll.unshift({ kind: 'file_errors', text: `Samsung SSD 970 PRO 2TB: ${f.line} ${f.note}`, why: 'Some files there may be damaged. The command below checks every file on the drive. It only reads, changes nothing and may take a while. If it reports uncorrectable errors, the logs name the files. It counts damaged spots again, so the number can rise. When you have looked into it, press "I checked this drive" on the Drives page.', page: 'drives', page_arg: null, button: 'Open Drives', copy: f.command, can_hide_for_good: false, hide_days: 1 });
 }
-if (['fan', 'fans', 'fanrest'].includes(ADV_MODE)) {
+if (['fan', 'fans', 'fanrest', 'fancool'].includes(ADV_MODE)) {
   const again = 'the processor stays at 92 °C or more for a minute';
-  advAll.unshift({ kind: 'fan_stopped', text: 'The fan "Fan 3" reads 0 while the processor is at 82 °C. Earlier it was turning at that heat.', why: 'A fan that has stopped can let a part overheat. Check that it is plugged in and turning. Some fans stand still on purpose.', page: 'overview', page_arg: null, button: 'Open the Overview', can_hide_for_good: false, hide_days: 1, fans: [{ id: 'nct6799/fan3', name: 'Fan 3', again }] });
-  if (ADV_MODE === 'fans') Object.assign(advAll[0], { text: 'The fan "Fan 3" and 1 more read 0 while the processor is at 88 °C. Earlier they were turning.', why: 'Fans that have stopped can let a part overheat. Check that they are plugged in and turning. Lunaris does not know which parts these fans cool.', fans: [...advAll[0].fans, { id: 'nct6799/fan6', name: 'Fan 6', again }] });
+  advAll.unshift({ kind: 'fan_stopped', text: 'The fan "Fan 3" reads 0 while the processor is at 82 °C. Earlier it was turning at that heat.', why: 'A fan that has stopped can let a part overheat. Check that it is plugged in and turning. Some fans stand still on purpose.', page: 'overview', page_arg: null, button: 'Open the Overview', can_hide_for_good: false, hide_days: 1, fans: [{ id: 'nct6799/fan3', name: 'Fan 3', button: 'It may rest', again }] });
+  if (ADV_MODE === 'fans') Object.assign(advAll[0], { text: 'The fan "Fan 3" and 1 more read 0 while the processor is at 88 °C. Earlier they were turning.', why: 'Fans that have stopped can let a part overheat. Check that they are plugged in and turning. Lunaris does not know which parts these fans cool.', fans: [{ ...advAll[0].fans[0], button: '"Fan 3" may rest' }, { id: 'nct6799/fan6', name: 'Fan 6', button: '"Fan 6" may rest', again }] });
   if (ADV_MODE === 'fanrest') Object.assign(advAll[0], { text: 'The fan "Fan 3" has stood still for 15 minutes or more in all, with the processor above 70 °C. Earlier it was turning.', why: 'Some fans rest on purpose until it gets warmer. If this one should be turning, check that it is plugged in. Lunaris does not know which part it cools.' });
+  if (ADV_MODE === 'fancool') Object.assign(advAll[0], { text: 'Case Fan 2 is not turning. It has turned every day until now. Nothing is too hot yet.', why: 'If you unplugged it, or it is meant to rest now, press "It may rest". If not, it may have come loose, be blocked or be worn out.', fans: [{ id: 'nct6799/fan2', name: 'Case Fan 2', button: 'It may rest', again }] });
 }
 if (['remind', 'none'].includes(mockCheckMode)) {
   advAll.unshift({ kind: 'files_check', text: mockCheckMode === 'none' ? 'Lunaris does not know when all the files on your main drive were last checked for damage.' : 'The files on your main drive were last checked for damage 34 days ago.', why: 'A check reads every file and finds a damaged one before you need it. You start it on the Drives page; it asks for your password.', page: 'drives', button: 'Open Drives', can_hide_for_good: true, hide_days: 30, severity: 1 });
 }
-const advLabels = { drive_full: 'A drive is getting full', files_check: 'The reminder to check your files for damage', file_errors: "Errors counted by a drive's file system", apps_unused: 'Apps you have not used in a while', temp_trend: 'Running warmer than before', slow_start: 'Slow start-up', sensors_locked: 'Fan and voltage readings are locked', snapshots: 'Many or large snapshots', updates_waiting: 'Updates have been waiting a while', after_update: 'What changed after an update', game_recap: 'A recap of a game session', game_hotter: 'A game running hotter than before', battery_evening: 'A wireless device will run out by tomorrow noon' };
+const advLabels = { drive_full: 'A drive is getting full', files_check: 'The reminder to check your files for damage', file_errors: "Errors counted by a drive's file system", apps_unused: 'Apps you have not used in a while', temp_trend: 'Running warmer than before', slow_start: 'Slow start-up', sensors_locked: 'Fan and voltage readings are locked', snapshots: 'Many or large snapshots', updates_waiting: 'Updates have been waiting a while', after_update: 'What changed after an update', game_recap: 'A recap of a game session', game_hotter: 'A game running hotter than before', fan_stopped: 'A fan that stands still', battery_evening: 'A wireless device will run out by tomorrow noon' };
 const advHidden = ADV_MODE === 'hidden' ? { slow_start: Math.floor(Date.now() / 1000) + 19 * 86400, snapshots: ADV_FOREVER } : {};
 function advCards() {
   const left = (c) => c.fans.filter((f) => !(`fan:${f.id}` in advHidden));
   return ADV_MODE === 'empty' ? [] : advAll.filter((c) => !(c.kind in advHidden) && !(c.fans && !left(c).length)).map((c) => (c.fans ? { ...c, fans: left(c) } : c));
 }
-const advHelp = new Set(['drive_full', 'temp_trend', 'slow_start', 'updates_waiting', 'game_hotter', 'game_slower', 'start_line', 'battery_evening', 'service_failed', 'crash_loop']);
+const advHelp = new Set(['drive_full', 'temp_trend', 'slow_start', 'updates_waiting', 'game_hotter', 'game_slower', 'start_line', 'battery_evening', 'service_failed', 'crash_loop', 'fan_stopped']);
 handlers.advice_list = () => [
   ...structuredClone(advCards()).map((c) => ({ ...c, help: advHelp.has(c.kind) })),
   // `?alarm=1` adds an alert at its "not good" level (the logo turns red), `?alarm=look` one at "worth a look".
@@ -1750,6 +1752,11 @@ const mockGuides = {
     { kind: 'open_page', label: 'See what starts with the PC', page: 'startup' },
     { kind: 'copy_command', label: 'List what took longest', text: 'systemd-analyze blame --no-pager' },
     { kind: 'copy_command', label: 'Show what the start-up waited for', text: 'systemd-analyze critical-chain --no-pager' } ] },
+  fan_stopped: { title: 'What to check', explanation: 'A fan that stops by itself is usually unplugged, blocked or worn out. If you unplugged it, or if it is meant to rest now, press "It may rest" on the card instead.', steps: [
+    { kind: 'open_page', label: 'See the speed of each fan on the Overview', page: 'overview' },
+    { kind: 'by_hand', label: 'Look into the case, without touching anything while the PC is on. If the fan turns, only its speed reading is wrong.' },
+    { kind: 'by_hand', label: "If it stands still: shut the PC down and pull its power cable. Check that the fan's plug sits firmly, and that no cable or dust holds the fan." },
+    { kind: 'by_hand', label: 'Start the PC again. If the fan still does not turn, try it on another fan connector. If it stands still there too, it needs to be replaced.' } ] },
   service_failed: { title: 'A background service failed', explanation: 'A service you switched on tried to run and stopped with an error, so whatever it was meant to do is not happening. Read why it stopped first. If you do not need it, switching it off stops it from failing at every login; you can switch it back on.', steps: [
     { kind: 'open_page', label: 'Read why it stopped in the logs', page: 'problems', arg: 'tab=logs' },
     { kind: 'copy_command', label: 'See its state and its last lines', text: 'systemctl --user status example-notifier.service' },

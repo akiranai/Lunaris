@@ -94,6 +94,12 @@ impl LowBattery {
         self.active().is_some_and(|a| a.level == want) && self.told[want as usize] == 0
     }
 
+    /// The warning of this level did not appear: `before` is what `told` gave before it was taken.
+    pub fn not_told(&mut self, want: Level, before: [i64; 2]) {
+        let upto = want as usize;
+        self.told[..=upto].copy_from_slice(&before[..=upto]);
+    }
+
     /// The warning of this level if it is due; it then counts as told. The second one stands for the first too.
     pub fn take(&mut self, want: Level) -> Option<AlertEvent> {
         let now = self.active().filter(|_| self.due(want))?;

@@ -3,6 +3,7 @@
 // Everything is built once; a new reading rewrites text, widths and path data in place
 // (no container is emptied and refilled per sample). Text goes in with textContent only,
 // SVG is made with createElementNS.
+import { showFailed } from '../lib/readfail.js';
 import { call, listen } from '../api.js';
 import { dial } from '../lib/dial.js';
 import { hasLine, indexAt, fracOf, readout, agoText, EMPTY_TEXT } from '../lib/overviewgraph.js';
@@ -138,7 +139,10 @@ function setGauge(g, { model, chip, value, label, level = 'calm', stats, title }
 
 function gpuDialog(sample) {
   const dlg = h('dialog', 'dialog gpu-dialog');
-  dlg.append(h('h2', null, 'Graphics cards'));
+  dlg.setAttribute('aria-labelledby', 'gpu-title');
+  const title = h('h2', null, 'Graphics cards');
+  title.id = 'gpu-title';
+  dlg.append(title);
   if (!sample || !sample.gpus.length) dlg.append(h('p', 'muted', 'No graphics card was found.'));
   for (const g of sample?.gpus ?? []) {
     const sec = h('section', 'gpu-entry');
@@ -314,7 +318,9 @@ function build(el) {
   });
   tip.prepend(tipTime);
   const empty = h('p', 'ov-empty', EMPTY_TEXT);
-  area.append(svg, cursor, tip, empty);
+  const dayFailed = h('div', 'ov-failed');
+  dayFailed.hidden = true;
+  area.append(svg, cursor, tip, empty, dayFailed);
   const xaxis = h('div', 'ov-xaxis');
   xaxis.setAttribute('aria-hidden', 'true');
   plot.append(yaxis, area, xaxis);
@@ -443,8 +449,8 @@ function build(el) {
   el.append(root);
 
   const u = {
-    root, sub, rightCol, pill, pillCount, cpuG, gpuG, memG, driveG,
-    svg, grid, fillGpu, fillCpu, lineGpu, lineCpu, area, cursor, tip, tipTime, tipVals, empty, yaxis, xaxis, legCpu, legGpu, segBtns, week, weekKey: '',
+    root, sub, left, rightCol, pill, pillCount, cpuG, gpuG, memG, driveG,
+    svg, grid, fillGpu, fillCpu, lineGpu, lineCpu, area, cursor, tip, tipTime, tipVals, empty, dayFailed, yaxis, xaxis, legCpu, legGpu, segBtns, week, weekKey: '',
     disk: { tag: diskTagEl, big: diskBig, small: diskSmall, spark: diskSpark }, net: { big: netBig, small: netSmall, spark: netSpark },
     bat, batBody, batKey: '', tiles, upd: { big: updBig, small: updSmall },
     gpuDraw, hotStat, cpuDraw, temps, tempRows, tempMap: new Map(), volts, voltsCount, voltGrid, voltKey: '', locked, lockedText: lockedText1, noFans,
@@ -481,6 +487,8 @@ function build(el) {
   sideObs.observe(rightCol);
   // ...and when its content blocks settle (late fonts, the first readings arriving).
   for (const el of rightCol.querySelectorAll('.ov-heat-stats, .ov-trows, .ov-fan-grid')) sideObs.observe(el);
+  // ...and when the room for it changes: on a page that scrolls, the column itself does not notice.
+  for (const x of [el, head, gauges, letterHost, tiles]) sideObs.observe(x);
   document.fonts?.ready.then(() => { if (ui === u) fitSide(u); });
   volts.addEventListener('toggle', () => fitSide(u));
   return u;
@@ -554,7 +562,9 @@ function drawChart(u) {
   setAttr(u.fillCpu, 'd', cpu.fill);
   setAttr(u.lineGpu, 'd', gpu.line);
   setAttr(u.fillGpu, 'd', gpu.fill);
-  setHidden(u.empty, sr.enough);
+  // A day that could not be read says that, not that there are no readings.
+  u.dayFailed.hidden = !(u.span !== '5m' && !u.day && u.dayFailed.childElementCount);
+  setHidden(u.empty, sr.enough || !u.dayFailed.hidden);
   setText(u.legCpu.peak, sr.cpuPeak == null ? '' : `peak ${percent(sr.cpuPeak)}`);
   setText(u.legGpu.peak, sr.gpuPeak == null ? '' : `peak ${percent(sr.gpuPeak)}`);
   const words = { '5m': 'the last five minutes', '1h': 'the last hour', '24h': 'the last 24 hours' }[u.span];
@@ -601,7 +611,11 @@ async function fetchSpan(u) {
   const mine = ++u.spanToken;
   const view = await call('history_range', { span: 'day' }).catch(() => null);
   if (ui !== u || mine !== u.spanToken || u.span === '5m') return;
-  u.day = view && Array.isArray(view.points) ? view : { points: [], step_s: 60 };
+  const read = view && Array.isArray(view.points);
+  // A day already drawn stays; with none, say that it could not be read, not that there are no readings.
+  if (read) u.day = view;
+  if (read) u.dayFailed.replaceChildren();
+  else if (!u.day) showFailed(u.dayFailed, () => fetchSpan(u));
   drawChart(u);
 }
 
@@ -623,21 +637,31 @@ function setSpan(u, span) {
 // ---- the rest of the page ----
 
 // The side column holds as many readings as the computer has: on the one-screen layout it takes the
-// tightening steps of the stylesheet one by one until nothing overflows. Measured only when the column's
-// size or its set of rows changes, never per reading.
+// tightening steps of the stylesheet one by one until nothing overflows. When not even the last step is enough,
+// or the graph has no room left for its times, the page gets longer and scrolls (`is-long`): the step before the
+// last is taken then, which lists every part. Measured only when a size or the set of rows changes, never per reading.
 function fitSide(u) {
   const col = u.rightCol;
-  const steps = matchMedia(ONE_SCREEN).matches ? FIT_STEPS : 0;
-  for (let step = 0; step <= steps; step++) {
-    for (let k = 1; k <= FIT_STEPS; k++) col.classList.toggle(`fit-${k}`, k <= step);
-    fitNear(u, true);
-    if (sideBottom(col) <= col.clientHeight + 1) break;
+  const page = u.root.parentElement;
+  const at = page?.scrollTop;
+  const one = matchMedia(ONE_SCREEN).matches;
+  const take = (step) => { for (let k = 1; k <= FIT_STEPS; k++) col.classList.toggle(`fit-${k}`, k <= step); fitNear(u, true); };
+  const fits = (c) => colBottom(c) <= c.clientHeight + 1;
+  u.root.classList.remove('is-long');
+  let step = 0;
+  take(step);
+  while (one && step < FIT_STEPS && !fits(col)) take(++step);
+  if (one && !(fits(col) && fits(u.left))) {
+    u.root.classList.add('is-long');
+    take(FIT_STEPS - 1);
   }
+  // Measuring made the page short for a moment: it stays where it was scrolled to.
+  if (page && page.scrollTop !== at) page.scrollTop = at;
 }
 
-// Where the last card of the column ends, from layout alone: the cards' arrival motion moves them with a
+// Where the last card of a column ends, from layout alone: the cards' arrival motion moves them with a
 // transform, which scrollHeight would count as overflow for a moment. (The column is their offsetParent.)
-function sideBottom(col) {
+function colBottom(col) {
   let bottom = 0;
   for (const el of col.children) {
     if (el.hidden) continue;

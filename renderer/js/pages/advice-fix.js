@@ -4,9 +4,9 @@
 // Lunaris sends nothing anywhere. Everything from the backend goes in as text.
 import { call } from '../api.js';
 import { confirm } from '../lib/dialog.js';
-import { FIX_BUTTON, EXPLAIN_NOTE, EXPLAIN_INTRO, NO_GUIDE, stepAction, stepButton, findServiceRow, newChecklist, progressText } from '../lib/fixmodel.js';
+import { fixWords, EXPLAIN_NOTE, EXPLAIN_INTRO, NO_GUIDE, stepAction, stepButton, findServiceRow, newChecklist, progressText } from '../lib/fixmodel.js';
 
-export { FIX_BUTTON };
+export { fixWords };
 const checklist = newChecklist();
 let current = null;
 let asking = null; // the question of a step that switches something off
@@ -130,7 +130,7 @@ export async function openFix(kind) {
   close.addEventListener('click', () => dlg.close());
   const foot = h('div', 'dialog-foot report-foot');
   if (!g) {
-    dlg.append(h('h2', null, 'Help me fix this'), h('p', null, NO_GUIDE));
+    dlg.append(h('h2', null, fixWords(kind)), h('p', null, NO_GUIDE));
     foot.append(close);
     dlg.append(foot);
   } else {
