@@ -255,7 +255,7 @@ export const BG_MOTION_NOTE = 'When this is off, the sky holds still while you w
 /** Tells the window's sky what was saved (it changes at once, no restart). */
 const tellSky = () => document.dispatchEvent(new CustomEvent('lunaris-sky', { detail: { style: cfg?.sky_style, followTime: cfg?.sky_follows_time ?? true, backgroundMotion: cfg?.sky_background_motion ?? true } }));
 
-/** Sky: four styles, each with a small still picture of it, "Follow the time of day" and "Keep the sky moving when Lunaris is in the background". */
+/** Sky: the styles, each with a small still picture of it, "Follow the time of day" and "Keep the sky moving when Lunaris is in the background". */
 function skyChooser() {
   const box = h('div', 'sky-choose');
   const title = h('h4', 'sky-choose-title', 'Sky');
@@ -291,7 +291,7 @@ function skyChooser() {
     mark(id);
     edit((c) => { c.sky_style = id; }).then(() => { mark(skyStyle(cfg?.sky_style).id); tellSky(); });
   }
-  // Arrow keys move between the four, as in any group of radio buttons.
+  // Arrow keys move between them, as in any group of radio buttons.
   row.addEventListener('keydown', (e) => {
     const i = buttons.indexOf(document.activeElement);
     if (i < 0 || !['ArrowRight', 'ArrowDown', 'ArrowLeft', 'ArrowUp'].includes(e.key)) return;

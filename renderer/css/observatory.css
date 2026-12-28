@@ -608,7 +608,7 @@ button.log-row:hover, button.log-row:focus-visible { background: color-mix(in sr
 .log-list { display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 6px 10px; }
 .log-row.raw { flex-direction: row; gap: 12px; align-items: baseline; font-size: calc(12.5px * var(--fs)); }
 .log-row.raw .log-when { margin: 0; flex: none; width: 140px; }
-.log-src { flex: none; color: var(--c2); max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.log-src { flex: none; color: var(--c2-text); max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .log-row.raw.error .log-msg, .ctx-line.error span:last-child { color: var(--danger); }
 .log-row.raw.warning .log-msg, .ctx-line.warning span:last-child { color: var(--accent); }
 .log-more { display: flex; justify-content: center; padding: 6px 0 14px; }
@@ -1860,7 +1860,48 @@ body.mini { background: transparent; overflow: hidden; user-select: none; -webki
 /* ---------- Version 6: choose your sky (Settings → Look and motion) ---------- */
 /* A style without ribbons hides their canvas, so the compositor has one layer less. */
 .sky-layer[hidden] { display: none; }
-/* Each choice shows a still picture of its sky in plain CSS: nothing here moves or runs. */
+/* The window as one pane of dark glass (the light behind it: js/glass/). It is see-through, and the desktop blurs what
+   lies behind it. What lies on the pane is a little more light, without an edge: one pane, no cards that float. Its
+   colours are those of the desktop's own night if it keeps one (--night-…, set by the sky module), else the theme's; words are a step lighter here, for the glass may lie over something pale. */
+html[data-sky="glass"] {
+  background: transparent;
+  --pane: var(--night-top, color-mix(in srgb, var(--bg) 48%, color-mix(in srgb, navy 19%, black))); --pane-blue: var(--night-middle, color-mix(in srgb, var(--bg-glow) 42%, color-mix(in srgb, royalblue 55%, navy)));
+  --muted-plain: var(--muted); --label-plain: var(--label); --nav-text-plain: var(--nav-text);
+}
+[data-sky="glass"] body {
+  --card: color-mix(in srgb, var(--c2) 6%, transparent); --card-edge: transparent; --card-sheen: transparent; --glass: var(--card); --edge: var(--card-edge); --sheen: var(--card-sheen);
+  --nav-bg: transparent; --divider: color-mix(in srgb, var(--c2) 9%, transparent); --line: color-mix(in srgb, var(--c2) 17%, transparent);
+  --muted: color-mix(in srgb, var(--muted-plain) 74%, var(--text)); --label: color-mix(in srgb, var(--label-plain) 70%, var(--text)); --nav-text: color-mix(in srgb, var(--nav-text-plain) 72%, var(--text));
+  background:
+    radial-gradient(90% 60% at 70% 0%, color-mix(in srgb, var(--pane-blue) 20%, transparent), transparent 70%),
+    linear-gradient(180deg, color-mix(in srgb, var(--pane) 80%, transparent), color-mix(in srgb, var(--pane) 90%, transparent));
+}
+/* A hair of light along the edge of the pane. */
+[data-sky="glass"] body::before {
+  content: ""; position: fixed; inset: 0; z-index: 3; pointer-events: none; border-radius: 10px;
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--text) 16%, transparent), inset 0 0 0 1px color-mix(in srgb, var(--c2) 5%, transparent), inset 0 34px 60px -46px color-mix(in srgb, var(--c2) 30%, transparent);
+}
+/* The light behind the glass: one small soft canvas, stretched, and small stars or sparks. */
+.glass-light { overflow: hidden; }
+.glass-soft { position: absolute; left: 0; width: 100%; display: block; will-change: transform; }
+.glass-aurora .glass-soft { top: 0; height: 80%; }
+.glass-embers .glass-soft { bottom: 0; height: 62%; }
+.glass-star, .glass-spark { position: absolute; left: 0; top: 0; display: block; border-radius: 50%; opacity: 0; will-change: opacity; }
+.glass-star { background: radial-gradient(closest-side, var(--glass-star, lavender), transparent); }
+.glass-spark { width: 32px; height: 32px; background: radial-gradient(closest-side, var(--glass-hot, navajowhite) 12%, transparent); will-change: transform, opacity; }
+/* end of the glass */
+/* Before the painted lake (js/lake/). Its blossoms and lilies are white: what stands on them without a card gets a
+   darker plate. The menu lets go of the lake below its last entry (--nav-end, measured: js/lib/reading.js), where the
+   lilies are; the uptime there keeps a plate of its own. */
+[data-sky="lake"] .sidebar { background: linear-gradient(to bottom, var(--nav-bg) var(--nav-end, 100%), color-mix(in srgb, var(--bg) 12%, transparent) calc(var(--nav-end, 100%) + 80px)); }
+[data-sky="lake"] .side-uptime { background: color-mix(in srgb, var(--bg) 77%, transparent); border-color: var(--card-edge); }
+[data-sky="lake"] .ov-pill { background: color-mix(in srgb, var(--accent) 9%, color-mix(in srgb, var(--bg) 76%, transparent)); }
+[data-sky="lake"] .ov-pill:is(:hover, :focus-visible) { background: color-mix(in srgb, var(--accent) 16%, color-mix(in srgb, var(--bg) 76%, transparent)); }
+[data-sky="lake"] .ov-mini { background: color-mix(in srgb, var(--panel) 80%, transparent); }
+/* Words at the right of a page's head stand on the branch: a plate as wide as they are, which moves nothing. */
+[data-sky="lake"] :is(.net-since, .ap-head > .btn) { --plate: color-mix(in srgb, var(--bg) 74%, transparent); background-color: var(--plate); }
+[data-sky="lake"] .net-since { box-shadow: 0 0 0 7px var(--plate); border-radius: 5px; }
+/* Each choice shows a still picture of its sky in plain CSS (the lake a small copy of the painting): nothing here moves or runs. */
 .sky-choose { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--divider); }
 .sky-choose-title { margin: 0 0 10px; }
 .sky-choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); gap: 10px; }
@@ -1920,6 +1961,18 @@ body.mini { background: transparent; overflow: hidden; user-select: none; -webki
     linear-gradient(168deg, transparent 32%, color-mix(in srgb, var(--c2) 14%, transparent) 46%, color-mix(in srgb, var(--c6) 22%, transparent) 54%, transparent 62%),
     radial-gradient(ellipse at 78% 0%, color-mix(in srgb, var(--bg-glow) 18%, transparent), transparent 70%);
 }
+/* Glass: the light, and a corner of the pane. */
+.sky-swatch-glass {
+  background:
+    linear-gradient(118deg, color-mix(in srgb, var(--text) 16%, transparent) 0 0.8px, transparent 1.6px 100%),
+    radial-gradient(ellipse 60% 70% at 26% 34%, color-mix(in srgb, var(--c6) 46%, transparent), transparent 72%),
+    radial-gradient(ellipse 50% 60% at 66% 18%, color-mix(in srgb, var(--c2) 44%, transparent), transparent 74%),
+    color-mix(in srgb, var(--bg) 62%, transparent);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--text) 26%, transparent), inset 0 0 0 1px color-mix(in srgb, var(--c2) 14%, transparent);
+}
+.sky-swatch-glass::after { content: none; }
+.sky-swatch-lake { background: url("../js/lake/pictures/small.webp") right center / cover; }
+.sky-swatch-lake::after { content: none; }
 .sky-note { min-height: 1.4em; }
 
 /* ---------- Version 6: page turns, rolling numbers, the glow under the pointer ---------- */

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { themeVars, isColour, isFont, BUILTIN } from '../js/lib/theme.js';
+import { themeVars, applyTheme, isColour, isFont, BUILTIN } from '../js/lib/theme.js';
 
 const good = { bg: '#101018', bg_glow: '#202030', panel: '#181828', text: '#eee', muted: '#aabbcc', accent: '#44aa88', series: ['#111', '#222', '#333', '#444', '#555', '#666'], font_serif: 'Test Serif', font_sans: 'Test Sans', font_mono: 'Space Grotesk' };
 
@@ -24,6 +24,18 @@ test('the built-in theme changes nothing: the stylesheet look stays', () => {
   assert.deepEqual(themeVars({ accent: '#E2B96A' }), []);
   // Only the one colour the shell changed comes through.
   assert.deepEqual(themeVars({ ...BUILTIN, accent: '#44aa88' }), [['--accent', '#44aa88']]);
+});
+
+test('back to the shell\'s own colours, nothing of the palette before stays', () => {
+  const set = new Map(), root = { style: { setProperty: (k, v) => set.set(k, v), removeProperty: (k) => set.delete(k) } };
+  applyTheme(good, root);
+  assert.equal(set.size, 16);
+  applyTheme({ ...BUILTIN, accent: '#44aa88' }, root);
+  assert.deepEqual([...set], [['--accent', '#44aa88']]);
+  applyTheme(null, root);
+  assert.equal(set.size, 1, 'no theme is no change');
+  applyTheme(BUILTIN, root);
+  assert.equal(set.size, 0);
 });
 
 test('bad colours are left out', () => {

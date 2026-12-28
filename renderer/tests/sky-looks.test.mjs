@@ -137,17 +137,24 @@ test('contrast and luminance follow WCAG', () => {
 
 // ---- sky styles ----
 
-test('four sky styles, aurora by default; an unknown name is the aurora', () => {
-  assert.deepEqual(SKY_STYLES.map((s) => s.id), ['aurora', 'stars', 'nebula', 'still']);
-  assert.equal(skyStyle(undefined).id, 'aurora');
-  assert.equal(skyStyle('galaxy').id, 'aurora');
+test('six sky styles, the glass by default; an unknown name is the glass', () => {
+  assert.deepEqual(SKY_STYLES.map((s) => s.id), ['glass', 'lake', 'aurora', 'stars', 'nebula', 'still']);
+  assert.equal(skyStyle(undefined).id, 'glass');
+  assert.equal(skyStyle('galaxy').id, 'glass');
+  assert.equal(skyStyle('lake').id, 'lake');
+  assert.equal(skyStyle('aurora').id, 'aurora');
   assert.equal(skyStyle('nebula').id, 'nebula');
   for (const s of SKY_STYLES) assert.ok(s.label && s.note, s.id);
 });
 
 test('what each style draws and runs', () => {
   const plan = (id, o = {}) => skyPlan(skyStyle(id), { reduced: false, hidden: false, ...o });
-  // Aurora: today's sky, all of it.
+  // Glass: the light behind it has its own clock (js/glass/); no stars, no shooting star, nothing that shifts.
+  assert.deepEqual(SKY_STYLES.filter((s) => s.glass).map((s) => s.id), ['glass']);
+  // Lake: the painted scene has its own northern light (js/lake/); the stars, their twinkling, the shooting star and the pointer are the sky's.
+  assert.deepEqual(plan('lake'), { loop: true, aurora: false, twinkle: true, shoot: true, parallax: true, clouds: false, starCount: 260 });
+  assert.deepEqual(SKY_STYLES.filter((s) => s.lake).map((s) => s.id), ['lake']);
+  // Aurora: the drawn sky, all of it.
   assert.deepEqual(plan('aurora'), { loop: true, aurora: true, twinkle: true, shoot: true, parallax: true, clouds: false, starCount: 220 });
   // Clear starfield: no ribbons, more stars, shooting stars as today.
   assert.deepEqual(plan('stars'), { loop: true, aurora: false, twinkle: true, shoot: true, parallax: true, clouds: false, starCount: 420 });

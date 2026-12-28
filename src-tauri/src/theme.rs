@@ -101,10 +101,10 @@ fn tokens(json: &Value) -> Option<&serde_json::Map<String, Value>> {
     p.get("tokens")?.as_object()
 }
 
-/// 60 % of `a` over `b`, as `#rrggbb`.
+/// 70 % of `a` over `b`, as `#rrggbb`: as light as the look's own small words (#a5a9c6), which stand on the sky too.
 fn mix(a: &str, b: &str) -> Option<String> {
     let (a, b) = (parse_hex(a)?, parse_hex(b)?);
-    let m = |x: u8, y: u8| (f64::from(x) * 0.6 + f64::from(y) * 0.4).round() as u8;
+    let m = |x: u8, y: u8| (f64::from(x) * 0.7 + f64::from(y) * 0.3).round() as u8;
     Some(format!("#{:02x}{:02x}{:02x}", m(a.0, b.0), m(a.1, b.1), m(a.2, b.2)))
 }
 
@@ -183,14 +183,16 @@ fn file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
 }
 
 /// Re-reads the shell's file when it changes (checked every 3 s) and calls
-/// `on_change` with the new theme. Runs forever on its own thread.
-pub fn watch(p: Paths, on_change: impl Fn(&Theme) + Send + 'static) {
+/// `on_change` with the new theme. `also` is called at every look, for what else
+/// the shell may have changed. Runs forever on its own thread.
+pub fn watch(p: Paths, on_change: impl Fn(&Theme) + Send + 'static, mut also: impl FnMut() + Send + 'static) {
     std::thread::spawn(move || {
         let file = selene_file(&p);
         let stamp = || file_stamp(&file);
         let (mut seen, mut last) = (stamp(), load(&p));
         loop {
             std::thread::sleep(std::time::Duration::from_secs(3));
+            also();
             let now = stamp();
             if now == seen {
                 continue;
@@ -242,6 +244,17 @@ mod tests {
         assert_eq!((t.font_serif.as_str(), t.font_sans.as_str(), t.font_mono.as_str()), ("Test Serif", "Test Sans", "Test Mono"));
         assert_ne!(t.muted, builtin().muted);
         assert!(contrast(&t.muted, &t.bg) > 3.0);
+    }
+
+    /// They stand straight on the sky: a palette must not make them darker than the look's own (#a5a9c6 on #0b0e20).
+    #[test]
+    fn small_words_of_a_palette_are_as_light_as_the_own() {
+        let own = contrast("#a5a9c6", "#0b0e20");
+        for (void, moonstone) in [("#060818", "#f5ede4"), ("#0a0a16", "#f4eefb"), ("#140a0c", "#f6e9e3"), ("#05101a", "#e8f2f8"), ("#04120c", "#eefaf0")] {
+            let t = from_selene(&json!({"paletteTokens": {"void": void, "moonstone": moonstone, "crystal": "#e65b5b"}})).unwrap();
+            let c = contrast(&t.muted, &t.bg);
+            assert!(c > own * 0.94 && c < contrast(&t.text, &t.bg) * 0.75, "{void} {moonstone}: {} has {c:.2}, the own {own:.2}", t.muted);
+        }
     }
 
     #[test]

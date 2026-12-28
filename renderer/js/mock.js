@@ -726,8 +726,8 @@ let mockConfig = {
   sounds_enabled: true, sound_volume: 0.6, protected_paths: ['/data/models'],
   ignored_log_keys: ['kernel\u001fusb 6-4-port2: over-current condition on port N'],
   reduce_motion: null,
-  // `?sky=aurora|stars|nebula|still` starts the mock on that sky; `?follow=off` without the time-of-day tint.
-  sky_style: (typeof location !== 'undefined' && new URLSearchParams(location.search).get('sky')) || 'aurora',
+  // `?sky=lake|aurora|stars|nebula|still` starts the mock on that sky; `?follow=off` without the time-of-day tint.
+  sky_style: (typeof location !== 'undefined' && new URLSearchParams(location.search).get('sky')) || 'glass',
   sky_follows_time: !(typeof location !== 'undefined' && new URLSearchParams(location.search).get('follow') === 'off'),
   // `?bgmotion=off`: the sky holds still while another window has the focus.
   sky_background_motion: !(typeof location !== 'undefined' && new URLSearchParams(location.search).get('bgmotion') === 'off'),
@@ -738,6 +738,14 @@ let mockConfig = {
   mini_view: (typeof location !== 'undefined' && new URLSearchParams(location.search).get('mini')) || 'dials',
 };
 handlers.get_theme = () => ({ bg: '#060818', bg_glow: '#141d44', panel: '#0c1230', text: '#f5ede4', muted: '#9985bd', accent: '#e2b96a', series: ['#e2b96a', '#b0adff', '#7fdcb0', '#d4899a', '#8fd0ff', '#6abfbf'], font_serif: 'DM Serif Display', font_sans: 'DM Sans', font_mono: 'DM Mono' });
+// `?night=<folder>`: the lake from another folder of pictures, as the desktop's own night would come (`<folder>/<name>.webp`, night.json).
+handlers.get_night = async () => {
+  const from = new URLSearchParams(location.search).get('night');
+  if (!from) return null;
+  const { PICTURES } = await import('./lake/lake-model.js');
+  const said = await fetch(`${from}/night.json`).then((r) => r.json()).catch(() => ({}));
+  return { id: from, pictures: Object.fromEntries(PICTURES.map((n) => [n, new URL(`${from}/${n}.webp`, location.href).href])), colours: said.colours ?? {} };
+};
 handlers.get_config = () => ({ ...structuredClone(mockConfig), close_keeps_running: { keep: true, quit: false }[new URLSearchParams(location.search).get('close')] ?? null });
 handlers.set_config = ({ config }) => {
   for (const t of Object.values(config.alerts)) {

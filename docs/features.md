@@ -2,6 +2,36 @@
 
 The [README](../README.md) gives the short version. This page describes each page and tool fully.
 
+## At a glance
+
+**Is this error a problem?** The Problems page sorts every warning and error from the system's log into Needs attention, Worth a look, Harmless and Not sure, and explains the ones it knows: what it means, what it can affect, and what to do. For the rest you can ask Claude, if you want to and only after seeing the exact text that would be sent.
+
+![The Problems page with log messages sorted into Worth a look, Harmless and Not sure](screenshots/logs.webp)
+
+**How are my drives?** Health in plain words (healthy, keep an eye on it, needs attention, replace soon), with wear, temperature, hours of use and the drive's own self-test. You get a message when a drive gets worse or has one more problem, and when its file system has counted damaged data, which a "healthy" drive can hide. On a Btrfs drive you can check every file, see which ones are damaged and how to get good copies back.
+
+![The Drives page with one card per drive](screenshots/drives.webp)
+
+**Where did the space go?** A map of your folders, the biggest and oldest files, and duplicates.
+
+![The Storage page with drive bars and a folder map](screenshots/storage.webp)
+
+**What can I safely clear?** Old package versions, build leftovers, thumbnails, old logs, the trash, unused Flatpak parts and game leftovers, each with its size and a "Show what would go" list. Nothing happens until you tick and confirm. Folders that hold AI models are never offered.
+
+![The Clean up page with ticked items and their sizes](screenshots/cleanup.webp)
+
+**What should I look at first?** Short suggestions drawn from all the pages: a drive that is filling up, a part that runs warmer than before, a restart that finishes an update, a service that failed. Each has a button to the page that can act, and nothing happens by itself.
+
+![The Problems page with suggestions, each with buttons to act or to put it away](screenshots/problems.webp)
+
+**What is using the PC right now?** Programs with their processor, memory, graphics memory and disk use, and a button to close the ones that are yours to close.
+
+![The Busy now page listing programs by how busy they are](screenshots/busy.webp)
+
+There is more: a week of history, a "what changed" timeline, every message Lunaris sent, quiet hours, the battery level of your laptop and wireless devices, network use per program, game sessions with temperatures and frame rates, snapshots, installed apps, settings files left by updates, waiting firmware updates, start-up entries, a guide for moving a drive to a Linux format, and a small always-on-top mini mode.
+
+Ctrl+K finds any page or tool from the keyboard, and the window works from narrow to very wide. The same message comes at most once a day, and at once when something gets worse. On Hyprland Lunaris rests while no screen shows it.
+
 ## The pages
 
 - **Overview** - live processor, memory, graphics card, temperature and disk numbers at a glance.
@@ -78,3 +108,14 @@ Stage 3: the in-game overlay, the fix-it assistant and the drive conversion help
 - **Is this error a problem?** - Problems, From the logs has "Check everything": every warning and error of the chosen period sorted into Needs attention, Worth a look, Harmless and Not sure. Messages Lunaris knows get a card saying what it means, what to do (plain steps; the facts they use are read-only) and when it happened. A message that could mean losing data is never called harmless. Messages Lunaris does not know stay "Not sure": it does not guess.
 - **Claude's opinion** - an answer Claude gave is remembered in `claude-verdicts.json` and shown beside Lunaris's own verdict as "Claude's opinion", never instead of it; it can place a message Lunaris does not know in a pile, and never lowers a built-in verdict. Settings can forget all of them.
 - **Asking Claude** - "Ask Claude about this" on a Not sure message, "Ask Claude about all of these" on the Not sure pile, and a quiet "Second opinion from Claude" on a built-in card. The preview says, right above Send, that the text goes to Anthropic through the Claude Code program on this PC and that Claude Code's own built-in add-ons (at least one sends usage statistics) run as they always do. While Lunaris sends its fixed test question (only for a version that has not passed lately) the wait says "Checking Claude Code first…", and only then; your text follows only if Claude Code started with nothing but its own add-ons that Lunaris knows or you allowed. The preview's sentence about Anthropic stays in view beside Send. Nothing is ever sent on page open, on a timer or at start-up.
+
+## The sky behind the pages
+
+Settings, Look and motion, has six skies:
+
+- **Glass** (the one everybody has who chose none): your desktop, blurred, behind one pane of dark glass, and a quiet northern light: the busier the computer, the higher it stands.
+- **Lake**: a painted lake at night, with blossoms before the moon, far hills and water lilies.
+- **Aurora**: slow ribbons of light, twinkling stars and the odd shooting star.
+- **Clear starfield**: no ribbons, more stars, the odd shooting star.
+- **Soft nebula**: two still clouds of colour; only the stars twinkle.
+- **Still**: one quiet frame that never moves.

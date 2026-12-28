@@ -578,6 +578,13 @@ pub fn get_theme(shared: State<'_, Arc<crate::hub::Shared>>) -> crate::theme::Th
     crate::theme::load(&shared.paths)
 }
 
+/// The desktop shell's painted night for the lake, if it keeps one (see `night`).
+#[tauri::command]
+pub async fn get_night(shared: State<'_, Arc<crate::hub::Shared>>) -> Result<Option<crate::night::Night>, String> {
+    let paths = shared.paths.clone();
+    blocking(move || crate::night::load(&paths)).await
+}
+
 #[tauri::command]
 pub fn get_config(shared: State<'_, Arc<crate::hub::Shared>>) -> crate::config::Config {
     shared.config.read().unwrap_or_else(|e| e.into_inner()).clone()
@@ -694,10 +701,13 @@ pub fn save_lock() -> std::sync::MutexGuard<'static, ()> {
 
 /// Settings that another window owns stay as saved: the mini window's view is changed only from
 /// its own menu, so a Settings page opened earlier (holding the older value) cannot put it back.
-/// The same for the answer about closing the window without a tray (`commands_quit`).
+/// The same for the answer about closing the window without a tray (`commands_quit`), and for whether the owner
+/// picked the sky, which is told from what is saved.
 pub fn keep_window_owned(mut next: crate::config::Config, current: &crate::config::Config) -> crate::config::Config {
     next.mini_view = current.mini_view;
     next.close_keeps_running = current.close_keeps_running;
+    // A sky other than the saved one was picked; one that was picked stays picked.
+    next.sky_chosen = current.sky_chosen || next.sky_style != current.sky_style;
     next
 }
 
@@ -796,6 +806,18 @@ mod settings_tests {
         assert_eq!(kept.mini_view, crate::config::MiniView::Moon);
         assert_eq!(kept.close_keeps_running, Some(true));
         assert!(!kept.sounds_enabled, "everything else is the new settings");
+    }
+
+    #[test]
+    fn a_sky_counts_as_picked_from_the_first_change_on() {
+        use crate::config::SkyStyle;
+        let fresh = Config::default();
+        assert!(!keep_window_owned(Config { sounds_enabled: false, ..fresh.clone() }, &fresh).sky_chosen, "another setting");
+        let picked = keep_window_owned(Config { sky_style: SkyStyle::Aurora, ..fresh.clone() }, &fresh);
+        assert_eq!((picked.sky_style, picked.sky_chosen), (SkyStyle::Aurora, true));
+        let later = keep_window_owned(Config { sky_chosen: false, sounds_enabled: false, ..picked.clone() }, &picked);
+        assert_eq!((later.sky_style, later.sky_chosen), (SkyStyle::Aurora, true), "whatever the window sent");
+        assert!(keep_window_owned(Config { sky_style: SkyStyle::Glass, ..picked.clone() }, &picked).sky_chosen, "back to the glass is a choice too");
     }
 
     #[test]

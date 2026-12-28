@@ -44,6 +44,11 @@ pub struct Config {
     /// Settings → Look and motion → Sky. A name this version does not know reads as the default.
     #[serde(deserialize_with = "lenient")]
     pub sky_style: SkyStyle,
+    /// The owner picked that sky. Every file names a sky, picked or not: first that was the aurora, then the lake. One of
+    /// the two without this mark is the default of then, no choice, and gives way to the glass (`settled`). Set by
+    /// `commands::keep_window_owned`, left out of the file when false.
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "std::ops::Not::not")]
+    pub sky_chosen: bool,
     /// "Follow the time of day": the sky's tint follows the local clock (dawn, day, dusk, night).
     #[serde(deserialize_with = "lenient_true")]
     pub sky_follows_time: bool,
@@ -91,8 +96,13 @@ impl MiniView {
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum SkyStyle {
-    /// Ribbons of aurora, twinkling stars, the odd shooting star (the look since version 4).
+    /// The window is one pane of dark glass (renderer/js/glass): the desktop comes through it, blurred if the desktop blurs,
+    /// and behind it a northern light that stands higher the busier the computer is.
     #[default]
+    Glass,
+    /// A painted lake at night (renderer/js/lake): blossoms before the moon, hills, water lilies.
+    Lake,
+    /// Ribbons of aurora, twinkling stars, the odd shooting star (the look of versions 4 to 13).
     Aurora,
     /// No ribbons, more stars, the odd shooting star.
     Stars,
@@ -295,7 +305,8 @@ impl Default for Config {
             protected_paths: Vec::new(),
             ignored_log_keys: Vec::new(),
             reduce_motion: None,
-            sky_style: SkyStyle::Aurora,
+            sky_style: SkyStyle::Glass,
+            sky_chosen: false,
             sky_follows_time: true,
             sky_background_motion: true,
             ask_headsets: true,
@@ -382,7 +393,15 @@ fn save_json<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
 }
 
 pub fn load_config(p: &Paths) -> Config {
-    ordered(load_json(&p.config_dir.join("config.json")))
+    settled(load_json(&p.config_dir.join("config.json")))
+}
+
+/// What a file says, as this version understands it. The file is not rewritten for it.
+fn settled(mut c: Config) -> Config {
+    if matches!(c.sky_style, SkyStyle::Aurora | SkyStyle::Lake) && !c.sky_chosen {
+        c.sky_style = SkyStyle::default();
+    }
+    ordered(c)
 }
 
 /// A file with "not good" below "worth a look" (written by hand, or by an older version) is used the right way round.
@@ -405,7 +424,7 @@ fn ordered(mut c: Config) -> Config {
 /// could not be used (so the owner's protected folders are not in the result).
 pub fn load_config_checked(p: &Paths) -> (Config, Option<String>) {
     let (c, trouble) = load_json_checked(&p.config_dir.join("config.json"));
-    (ordered(c), trouble.then(|| SETTINGS_TROUBLE.to_string()))
+    (settled(c), trouble.then(|| SETTINGS_TROUBLE.to_string()))
 }
 
 pub fn save_config(p: &Paths, c: &Config) -> anyhow::Result<()> {
@@ -668,17 +687,28 @@ mod tests {
     }
 
     #[test]
-    fn the_sky_is_the_aurora_following_the_clock_until_chosen_and_odd_names_fall_back() {
+    fn the_sky_is_the_glass_following_the_clock_until_chosen_and_odd_names_fall_back() {
         let d = tempfile::tempdir().unwrap();
         let p = Paths::under(d.path());
         let c = Config::default();
-        assert_eq!((c.sky_style, c.sky_follows_time), (SkyStyle::Aurora, true));
+        assert_eq!((c.sky_style, c.sky_follows_time, c.sky_chosen), (SkyStyle::Glass, true, false));
         // A settings file from before these fields existed keeps everything else and gets the defaults.
         write(&p.config_dir.join("config.json"), r#"{"sounds_enabled":false,"reduce_motion":true}"#);
         let (c, trouble) = load_config_checked(&p);
         assert_eq!(trouble, None);
-        assert_eq!((c.sky_style, c.sky_follows_time, c.sounds_enabled), (SkyStyle::Aurora, true, false));
-        for (name, style) in [("aurora", SkyStyle::Aurora), ("stars", SkyStyle::Stars), ("nebula", SkyStyle::Nebula), ("still", SkyStyle::Still)] {
+        assert_eq!((c.sky_style, c.sky_follows_time, c.sounds_enabled), (SkyStyle::Glass, true, false));
+        // The aurora or the lake in a file of an earlier version is the default of then. Once picked, it stays.
+        for (name, style) in [("aurora", SkyStyle::Aurora), ("lake", SkyStyle::Lake)] {
+            write(&p.config_dir.join("config.json"), &format!(r#"{{"sky_style":"{name}","sounds_enabled":false}}"#));
+            assert_eq!((load_config(&p).sky_style, load_config_checked(&p).0.sky_style), (SkyStyle::Glass, SkyStyle::Glass), "{name}");
+            write(&p.config_dir.join("config.json"), &format!(r#"{{"sky_style":"{name}","sky_chosen":true}}"#));
+            assert_eq!(load_config(&p).sky_style, style, "{name}, picked in an earlier version");
+            save_config(&p, &Config { sky_style: style, sky_chosen: true, ..Config::default() }).unwrap();
+            assert_eq!((load_config(&p).sky_style, load_config(&p).sky_chosen), (style, true), "{name}");
+        }
+        save_config(&p, &Config::default()).unwrap();
+        assert!(!std::fs::read_to_string(p.config_dir.join("config.json")).unwrap().contains("sky_chosen"), "said only when it is so");
+        for (name, style) in [("glass", SkyStyle::Glass), ("stars", SkyStyle::Stars), ("nebula", SkyStyle::Nebula), ("still", SkyStyle::Still)] {
             write(&p.config_dir.join("config.json"), &format!(r#"{{"sky_style":"{name}","sky_follows_time":false}}"#));
             let c = load_config(&p);
             assert_eq!((c.sky_style, c.sky_follows_time), (style, false), "{name}");
@@ -690,7 +720,7 @@ mod tests {
             write(&p.config_dir.join("config.json"), &format!(r#"{{"sky_style":{odd},"sounds_enabled":false}}"#));
             let (c, trouble) = load_config_checked(&p);
             assert_eq!(trouble, None, "{odd}");
-            assert_eq!((c.sky_style, c.sounds_enabled), (SkyStyle::Aurora, false), "{odd}");
+            assert_eq!((c.sky_style, c.sounds_enabled), (SkyStyle::Glass, false), "{odd}");
         }
         // The same for "follow the time of day": a hand edit like "yes" is on, not a damaged file.
         for odd in [r#""yes""#, "1", "null", "[]"] {

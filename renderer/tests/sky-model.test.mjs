@@ -499,8 +499,9 @@ test('"Keep the sky moving when Lunaris is in the background" is a Settings swit
   assert.match(note, /6% of one processor core/);
   assert.match(note, /under 2%/);
   const app = read('../js/app.js');
-  assert.match(app, /sky\.setBackgroundMotion\(c\?\.sky_background_motion \?\? true\)/);
-  assert.match(app, /sky\.setBackgroundMotion\(e\.detail\?\.backgroundMotion \?\? true\)/);
+  assert.match(app, /sky\.setBackgroundMotion\(backgroundMotion \?\? true\)/);
+  assert.match(app, /setSky\(c\?\.sky_style, c\?\.sky_follows_time, c\?\.sky_background_motion\)/);
+  assert.match(app, /setSky\(e\.detail\?\.style, e\.detail\?\.followTime, e\.detail\?\.backgroundMotion\)/);
   assert.match(read('../js/mock.js'), /sky_background_motion: !\(.*get\('bgmotion'\) === 'off'\)/);
   assert.match(read('../js/lib/sky.js'), /setBackgroundMotion\(on\) \{\n\s+background = on !== false;/);
 });

@@ -2,7 +2,7 @@
 
 This describes how Lunaris looks and feels **as of version 6**, so another app can share the look. The values come from the app's own stylesheet (`renderer/css/observatory.css`, the `:root` block). The files `lunaris-tokens.css` and `lunaris-tokens.json` next to this guide hold the same values, and a test (`renderer/tests/tokens-doc.test.mjs`) fails if they drift apart: if a token is in the stylesheet but missing from the css, the json or this guide, or if a value differs.
 
-The guide covers, in order: colour, type, spacing, cards and controls (sections 2 to 7), the mark and the dial (8, 9), the sky with its four styles and time-of-day tints (10), motion, page turns, rolling numbers and the pointer glow (11 to 13), the mini window's moon view, the quick-jump box, the constellation panel, dialogs and tables (14 to 18), the writing voice, do and don't (19, 20), how to use it elsewhere (21) and a checklist for bringing an older app to this look (22). Each look has three parts: the **recipe** (what it looks like), the **rule** (motion and cost), and **in another toolkit** (what a Qt/QML or GTK app should do).
+The guide covers, in order: colour, type, spacing, cards and controls (sections 2 to 7), the mark and the dial (8, 9), the sky with its six styles, the glass, the painted lake and the time-of-day tints (10), motion, page turns, rolling numbers and the pointer glow (11 to 13), the mini window's moon view, the quick-jump box, the constellation panel, dialogs and tables (14 to 18), the writing voice, do and don't (19, 20), how to use it elsewhere (21) and a checklist for bringing an older app to this look (22). Each look has three parts: the **recipe** (what it looks like), the **rule** (motion and cost), and **in another toolkit** (what a Qt/QML or GTK app should do).
 
 ## 1. The idea
 
@@ -199,12 +199,14 @@ Behind the pages, a canvas draws a moonlit sky. It is built from layers so as fe
 
 Stars come from a fixed seed, so the sky is the same every launch and a resize stretches it instead of reshuffling it. Their places are fractions of the window. Three depths (far: many, small, dim; near: few, larger, brighter), about a third lie along a faint diagonal band, 78% are ivory and the rest lavender, blue-white or gold; every third near star carries a four-point glint. None draws behind the moon's disc, and fewer in its glow and in the horizon haze.
 
-### The four sky styles
+### The six sky styles
 
-One renderer, its layers switched by a record (Settings, Look and motion, Sky). An unknown or missing name is Aurora.
+One renderer, its layers switched by a record (Settings, Look and motion, Sky). An unknown or missing name is Glass, and so is a saved Aurora or Lake that nobody picked: every settings file names a sky, and those two were the defaults of earlier versions. A pick is marked (`sky_chosen`) and stays.
 
 | Style | What it draws | Runs |
 |---|---|---|
+| Glass (default) | No sky at all: the window itself is one pane of dark glass, see below. A quiet northern light and about 30 small stars behind it. | the light, 12 pictures a second |
+| Lake | The painted night below, in place of the still sky, the ribbons and the drawn moon; 260 of the sky's own stars, twinkle, shooting star, pointer shift. | the painting's own movements, twinkle, shooting star, parallax |
 | Aurora | Everything above: ribbons, 220 stars, twinkle, shooting star, pointer parallax. | twinkle, aurora, shooting star, parallax |
 | Clear starfield | No ribbons (their canvas is hidden), 420 stars, shooting star and parallax. | twinkle, shooting star, parallax |
 | Soft nebula | Two still clouds of colour painted into the still layer (one up and left of the page in lavender, one low on the right in sky blue, each a few overlapping stretched puffs at 3.5 to 7.5% alpha, seeded, kept away from the moon); 220 stars; only the stars twinkle. No ribbons, no shooting star, no parallax. | twinkle only |
@@ -212,9 +214,36 @@ One renderer, its layers switched by a record (Settings, Look and motion, Sky). 
 
 Reduce motion and a hidden window have the same effect as Still: no loop, and one frame drawn. What is drawn does not change, only what runs. The sky frame to show is named by style, tint, theme and window size; if the window is hidden when something changes, the change waits and the wanted frame is drawn when the window shows again.
 
+### The glass
+
+The window is see-through. What lies behind it, the wallpaper blurred by the desktop, shines through one pane of dark glass, and a northern light moves slowly behind it along the top. The light follows the computer: low and calm at rest, higher and brighter when it is busy. With something worth a look one of its curtains gets a rose foot, with an alert all of it turns rose.
+
+- **Recipe, pane.** On `body`: a soft blue glow at the top right (20%), over the ground colour at 80% above and 90% below. The ground colour is a deep blue between the theme's and black, or the desktop's own night if it keeps one. A hair of light along the upper edge. Cards are not panes of their own: a breath of lavender (6%), no edge, no shadow; between columns a line at 5%. Small words are a step lighter than on the painted skies.
+- **Recipe, light.** `renderer/js/glass/`, a folder of its own that knows nothing of Lunaris: `glass-model.js` (three curtains, stars, sparks, lamps, all tested in node) and `glass.js` (the layer). It can also show embers or the colours of lamps; other apps use those.
+- **Rule, words.** The light is capped at 44% strength wherever it is, softly, so that the page's own text keeps at least 3.6:1 before the brightest spot with a white window behind the pane, and far more over a wallpaper.
+- **Rule, cost.** One small soft canvas (a few hundred pixels wide, stretched) drawn 12 times a second, and small elements for the stars; no endless compositor animation, which would make the whole window be put together at the screen's full rate. Measured in this web view at 2000 by 1300 on a 144 Hz screen: 8% of one core, the lake 20%, a still picture 4%.
+- **Rule, desktop.** Blur is the desktop's work. On Hyprland give the window `opacity 1.0 override` (a dimmed window makes words dull) and `xray` (the glass then shows the wallpaper, not the page behind). Where nothing blurs, what is behind shows through sharp but dark; pick another sky if that disturbs.
+
+**In another toolkit**: a window with an alpha channel, the pane as a plain gradient, the light as one small texture drawn 12 times a second and stretched with smooth filtering.
+
+### The lake
+
+A painted night by the water, the same scene as the desktop shell's wallpaper and menus: the horizon low, a crescent behind a branch of blossoms in the upper right corner, far hills, northern light, the moon's path on the water, banks of water lilies in the lower corners, now and then a petal. It is a folder of its own, `renderer/js/lake/`, that knows nothing of Lunaris: 17 pictures, `lake-model.js` (places, movement, dimming, all tested in node) and `lake.js` (the layers). Its first lines say how another app takes it in; in Lunaris that is a few lines in `sky.js`.
+
+- **Recipe.** Lengths are counted in heights of the scene, never in shares of the width, so nothing is ever stretched: a wide window shows more water, an upright one more sky and more lake. The moon stands so that its lit side is in the margin at the right of the cards. A veil of the night's own colour (30%) lies over everything, painted into each layer.
+- **Rule, cost.** A picture is drawn once per window size on a canvas of its own and never again; the compositor does all the moving (opacity and transform, fifteen endless animations). Soft things (northern light, clouds, moon path) stay as small as their pictures and are stretched. No filter, no blend mode, no script between two movements.
+- **Rule, pace.** Everything is slow: the northern light passes from one picture to the next in 90 seconds, the branch sways a third of a degree in 13, the lilies rise by two pixels in 11, one repeat of the clouds takes 25 minutes, a petal falls for 18 seconds and one comes about every half minute. It rests exactly when the sky rests, and goes on from the same place.
+- **Rule, words.** Where words stand the scene is dimmed, more where the painting is bright (24% on the dark sky, 42% on the light over the horizon, 80% on blossoms and lilies), with a fade of 60px round it. `renderer/js/lib/reading.js` measures where that is: the menu, the words of the page's head, the cards down to their last line, and once a page is scrolled everything up to the window's upper edge. So a short page shows the whole lake below it and a long one stays calm. A night of Selene's that is lighter than the own one is dimmed more, by how light its pictures are (`quietFor` in `lake-model.js`). Words on the branch itself (at the right of a page's head) have a darker plate. Measured on every page, in two window shapes: all words in use keep 4.5 to 1 against the brightest spot behind them.
+- **The foot of the menu** is open to the lilies, below its last entry; "Uptime" has a plate.
+- **Moods and hours.** Warm turns the northern light rose under lavender, an alert magenta, and the moon gets a little of the mood's glow. There is no gold in this sky: on blue paint gold light turns brown. Dawn, day and dusk are light behind the hills in the tints' own haze.
+- **The desktop's colours.** If the shell keeps a night of its own (a folder `night/` beside its settings: the same 17 names as WebP files, and `night.json` with the colours `top`, `low` and `haze`), its pictures take the place of the app's. The backend reads them (`night.rs`: all of them or none, only these names, whole WebP files, under 2 MB each) and hands them over as `data:` addresses, so the window's content rules stay as strict as they were. Another night crosses over in four seconds.
+- **Still.** With Reduce motion the same picture stands still.
+
+**In another toolkit**: put each picture on its own item, once, at its size on screen; animate only opacity and position with the toolkit's own animators; take the places and times from `lake-model.js`.
+
 ### The moon
 
-Always the **same clear waxing crescent**, whatever the real moon is doing (near a real new moon the true phase was a hairline). It is a fixed age of 0.14 of the cycle, about 18% lit, lit from the right and tilted a little downward (0.28 rad), like an evening crescent. It is shaped as a sphere (Lommel-Seeliger shading, so the rim is as bright as the middle), with faint darker seas and fine grain, and a little **earthshine** on the dark part in blue-lavender. It is rendered once per size into a sprite, so the moon costs nothing per frame. Its place: top right of the page area, radius 7.5% of the smaller of the page width and 1.5 times the height, between 52 and 180px. The **halo** is a radial glow of 3.4 radii around the lit part, stronger the more is lit and never gone.
+In the four drawn styles: always the **same clear waxing crescent**, whatever the real moon is doing (near a real new moon the true phase was a hairline). It is a fixed age of 0.14 of the cycle, about 18% lit, lit from the right and tilted a little downward (0.28 rad), like an evening crescent. It is shaped as a sphere (Lommel-Seeliger shading, so the rim is as bright as the middle), with faint darker seas and fine grain, and a little **earthshine** on the dark part in blue-lavender. It is rendered once per size into a sprite, so the moon costs nothing per frame. Its place: top right of the page area, radius 7.5% of the smaller of the page width and 1.5 times the height, between 52 and 180px. The **halo** is a radial glow of 3.4 radii around the lit part, stronger the more is lit and never gone.
 
 ### Moods
 
@@ -256,7 +285,7 @@ Only in these cases, and the moving sky stays the default everywhere else:
 - **The toolkit truly cannot afford it** after measuring, or the owner asked for a still one. Say so in the proposal; do not decide it silently.
 - **Places that are not a window background**: small swatches, previews, a mini window.
 
-What "the moving sky" means, so nothing is left out: (1) the fixed visible crescent with its halo, (2) the aurora ribbons drifting, (3) about 25 stars twinkling, (4) a shooting star every 40 to 90 seconds, (5) the stars shifting a few pixels with the pointer. Moonport (web), Galaxy Flash (QML) and the Steam theme each carry a port to copy from before writing a new one.
+What "the moving sky" means, so nothing is left out: (1) the fixed visible crescent with its halo, (2) the aurora ribbons drifting (in the lake: the painted northern light), (3) about 25 stars twinkling, (4) a shooting star every 40 to 90 seconds, (5) the stars shifting a few pixels with the pointer. Moonport (web), Galaxy Flash (QML) and the Steam theme each carry a port to copy from before writing a new one.
 
 The still recipe, for those cases: a still vertical gradient from `--bg` at the top to `--bg` mixed 15% toward `--bg-glow` at the bottom, one radial lavender glow low on the page (`--bg-glow` at about 20%), a few dozen tiny stars as a repeated background image (1 to 2px dots, 30 to 80% opacity, no animation), and, if you like, a still crescent. Cards stay translucent over it. That keeps the look with no running cost. The Settings picker uses exactly this recipe for its swatches (a few radial-gradient dots and one diagonal band), so the CSS in the `.sky-swatch-*` rules is a copyable still sky.
 
@@ -484,7 +513,7 @@ For Qt, set a `QPalette` from the roles above and keep the rest of the tokens as
 
 Run `node --test renderer/tests/tokens-doc.test.mjs` after any change to the palette. If you add a token to the `:root` block of `observatory.css`, add it to both token files **and name it, in backticks, in this guide**; the test fails and lists every token that is missing from any of the three, or whose value differs. Variables that a rule sets on one element (`--tone`, `--tone-text`, `--part`, `--part-text`, `--dial-colour`, `--glow-colour`, `--edge-colour`, `--logo`, `--logo-dot`, `--arrive-delay`) are not tokens and are not in the files.
 
-One more note: `src-tauri/src/theme.rs` holds an older built-in palette (a darker `#060818` background and `#e2b96a` gold). The app only applies it when the desktop shell picks a colour that differs from it, and the stylesheet's values above are what you see by default. Use the stylesheet values for a new app.
+One more note: `src-tauri/src/theme.rs` holds an older built-in palette (a darker `#060818` background and `#e2b96a` gold). The app only applies it when the desktop shell picks a colour that differs from it, and the stylesheet's values above are what you see by default. With a palette of the shell the small words are 70% of its text colour over its background, as light as `--muted` above, because they stand on the sky too. Use the stylesheet values for a new app.
 
 ## 22. Checklist for bringing an existing app to this look
 

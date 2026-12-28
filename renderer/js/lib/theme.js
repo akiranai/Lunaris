@@ -20,12 +20,15 @@ export const BUILTIN = {
 
 const chosen = (v, builtin) => isColour(v) && v.toLowerCase() !== String(builtin).toLowerCase();
 
+const COLOURS = [['--bg', 'bg'], ['--bg-glow', 'bg_glow'], ['--panel', 'panel'], ['--text', 'text'], ['--muted', 'muted'], ['--accent', 'accent']];
+/** Every variable a theme can set. */
+const NAMES = [...COLOURS.map(([name]) => name), ...[1, 2, 3, 4, 5, 6].map((i) => `--c${i}`), ...[1, 2, 3, 4].map((i) => `--c${i}-text`)];
+
 /** The [variable, value] pairs that are safe to set; anything invalid or left at the built-in value is left out. */
 export function themeVars(t) {
   const out = [];
   if (!t || typeof t !== 'object') return out;
-  const colours = [['--bg', 'bg'], ['--bg-glow', 'bg_glow'], ['--panel', 'panel'], ['--text', 'text'], ['--muted', 'muted'], ['--accent', 'accent']];
-  for (const [name, key] of colours) if (chosen(t[key], BUILTIN[key])) out.push([name, t[key]]);
+  for (const [name, key] of COLOURS) if (chosen(t[key], BUILTIN[key])) out.push([name, t[key]]);
   if (Array.isArray(t.series)) {
     t.series.slice(0, 6).forEach((v, i) => {
       if (!chosen(v, BUILTIN.series[i])) return;
@@ -37,6 +40,12 @@ export function themeVars(t) {
   return out;
 }
 
+/** Sets the theme's colours; one the shell no longer changes is the stylesheet's own again. */
 export function applyTheme(t, root = document.documentElement) {
-  for (const [name, value] of themeVars(t)) root.style.setProperty(name, value);
+  if (!t || typeof t !== 'object') return;
+  const now = new Map(themeVars(t));
+  for (const name of NAMES) {
+    if (now.has(name)) root.style.setProperty(name, now.get(name));
+    else root.style.removeProperty(name);
+  }
 }

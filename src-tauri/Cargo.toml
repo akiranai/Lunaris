@@ -32,6 +32,7 @@ regex = "1"
 tauri-plugin-dialog = "2"
 trash = "5"
 sha2 = "0.11"
+base64 = "0.23"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 # The web view's own settings (engine.rs); the same version Tauri's webview uses.

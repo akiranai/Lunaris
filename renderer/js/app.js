@@ -7,6 +7,7 @@ import { PAGES, TABS, goTo, openAddress, pageFromHash, rememberTab, routeKey, sh
 import { pageName } from './lib/pagearg.js';
 import { startMotion, arrive, reduced, onReduceMotion, setSavedReduceMotion } from './lib/motion.js';
 import { startSky } from './lib/sky.js';
+import { watchReading } from './lib/reading.js';
 import { startLogo } from './lib/logo.js';
 import { startStrip } from './lib/strip.js';
 import { askQuit, askClose } from './lib/quit.js';
@@ -150,10 +151,26 @@ visibility.subscribe((hidden) => document.documentElement.classList.toggle('is-h
 // Motion: the system's reduce-motion preference until the saved choice is read.
 startMotion();
 call('get_config').then((c) => setSavedReduceMotion(c?.reduce_motion ?? null)).catch(() => {});
-const sky = startSky(document.getElementById('sky'), { visibility, reduced, onReduce: onReduceMotion });
+// The lake is shown in the colours of the desktop's own night, if the desktop keeps one; the backend sends `night` when it changes.
+const sky = startSky(document.getElementById('sky'), { visibility, reduced, onReduce: onReduceMotion, night: () => call('get_night') });
+listen('night', () => sky.nightChanged());
 // The sky the owner chose (Settings → Look and motion), and changes to it applied without a restart.
-call('get_config').then((c) => { sky.setStyle(c?.sky_style); sky.setFollowTime(c?.sky_follows_time ?? true); sky.setBackgroundMotion(c?.sky_background_motion ?? true); }).catch(() => {});
-document.addEventListener('lunaris-sky', (e) => { sky.setStyle(e.detail?.style); sky.setFollowTime(e.detail?.followTime ?? true); sky.setBackgroundMotion(e.detail?.backgroundMotion ?? true); });
+// The stylesheet asks for it too: before the painted lake a few words have a darker plate behind them.
+const setSky = (style, followTime, backgroundMotion) => {
+  sky.setStyle(style);
+  document.documentElement.dataset.sky = sky.style;
+  sky.setFollowTime(followTime ?? true);
+  sky.setBackgroundMotion(backgroundMotion ?? true);
+};
+setSky(undefined);
+call('get_config').then((c) => setSky(c?.sky_style, c?.sky_follows_time, c?.sky_background_motion)).catch(() => {});
+document.addEventListener('lunaris-sky', (e) => setSky(e.detail?.style, e.detail?.followTime, e.detail?.backgroundMotion));
+// Where words stand the lake is dimmed; the foot of the menu, below its last entry, is left open to it.
+const menu = document.querySelector('.sidebar');
+watchReading({
+  page, sidebar: menu, onSpots: (spots) => sky.setQuiet(spots), onMenu: (m) => { if (m) menu.style.setProperty('--nav-end', `${Math.round(m.bottom)}px`); },
+  textSize: () => parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--fs')) || 1,
+});
 // The sky's mood follows the logo's list and the live temperatures.
 startLogo(document.querySelector('.brand'), call, (items) => { setBadge(items); sky.setWorth(items); });
 listen('sample', (x) => {

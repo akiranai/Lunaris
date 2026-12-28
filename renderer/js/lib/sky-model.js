@@ -316,6 +316,14 @@ export function heatLevel(sample, heat = null) {
   return [['cpu', sample.cpu?.temp_c], ['gpu', gpu?.temp_c]].some(([which, c]) => Number.isFinite(c) && isHot(which, c, heat)) ? 0.5 : 0;
 }
 
+/** How hard the machine works, 0..1: the busier of the processor and the main graphics card. */
+export function busyLevel(sample) {
+  const gpus = Array.isArray(sample?.gpus) ? sample.gpus : [];
+  const gpu = gpus.find((g) => g?.kind === 'discrete') ?? gpus[0] ?? null;
+  const pct = [sample?.cpu?.load_pct, gpu?.load_pct].filter((v) => Number.isFinite(v));
+  return pct.length ? clamp01(Math.max(...pct) / 100) : 0;
+}
+
 /** How long a new temperature level must hold before the sky follows: warming, cooling. */
 const HEAT_RISE_MS = 10000;
 const HEAT_FALL_MS = 30000;
@@ -402,6 +410,26 @@ export function moodPalette(col, m, tint = NIGHT) {
     bg: col.bg, hazeGain: 1, hazeTop: 0.62, auroraGain: 1,
   };
   return applyTint(out, col, tint, m);
+}
+
+/**
+ * The colours of the light behind the glass (glass/): those of the desktop's own night (`night`, as `#rrggbb`), or made
+ * from the theme's: teal below, violet above. With something worth a look one curtain has a rose foot (gold would read
+ * brown on dark glass); an alert turns them all rose.
+ */
+export function glassLook(p, col, night = null) {
+  const m = clamp01(p.mood ?? 0), warm = smooth(0, 0.5, m), alarm = smooth(0.5, 1, m);
+  const own = (key, other) => (night?.[key] && parseColour(night[key])) || other;
+  const teal = own('aurora-low', saturate(mixc(col.teal, col.blue, 0.2), 1.75).map((v) => v * 0.94));
+  const violet = own('aurora-high', saturate(mixc(col.lavender, col.glow, 0.7), 1.5).map((v) => v * 0.84));
+  const rose = saturate(col.rose, 1.5), magenta = saturate(mixc(col.rose, col.lavender, 0.5), 1.6).map((v) => v * 0.8);
+  return {
+    low: [0, 1, 2].map((i) => mixc(mixc(teal, rose, i === 2 ? 0.6 * warm : 0), rose, alarm)),
+    high: [0, 1, 2].map(() => mixc(violet, magenta, 0.75 * alarm)),
+    star: own('light', mixc(col.text, col.lavender, 0.35)),
+    hot: own('warm', mixc(col.gold, [255, 255, 255], 0.45)),
+    cool: saturate(mixc(col.rose, [255, 90, 40], 0.35), 1.6),
+  };
 }
 
 // ---- the time of day ----
@@ -509,16 +537,21 @@ export function skyBrightest(pal, col) {
  * The sky the owner chose in Settings: one renderer, its layers switched by this record.
  * `aurora` the ribbons (frozen in the still style), `starCount` the size of the star field,
  * `shoot` the odd shooting star, `parallax` the stars following the pointer, `clouds` the
- * nebula's two still clouds (painted into the still layer), `animated` whether any loop runs.
+ * nebula's two still clouds (painted into the still layer), `animated` whether any loop runs,
+ * `glass` no sky: the window is a pane of glass with a light behind it (glass/),
+ * `lake` the painted scene of js/lake/ in place of the drawn sky. The first is what everybody has
+ * who chose none.
  */
 export const SKY_STYLES = [
+  { id: 'glass', label: 'Glass', note: 'Your desktop, blurred, behind one pane of dark glass, and a quiet northern light: the busier the computer, the higher it stands.', aurora: false, starCount: 0, shoot: false, parallax: false, clouds: false, animated: true, glass: true },
+  { id: 'lake', label: 'Lake', note: 'A painted lake at night: blossoms before the moon, far hills and water lilies.', aurora: false, starCount: 260, shoot: true, parallax: true, clouds: false, animated: true, lake: true },
   { id: 'aurora', label: 'Aurora', note: 'Slow ribbons of light, twinkling stars and the odd shooting star.', aurora: true, starCount: 220, shoot: true, parallax: true, clouds: false, animated: true },
   { id: 'stars', label: 'Clear starfield', note: 'No ribbons, more stars, the odd shooting star.', aurora: false, starCount: 420, shoot: true, parallax: true, clouds: false, animated: true },
   { id: 'nebula', label: 'Soft nebula', note: 'Two still clouds of colour; only the stars twinkle.', aurora: false, starCount: 220, shoot: false, parallax: false, clouds: true, animated: true },
   { id: 'still', label: 'Still', note: 'One quiet frame that never moves.', aurora: true, starCount: 220, shoot: false, parallax: false, clouds: false, animated: false },
 ];
 
-/** The style by its saved name; an unknown or missing name is the aurora. */
+/** The style by its saved name; an unknown or missing name is the first, the glass. */
 export const skyStyle = (id) => SKY_STYLES.find((s) => s.id === id) ?? SKY_STYLES[0];
 
 /**

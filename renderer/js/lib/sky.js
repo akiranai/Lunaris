@@ -34,18 +34,30 @@
 // The sky style (Settings → Look and motion → Sky) switches these layers, it is not another
 // renderer: Aurora is all of the above; Clear starfield drops the ribbons (their canvases are hidden)
 // for more stars; Soft nebula paints two still clouds into the still layer and only twinkles (no
-// shooting stars, no parallax); Still draws one frame and runs nothing. "Follow the time of day"
-// tints the still layer for dawn, day, dusk and deep night (dayTint): it is recoloured at most once
-// every ten minutes, by one timer that exists only while the window shows (it is not part of
-// `running`, which reports the animation loops), and when the window comes back.
+// shooting stars, no parallax); Still draws one frame and runs nothing.
+// Lake is a painted scene (js/lake/, a folder of its own): it paints the still layer in place of the sky
+// above, stands in the place of the ribbons (`lake.back`) and in front of the stars (`lake.front`), and
+// moves, holds still and stops with everything else here; stars, twinkles, shooting stars and parallax
+// are this file's as always.
+//
+// Glass is no sky at all: the window is one pane of dark glass (the pane is CSS, the window see-through), the desktop comes
+// through it blurred. The still layer holds a breath of the hour's colour, the light behind the glass is a piece of its
+// own (glass/), and it too moves, holds still and stops with everything else here.
+//
+// "Follow the time of day" tints the still layer for dawn, day, dusk and deep night (dayTint): it is
+// recoloured at most once every ten minutes, by one timer that exists only while the window shows (it
+// is not part of `running`, which reports the animation loops), and when the window comes back.
 import {
   makeStars, starAlpha, parseColour, seeded, staticAlpha, pickTwinklers, twinkleWaves,
   crossfadeCurves, crossfadeNext, auroraPick, parallaxEase, skyMotion, motionSwitch,
   CRESCENT_AGE, moonLight, moonPlace, auroraRibbon, RIBBONS,
   worthLevel, heatLevel, settleHeat, moodTransition, moodAt, moodPalette, MOOD_MS,
   nextShootIn, planShoot, shootAt,
-  NIGHT, dayTint, localMinutes, tintDue, sameTint, tintFromParam, TINT_EVERY_MS, skyStyle, skyPlan, nebulaClouds, skyFrames, skyFrameKey,
+  NIGHT, dayTint, localMinutes, tintDue, sameTint, tintFromParam, TINT_EVERY_MS, SKY_STYLES, skyStyle, skyPlan, nebulaClouds, skyFrames, skyFrameKey, glassLook, busyLevel,
 } from './sky-model.js';
+import { createLake } from '../lake/lake.js';
+import { lakeLook } from '../lake/lake-model.js';
+import { createGlass } from '../glass/glass.js';
 
 const SEED = 20261209;
 const AURORA_KEY_MS = 700; // a new aurora frame fully shown every 0.7 s (a cross-fade between them)
@@ -98,7 +110,7 @@ function moonAlbedo(size) {
   return out;
 }
 
-export function startSky(canvas, { visibility, reduced, onReduce, area = document.getElementById('page'), style: styleId = 'aurora', followTime = true }) {
+export function startSky(canvas, { visibility, reduced, onReduce, area = document.getElementById('page'), style: styleId = SKY_STYLES[0].id, followTime = true, night = null, light = 'aurora' }) {
   const mk = (tag, cls) => { const el = document.createElement(tag); if (cls) el.className = cls; el.setAttribute('aria-hidden', 'true'); return el; };
   const sctx = canvas.getContext('2d');
   // The still layer's second canvas, shown only while a new still sky fades in over the old.
@@ -112,7 +124,12 @@ export function startSky(canvas, { visibility, reduced, onReduce, area = documen
   const layerCanvases = layerEls.map((el) => { const c = mk('canvas', 'sky-stars-still'); el.append(c); return c; });
   const shootEl = mk('canvas', 'sky-shoot');
   shootEl.hidden = true;
-  canvas.after(still2, ...auroras, ...layerEls, shootEl);
+  // The lake's layers: its northern light behind the stars, everything else in front of them.
+  const lake = createLake({ onPictures: lakeArrived, night });
+  // What lives behind the glass, in the glass style.
+  const glass = createGlass({ light });
+  canvas.after(still2, ...auroras, lake.back, ...layerEls, shootEl, lake.front, glass.layer);
+  lake.back.hidden = lake.front.hidden = !skyStyle(styleId).lake;
   for (const a of auroras) { a.width = AW; a.height = AH; a.hidden = !skyStyle(styleId).aurora; }
   const actx = auroras.map((a) => a.getContext('2d'));
   auroras[1].style.opacity = '0';
@@ -120,6 +137,22 @@ export function startSky(canvas, { visibility, reduced, onReduce, area = documen
   const shctx = shootEl.getContext('2d');
 
   let style = skyStyle(styleId);
+  // The colours of the desktop's own night, if it keeps one, for the glass (the lake asks for its pictures itself): the
+  // pane takes them as CSS variables, the light behind it from here.
+  let nightly = null, asked = 0;
+  function askNight(ms = 0) {
+    const n = ++asked;
+    Promise.resolve(night?.()).then((v) => v?.colours ?? null, () => null).then((c) => {
+      if (n !== asked || !style.glass) return;
+      nightly = c;
+      const root = document.documentElement;
+      for (const k of ['top', 'middle']) {
+        if (c?.[k]) root.style.setProperty(`--night-${k}`, c[k]);
+        else root.style.removeProperty(`--night-${k}`);
+      }
+      lakeTo(ms);
+    });
+  }
   let stars = makeStars(SEED, style.starCount);
   let starVis = new Float32Array(stars.length);
   const params = new URLSearchParams(location.search);
@@ -336,11 +369,14 @@ export function startSky(canvas, { visibility, reduced, onReduce, area = documen
     }
     const r = area?.getBoundingClientRect();
     page = r && r.width > 0 ? { left: r.left, top: r.top, right: r.right, bottom: r.bottom } : { left: 0, top: 0, right: w, bottom: h };
-    moon = moonPlace(page, w, h);
+    if (style.lake) lake.resize(w, h, dpr);
+    if (style.glass) glass.resize(w, h);
+    moon = style.lake ? lake.moon : moonPlace(page, w, h);
     clouds = nebulaClouds(SEED + 11, w, h, page, moon);
     cloudKey = ''; // placed again: painted again
     // How much of each star shows: none behind the moon's disc, fewer in its glow and in the haze.
     stars.forEach((s, i) => {
+      if (style.lake) { starVis[i] = lake.starSeen(s.x * w, s.y * h); return; }
       const dist = Math.hypot(s.x * w - moon.x, s.y * h - moon.y);
       const nearMoon = dist < moon.r * 1.12 ? 0 : 0.2 + 0.8 * smooth(moon.r * 1.12, moon.r * 2.9, dist);
       starVis[i] = nearMoon * (1 - 0.65 * smooth(0.78, 1, s.y));
@@ -411,6 +447,13 @@ export function startSky(canvas, { visibility, reduced, onReduce, area = documen
     c.setTransform(ss, 0, 0, ss, 0, 0);
     c.globalCompositeOperation = 'source-over';
     c.globalAlpha = 1;
+    if (style.lake) {
+      lake.paintStill(c, lakeLook(pal, pal.mood));
+      drawFarStars(c);
+      dither(c, cv);
+      return;
+    }
+    if (style.glass) { drawHour(c); return; }
     c.fillStyle = rgba(pal.bg ?? col.bg, 1);
     c.fillRect(0, 0, w, h);
     const big = Math.max(w, h);
@@ -439,9 +482,7 @@ export function startSky(canvas, { visibility, reduced, onReduce, area = documen
     g.addColorStop(1, rgba(pal.haze, Math.min(1, 0.12 * hg)));
     c.fillStyle = g;
     c.fillRect(0, h * ht, w, h * (1 - ht));
-    // The far stars: small and dim, part of the still sky.
-    for (let i = 0; i < stars.length; i++) if (stars[i].layer === 0 && starVis[i] > 0.01) drawStar(c, i, null);
-    c.globalAlpha = 1;
+    drawFarStars(c);
     // The moon's halo: glare around its lit part, brighter the more of it is lit, never gone.
     const L = moonSprite.light, hb = (0.35 + 0.65 * Math.sqrt(L.drawnLit)) * pal.haloGain;
     const hx = moon.x + L.lx * Math.cos(MOON_TILT) * moon.r * 0.55, hy = moon.y + L.lx * Math.sin(MOON_TILT) * moon.r * 0.55;
@@ -468,12 +509,52 @@ export function startSky(canvas, { visibility, reduced, onReduce, area = documen
     const k = moon.r / MOON_R0, half = moonSprite.width / 2;
     c.drawImage(moonSprite, moon.x - half * k, moon.y - half * k, half * 2 * k, half * 2 * k);
     c.globalAlpha = 1;
-    // Dither.
+    dither(c, cv);
+  }
+
+  /** On the glass: nothing but a breath of the hour's colour low in the pane (none at night). */
+  function drawHour(c) {
+    c.clearRect(0, 0, w, h);
+    const a = Math.min(0.16, 0.34 * Math.max(0, (pal.hazeGain ?? 1) - 1));
+    if (a < 0.004) return;
+    const g = c.createLinearGradient(0, h * 0.4, 0, h);
+    g.addColorStop(0, rgba(pal.haze, 0));
+    g.addColorStop(0.6, rgba(pal.haze, a * 0.4));
+    g.addColorStop(1, rgba(pal.haze, a));
+    c.fillStyle = g;
+    c.fillRect(0, h * 0.4, w, h * 0.6);
+  }
+
+  /** The far stars: small and dim, part of the still sky. */
+  function drawFarStars(c) {
+    for (let i = 0; i < stars.length; i++) if (stars[i].layer === 0 && starVis[i] > 0.01) drawStar(c, i, null);
+    c.globalAlpha = 1;
+  }
+
+  function dither(c, cv) {
     c.setTransform(1, 0, 0, 1, 0, 0);
     c.globalCompositeOperation = 'lighter';
     c.fillStyle = sprites.dither;
     c.fillRect(0, 0, cv.width, cv.height);
     c.globalCompositeOperation = 'source-over';
+  }
+
+  /** The lake, or the light behind the glass, in the colours of the mood and the hour the still sky was last painted in, eased over `ms`. */
+  function lakeTo(ms) {
+    if (style.lake) lake.setLook(lakeLook(pal, pal.mood), ms);
+    if (style.glass) glass.setLook(glassLook(pal, col, nightly), ms);
+  }
+
+  /** The lake's pictures are there, or others came in their place: the still sky is painted again with them, over `ms`. */
+  function lakeArrived(ms) {
+    if (!style.lake) return;
+    gen++;
+    frames.want(frameKey());
+    if (!shown()) return; // drawn on the next show
+    frames.done();
+    if (ms > 0 && live()) fadeStill(drawnMood, ms);
+    else if (still()) drawStill();
+    else drawStatic();
   }
 
   /** The nebula: soft, stretched puffs of colour, part of the still sky (drawn only with it). */
@@ -667,7 +748,8 @@ export function startSky(canvas, { visibility, reduced, onReduce, area = documen
   /**
    * A new still sky (mood `m`, the current tint) fades in over the old one in `ms`: drawn once into
    * the second canvas, which the compositor fades in; at the end it is copied under and hidden.
-   * A change during a fade starts from where the fade had got to.
+   * A change during a fade starts from where the fade had got to: painted anew in the mood of that moment, or, on the
+   * lake, as it is on screen, for there it may be the pictures that are coming in (they would be there at once).
    */
   function fadeStill(m, ms = MOOD_MS) {
     if (held()) {
@@ -676,21 +758,32 @@ export function startSky(canvas, { visibility, reduced, onReduce, area = documen
       moodTr = moodTransition(null, moodTr.to, 0);
       retint(m);
       drawStatic();
+      lakeTo(0);
       drawnMood = m;
       return;
     }
     if (stillFade) {
-      const at = stillFade.from + (stillFade.to - stillFade.from) * Math.min(1, Math.max(0, (Number(stillFade.anim.currentTime) || 0) / stillFade.ms));
+      const share = Math.min(1, Math.max(0, (Number(stillFade.anim.currentTime) || 0) / stillFade.ms));
+      const at = stillFade.from + (stillFade.to - stillFade.from) * share;
+      if (style.lake) {
+        ms = Math.min(ms, stillFade.ms);
+        const seen = Number(getComputedStyle(still2).opacity);
+        sctx.setTransform(1, 0, 0, 1, 0, 0);
+        sctx.globalCompositeOperation = 'source-over';
+        sctx.globalAlpha = Number.isFinite(seen) ? seen : share;
+        sctx.drawImage(still2, 0, 0);
+        sctx.globalAlpha = 1;
+      }
       stillFade.anim.cancel();
       stillFade = null;
-      retint(at);
-      drawStatic(canvas);
+      if (!style.lake) { retint(at); drawStatic(canvas); }
       still2.hidden = true;
     }
     stats.nFade++;
     const from = drawnMood;
     retint(m);
     drawStatic(still2);
+    lakeTo(ms);
     drawnMood = m;
     still2.hidden = false;
     const anim = still2.animate([{ opacity: 0 }, { opacity: 1 }], { duration: ms, easing: 'ease-in-out', fill: 'forwards' });
@@ -728,6 +821,7 @@ export function startSky(canvas, { visibility, reduced, onReduce, area = documen
       const p = PARALLAX[k + 1];
       el.style.transform = `translate(${(pointer.x * p).toFixed(2)}px, ${(pointer.y * p * 0.7).toFixed(2)}px)`;
     });
+    if (style.lake) lake.shift(pointer.x, pointer.y);
   }
 
   function drawShoot(ts) {
@@ -787,6 +881,7 @@ export function startSky(canvas, { visibility, reduced, onReduce, area = documen
     drawStatic();
     drawAurora(STILL_T, 0);
     drawLayers(STILL_T, true);
+    if (style.glass) { lakeTo(0); glass.still(); }
     layoutLive = false;
   }
 
@@ -837,6 +932,8 @@ export function startSky(canvas, { visibility, reduced, onReduce, area = documen
     startTwinkle();
     startAurora();
     auroraNext();
+    if (style.lake) lake.start();
+    if (style.glass) { lakeTo(0); glass.start(); }
     scheduleShoot(true);
   }
 
@@ -850,6 +947,8 @@ export function startSky(canvas, { visibility, reduced, onReduce, area = documen
     // A mood fade in flight ends at once in its new mood (held, nothing animates).
     if (stillFade) { endStillFade(); retint(drawnMood); drawStatic(); }
     for (const a of [...twAnims, ...fadeAnims]) if (a.playState === 'running') a.pause();
+    if (style.lake) lake.hold();
+    if (style.glass) glass.hold();
     if (timer != null) { clearTimeout(timer); timer = null; }
     if (shootTimer != null) { clearTimeout(shootTimer); shootTimer = null; }
     if (raf != null) { cancelAnimationFrame(raf); raf = null; lastMove = null; }
@@ -860,6 +959,8 @@ export function startSky(canvas, { visibility, reduced, onReduce, area = documen
   function resumeLive() {
     if (pausedAt != null) { pausedMs += now() - pausedAt; pausedAt = null; }
     for (const a of [...twAnims, ...fadeAnims]) if (a.playState === 'paused') a.play();
+    if (style.lake) lake.resume();
+    if (style.glass) glass.resume();
     auroraNext();
     scheduleShoot();
   }
@@ -868,6 +969,8 @@ export function startSky(canvas, { visibility, reduced, onReduce, area = documen
   function stopLive() {
     stopTwinkle();
     stopAurora();
+    if (style.lake) lake.stop();
+    if (style.glass) glass.stop();
     if (shootTimer != null) { clearTimeout(shootTimer); shootTimer = null; }
     if (raf != null) { cancelAnimationFrame(raf); raf = null; lastMove = null; }
     shooting = null;
@@ -927,6 +1030,7 @@ export function startSky(canvas, { visibility, reduced, onReduce, area = documen
     if (live()) { fadeStill(drawnMood); return; }
     retint(drawnMood);
     drawStatic();
+    lakeTo(0);
     if (still()) drawAurora(STILL_T, 0);
   }
 
@@ -940,6 +1044,7 @@ export function startSky(canvas, { visibility, reduced, onReduce, area = documen
     moodTr = moodTransition(null, moodTr.to, 0);
     drawnMood = moodTr.to;
     retint(drawnMood);
+    lakeTo(0);
   }
 
   /** Everything again (resize, theme): the still sky, the aurora and both star canvases. */
@@ -951,6 +1056,7 @@ export function startSky(canvas, { visibility, reduced, onReduce, area = documen
     endStillFade();
     retint(drawnMood);
     drawStatic();
+    lakeTo(0);
     if (live()) {
       // The aurora's fade and the twinkles start again on the new layout (held again if held).
       layoutLive = false;
@@ -1033,24 +1139,27 @@ export function startSky(canvas, { visibility, reduced, onReduce, area = documen
     update();
   });
   update();
+  if (style.glass) askNight();
 
   const api = {
     /** For checking from outside: whether the sky's loop is running. */
-    get running() { return timer != null || shootTimer != null || raf != null || [...twAnims, ...fadeAnims].some((a) => a.playState === 'running'); },
+    get running() { return timer != null || shootTimer != null || raf != null || glass.info.timer || [...twAnims, ...fadeAnims].some((a) => a.playState === 'running'); },
     /** Redraws of each layer, and the milliseconds spent drawing aurora frames (for measuring). */
     get stats() { return { ...stats }; },
     /** The list the logo shows (worth a look / alerts). */
     setWorth(items) { worth = worthLevel(items); setMood(); },
     /** A live sample: the processor's and graphics card's temperatures, and the heat alerts that hold. */
-    setSample(x, rows) { heat = settleHeat(heat, heatLevel(x, rows), Date.now()); setMood(); },
-    /** The sky style chosen in Settings ('aurora', 'stars', 'nebula', 'still'); applied at once. */
+    setSample(x, rows) { heat = settleHeat(heat, heatLevel(x, rows), Date.now()); glass.setLoad(busyLevel(x)); setMood(); },
+    /** The sky style chosen in Settings ('glass', 'lake', 'aurora', 'stars', 'nebula', 'still'); applied at once. */
     setStyle(id) {
       const next = skyStyle(id);
       if (next === style) return;
-      const restar = next.starCount !== style.starCount;
-      style = next;
+      const restar = next.starCount !== style.starCount || !!next.lake !== !!style.lake || !!next.glass !== !!style.glass;
       // Every loop stops; update() starts again only what the new style runs.
       motion.to('off');
+      if (style.lake) lake.close();
+      if (style.glass) glass.close();
+      style = next;
       pointer.x = pointer.y = pointer.tx = pointer.ty = 0;
       placeLayers();
       for (const a of auroras) a.hidden = !style.aurora;
@@ -1063,6 +1172,7 @@ export function startSky(canvas, { visibility, reduced, onReduce, area = documen
       }
       redrawAll();
       update();
+      if (style.glass) askNight();
     },
     /** "Follow the time of day" on or off; the still layer is recoloured once if the tint changes. */
     setFollowTime(on) {
@@ -1078,6 +1188,15 @@ export function startSky(canvas, { visibility, reduced, onReduce, area = documen
       background = on !== false;
       if (live()) motion.to(target());
     },
+    /** The desktop's night is another one: the lake asks for it again (the option `night`, see js/lake/lake.js). */
+    nightChanged() { lake.renew(); if (style.glass) askNight(600); },
+    /** Where words stand in the window (see js/lake/lake-model.js quietAt): there the lake is dimmed. */
+    setQuiet(spots) { lake.setQuiet(spots); },
+    /** How busy the machine is (0..1), for the light behind the glass; `setSample` says it by itself. */
+    setLoad(v) { glass.setLoad(v); },
+    /** For checking from outside: the lake's layers, the light behind the glass. */
+    get lake() { return lake.info; },
+    get glass() { return glass.info; },
     /** For checking from outside: the mood painted on the still canvas and on the aurora, and the mood it is going to. */
     get painted() { return { still: painted.still, aurora: painted.aurora.map((p) => p && { ...p }), auroraMood: painted.auroraMood, stillFading: !!stillFade, target: moodTr.to }; },
     /** For checking from outside: where the motion is ('run', 'hold' or 'off'). */

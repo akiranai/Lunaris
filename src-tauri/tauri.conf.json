@@ -14,7 +14,7 @@
         "height": 760,
         "minWidth": 960,
         "minHeight": 620,
-        "backgroundColor": "#060818",
+        "transparent": true,
         "resizable": true,
         "visible": false
       }

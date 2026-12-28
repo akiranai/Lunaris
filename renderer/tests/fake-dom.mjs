@@ -1,6 +1,7 @@
 // A small stand-in for the browser, enough to run the sky (js/lib/sky.js) in node: elements,
-// 2D contexts that accept every call and keep nothing, Web Animations with a clock the test moves,
-// timers and animation frames on the same clock. Not a test file itself (no `.test.`).
+// 2D contexts that accept every call and keep nothing (a canvas counts the pictures drawn on it, and all its px
+// are as light as the test says), pictures that are there at once, Web Animations with a clock the test moves, timers and animation frames on the
+// same clock. Not a test file itself (no `.test.`).
 
 class FakeAnimation {
   constructor(env, el, keyframes, opts) {
@@ -43,7 +44,8 @@ function fakeContext(canvas) {
     createRadialGradient: gradient,
     createLinearGradient: gradient,
     createPattern: () => ({}),
-    getImageData: (x, y, w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+    drawImage: () => { canvas.drawn++; },
+    getImageData: (x, y, w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4).fill(canvas.env.light()) }),
   };
   return new Proxy(store, {
     get(t, k) {
@@ -55,12 +57,18 @@ function fakeContext(canvas) {
   });
 }
 
+/** A style that knows CSS variables too; only what was set is listed. */
+const fakeStyle = () => Object.defineProperties({}, {
+  setProperty: { value(k, v) { this[k] = v; } },
+  removeProperty: { value(k) { delete this[k]; } },
+});
+
 class FakeElement {
   constructor(env, tag) {
     this.env = env;
     this.tagName = tag.toUpperCase();
     this.className = '';
-    this.style = {};
+    this.style = fakeStyle();
     this.hidden = false;
     this.children = [];
     this.parent = null;
@@ -68,10 +76,16 @@ class FakeElement {
     this.width = 300;
     this.height = 150;
     this._ctx = null;
+    this.drawn = 0;
   }
   setAttribute(k, v) { this.attrs[k] = String(v); }
-  append(...els) { for (const e of els) { e.parent?.children.splice(e.parent.children.indexOf(e), 1); e.parent = this; this.children.push(e); } }
-  after(...els) { this.parent?.append(...els); }
+  append(...els) { for (const e of els) { e.remove(); e.parent = this; this.children.push(e); } }
+  appendChild(e) { this.append(e); return e; }
+  replaceChildren(...els) { for (const e of [...this.children]) e.remove(); this.append(...els); }
+  _beside(by, els) { els.forEach((e, i) => { e.remove(); e.parent = this.parent; this.parent.children.splice(this.parent.children.indexOf(this) + (by ? i + 1 : 0), 0, e); }); }
+  after(...els) { if (this.parent) this._beside(1, els); }
+  before(...els) { if (this.parent) this._beside(0, els); }
+  get parentNode() { return this.parent; }
   remove() { if (this.parent) { this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = null; } }
   get firstChild() { return this.children[0] ?? null; }
   getContext() { this._ctx ??= fakeContext(this); return this._ctx; }
@@ -79,9 +93,18 @@ class FakeElement {
   animate(keyframes, opts) { return new FakeAnimation(this.env, this, keyframes, opts); }
 }
 
+/** A picture: there as soon as it is asked for, unless the test says its address is `broken`. */
+class FakeImage {
+  constructor(env) { this.env = env; this.src = ''; this.naturalWidth = 640; this.naturalHeight = 320; }
+  decode() {
+    this.env.pictures.push(this.src);
+    return this.env.broken(this.src) ? Promise.reject(new Error('EncodingError')) : Promise.resolve();
+  }
+}
+
 /** Installs the fake browser on globalThis; returns the handle a test drives it with. */
-export function installFakeDom({ width = 1700, height = 1000, focused = true, search = '' } = {}) {
-  const env = { now: 0, anims: new Set(), timers: new Map(), frames: new Map(), nextId: 1, listeners: { window: {}, document: {} } };
+export function installFakeDom({ width = 1700, height = 1000, focused = true, search = '', broken = () => false, light = () => 0 } = {}) {
+  const env = { now: 0, anims: new Set(), timers: new Map(), frames: new Map(), nextId: 1, listeners: { window: {}, document: {} }, pictures: [], broken, light };
   const on = (bag) => (type, fn) => { (bag[type] ??= []).push(fn); };
   const fire = (bag, type) => { for (const fn of bag[type] ?? []) fn({ type, clientX: 0, clientY: 0 }); };
   const body = new FakeElement(env, 'body');
@@ -89,7 +112,10 @@ export function installFakeDom({ width = 1700, height = 1000, focused = true, se
   body.append(page);
   env.hasFocus = focused;
   env.visibility = 'visible';
+  const root = new FakeElement(env, 'html');
+  root.dataset = {};
   const document = {
+    documentElement: root,
     createElement: (tag) => new FakeElement(env, tag),
     body,
     getElementById: (id) => (id === 'page' ? page : null),
@@ -106,6 +132,7 @@ export function installFakeDom({ width = 1700, height = 1000, focused = true, se
   env.window = window;
   Object.assign(globalThis, {
     document, window,
+    Image: class extends FakeImage { constructor() { super(env); } },
     location: { search },
     getComputedStyle: () => ({ color: 'rgb(200, 190, 230)' }),
     requestAnimationFrame: (fn) => { const id = env.nextId++; env.frames.set(id, fn); return id; },
@@ -158,8 +185,12 @@ export function installFakeDom({ width = 1700, height = 1000, focused = true, se
   return handle;
 }
 
-/** Starts the sky on the fake browser; `opts.reduced` is a box the test can flip. */
-export async function fakeSky({ style = 'aurora', reduced = { on: false }, ...dom } = {}) {
+/** Waits until everything promised so far has happened (pictures read, answers given); the clock stands. */
+export const settled = () => new Promise((done) => { setImmediate(done); });
+
+/** Starts the sky on the fake browser; `opts.reduced` is a box the test can flip, `opts.night` the desktop's night,
+ *  `opts.behind` the light behind the glass (left out: the sky's own choice). */
+export async function fakeSky({ style = 'aurora', reduced = { on: false }, night, behind, ...dom } = {}) {
   const dom2 = installFakeDom(dom);
   const { startSky } = await import('../js/lib/sky.js');
   const { createVisibility } = await import('../js/lib/visibility.js');
@@ -167,7 +198,7 @@ export async function fakeSky({ style = 'aurora', reduced = { on: false }, ...do
   dom2.body.append(canvas);
   const reduceFns = [];
   const visibility = createVisibility();
-  const sky = startSky(canvas, { visibility, reduced: () => reduced.on, onReduce: (fn) => reduceFns.push(fn), area: dom2.page, style });
+  const sky = startSky(canvas, { visibility, reduced: () => reduced.on, onReduce: (fn) => reduceFns.push(fn), area: dom2.page, style, night, light: behind });
   const setReduced = (v) => { reduced.on = v; for (const fn of reduceFns) fn(); };
   return { dom: dom2, sky, canvas, setReduced, visibility };
 }

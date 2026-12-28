@@ -50,7 +50,7 @@ export const STORAGE_TABS = [
 const SECTION_WORDS = {
   alerts: 'warnings notifications limits temperature heat memory',
   sounds: 'audio volume',
-  motion: 'animation sky aurora stars nebula reduce theme look time of day background moving still',
+  motion: 'animation sky lake lilies blossom painted aurora stars nebula reduce theme look time of day background moving still',
   start: 'autostart boot login',
   mini: 'small window',
   headsets: 'battery charge earphones headphones',
